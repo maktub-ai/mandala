@@ -14,20 +14,13 @@ import {ProjectAssets} from './AssetLibrary';
 import {SidebarToggle} from './AppSidebar';
 import {ObjectAssociations, ObjectGroup, ObjectHeader, ObjectRow, ObjectText} from './ObjectExperience';
 import ObjectSummary from './ObjectSummary';
-import {ProjectBlueprintPage,blueprintPagePath} from './ProjectBlueprint';
 
 export default function ProjectWorkbench({project,config,onChange,onStartChat,onNavigate,onMobileNav,onDelete,pending,disabled,saveStatus,preferredAgentId=''}: {
  project:Project;config:Config;onChange:(update:(config:Config)=>Config)=>void;onStartChat:(id:string)=>void;onNavigate:(path:string)=>void;onMobileNav:()=>void;onDelete:()=>void;pending:boolean;disabled:boolean;saveStatus:React.ReactNode;preferredAgentId?:string;
 }) {
  const {text: localize}=useLanguage(),say=(zh:string,en:string)=>localize(zh, en);
- const blueprint=project.blueprintEnabled??config.blueprintDefaultEnabled??false;
- const active=location.pathname.endsWith('/library')?'assets':blueprint&&location.pathname.endsWith('/blueprint')?'blueprint':'overview';
- // Older links pointed a module or record at the overview; they now open the blueprint tab.
- useEffect(()=>{
-  const query=new URLSearchParams(location.search);
-  if(active!=='overview'||!blueprint||!(query.get('lane')||query.get('record')))return;
-  history.replaceState(history.state,'',blueprintPagePath(project.id,Object.fromEntries(query)));dispatchEvent(new PopStateEvent('popstate'));
- },[active,blueprint,project.id]);
+ // Older /blueprint links fall back to the overview now that the built-in blueprint is gone.
+ const active=location.pathname.endsWith('/library')?'assets':'overview';
  const collaborators=config.agents.filter(agent=>(isSystemAgent(config,agent)||!agent.systemRole&&project.agentIds.includes(agent.id))),workspaces=projectWorkspaces(project);
  const [choice,setChoice]=useState<string|null>(null),candidate=choice??preferredAgentId;
  const selectedAgent=collaborators.some(agent=>agent.id===candidate)?candidate:'';
@@ -40,8 +33,8 @@ export default function ProjectWorkbench({project,config,onChange,onStartChat,on
     <Select ariaLabel={say('选择对话智能体','Start with Agent')} value={selectedAgent} disabled={disabled||pending} onChange={setChoice} options={[{value:'',label:say('直接对话','Direct chat'),icon:<Icon name="message" size={16}/>},...collaborators.map(agent=>({value:agent.id,label:agent.name,group:isSystemAgent(config,agent)?say('系统智能体','System Agent'):say('智能体','Agents'),icon:<IdentityAvatar identity={agent} kind="agent" size={20}/>}))]}/>
     <Button className="primary" disabled={disabled||pending} onClick={()=>onStartChat(selectedAgent)}>{say('开始对话','Start chat')}</Button>
    </ObjectHeader>
-   <ProjectNavigation project={project} active={active} blueprint={blueprint} disabled={disabled||pending} onNavigate={onNavigate}/>
-   {active==='blueprint'?<ProjectBlueprintPage key={project.id} projectId={project.id} disabled={disabled||pending} onNavigate={onNavigate}/>:active==='assets'?<><ProjectAssets key={project.id} projectId={project.id} disabled={disabled||pending} onOpen={onNavigate}/><ObjectGroup title={say('参考知识','Reference knowledge')}><div className="object-settings-editor"><DocumentLinks embedded key={project.id} ids={project.knowledgeIds??[]} projectId={project.id} onChange={knowledgeIds=>patch({knowledgeIds})}/></div></ObjectGroup></>:<>
+   <ProjectNavigation project={project} active={active} disabled={disabled||pending} onNavigate={onNavigate}/>
+   {active==='assets'?<><ProjectAssets key={project.id} projectId={project.id} disabled={disabled||pending} onOpen={onNavigate}/><ObjectGroup title={say('参考知识','Reference knowledge')}><div className="object-settings-editor"><DocumentLinks embedded key={project.id} ids={project.knowledgeIds??[]} projectId={project.id} onChange={knowledgeIds=>patch({knowledgeIds})}/></div></ObjectGroup></>:<>
     {/* What the project is comes first; how it is doing comes after. */}
     <ObjectText maxLength={20000} key={project.id} label={say('项目背景','Project background')} value={project.background??''} onChange={background=>patch({background})} disabled={disabled} pending={pending}/>
     <ObjectAssociations kind="project" id={project.id} config={config} disabled={disabled} pending={pending} onChange={onChange} onNavigate={onNavigate} onStartChat={onStartChat}/>

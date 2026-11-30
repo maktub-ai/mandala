@@ -1,8 +1,4 @@
 import {diagnoseRuntimePrerequisites, refreshDesktopRuntimePath} from './native-spawn';
-import {createBlueprintService} from './blueprint';
-import {blueprintBindings,canPublishBlueprint} from './blueprint-bindings';
-import {createBlueprintRuntime,type WorkerBlueprint} from './blueprint-runtime';
-import {mayReadBlueprint,readableBlueprints,taskBlueprintFacts} from './blueprint-report';
 import {AsyncLocalStorage} from 'node:async_hooks';
 import { createConversationApprovals, type ConversationApprovalScope } from './conversation-approvals';
 import { supportsConversationApproval } from '../shared/approvals';
@@ -196,7 +192,7 @@ export function createSessionManager(
   onSettled?: (id: string) => void,
   onMessage?: (id: string) => void,
   memoryRuntime?: MemoryRuntime,
-  skillOptions?: { generate?:SystemGenerator; wikiGenerate?:SystemGenerator; routeGenerate?:SystemGenerator },
+  skillOptions?: { generate?:SystemGenerator; wikiGenerate?:SystemGenerator },
 ): SessionManager {
   const skillTools = home ? createSkillService(home, store) : undefined;
   const skillCatalog=home?createSkillCatalog(home,store):undefined;
@@ -228,8 +224,6 @@ export function createSessionManager(
       toolToken?: string;
       businessCli?: BusinessCliRuntime;
       codeGraphScope?: CodeGraphReadScope;
-      blueprintScope?:WorkerBlueprint;
-      blueprintReadable?:Map<string,string>;
       artifacts?: ReturnType<typeof createRunArtifacts>;
       loadedSignature?: string;
       loadedToolToken?: string;
@@ -248,8 +242,7 @@ export function createSessionManager(
   const routes = new Map<string, () => NonNullable<Run["routing"]>>();
   let automationService:import('./automations').Automations|undefined;
   const tools = new Map<string, { conversationId: string; invocationId: string; projectId:string; agentId:string }>();
-  const revokeBusinessCli = (runtime: { toolToken?: string; businessCli?: BusinessCliRuntime; blueprintScope?:WorkerBlueprint }) => {
-    if(runtime.blueprintScope)blueprints.finish(runtime.blueprintScope.invocationId,'unknown');
+  const revokeBusinessCli = (runtime: { toolToken?: string; businessCli?: BusinessCliRuntime }) => {
     if (runtime.toolToken) tools.delete(runtime.toolToken);
     runtime.businessCli?.dispose();
     runtime.businessCli = undefined;
@@ -348,11 +341,7 @@ export function createSessionManager(
       if (!project.archivedAt && project.agentIds.includes(scope.agentId)) scope.projects.add(project.id);
     }
   };
-  const plans=createBlueprintService(home);
-  const blueprints=createBlueprintRuntime(store,id=>blueprintBindings(home)?.plans.get(id),(...args)=>plans.writeRecord(...args),(id,agent,explicit)=>canPublishBlueprint(home,id,agent,explicit),async(id,plan)=>(await plans.readSummary(id,plan)).modules.map(m=>m.lane));
-  const tasks = createTasks(store, { assets, onCompleted(task){
-    if(blueprints.complete(task))queueMicrotask(()=>{if(!closed)void blueprints.flush().catch(()=>{});});
-  }, canReadProject(p,id) {
+  const tasks = createTasks(store, { assets, canReadProject(p,id) {
     const scope=projectAccess.getStore();
     return !!scope && scope.agentId===p.agentId && !!scope.projects?.has(id);
   }, async authorizeObservation(p) {
@@ -370,7 +359,7 @@ export function createSessionManager(
     if (!selected) throw new Error("Task context preparation required");
     return selected;
   } });
-  const coordination=createMandalaCoordination({home,store,tasks,routeGenerate:skillOptions?.routeGenerate});
+  const coordination=createMandalaCoordination({home,store,tasks});
   let closed = false;
   let closing: Promise<void> | undefined;
   const initializations = new Set<Promise<ExecutionClient>>();
@@ -760,7 +749,6 @@ export function createSessionManager(
     current.durableRun = task;
     current.queuedInputId = queuedInputId;
     revokeBusinessCli(current);
-    current.blueprintScope=undefined;current.blueprintReadable=undefined;
     current.toolToken = randomUUID();
     tools.set(current.toolToken, { conversationId: id, invocationId: current.runId, projectId:before.projectId, agentId:before.agentId });
 
@@ -921,21 +909,6 @@ export function createSessionManager(
         current.attributionChecked=true;
         if (attributedProjectId) store.updateConversation(id,{attributedProjectId});
       }
-      const blueprintProject=attributedProjectId??before.projectId;
-      if(before.cli==='codex'||before.cli==='claude'){
-        if(blueprintProject&&mayReadBlueprint(config,before,blueprintProject)&&before.purpose!=='mandala-main'){
-          const state=await plans.state(blueprintProject);
-          if(!ownsPreparation())return;
-          if(state.status==='ready'&&state.planId){
-            const existing=task?.taskId??store.database.prepare('SELECT task_id FROM task_executions WHERE conversation_id=? AND superseded_by_execution_id IS NULL LIMIT 1').get(id)?.task_id as string|undefined;
-            current.blueprintScope={projectId:blueprintProject,planId:state.planId,conversationId:id,invocationId,agentId:before.agentId,taskId:existing};
-          }
-        }
-        if(current.blueprintScope||before.purpose==='mandala-main'||!before.projectId){
-          current.blueprintReadable=readableBlueprints(config,before);
-          if(current.blueprintScope)current.blueprintReadable.set(blueprintProject,current.blueprintScope.planId);
-        }
-      }
       current.codeGraphScope=remote?undefined:await codeGraph.capture(before,config);
       const extras=(await Promise.all(executionContext.project.resources.filter(r=>r.kind==='local').map(async r=>{if(remote){const directory=await remote.request<{isDirectory:boolean;realpath:string}>('fs.stat',{path:r.location}).catch(()=>null);return directory?.isDirectory?directory.realpath:null;}return (await stat(r.location).catch(()=>null))?.isDirectory()?r.location:null;}))).filter((p):p is string=>!!p);
       let executionAttachments=attachments;
@@ -1050,8 +1023,6 @@ export function createSessionManager(
       }
       const fileInputs=current.sourceVersions?.map(ref=>{try{const v=assets.getAuthorizedVersion({...root,agentId:agent.id,runId:invocationId},ref);return {...ref,title:assets.getAuthorizedAsset(root,ref.assetId).title,files:v.files.map((f,index)=>({fileId:String(index),name:f.path}))};}catch{return null;}}).filter(Boolean)??[];
       const availableSkills=[...new Map([...agent.skills,...project.skills].map(skill=>[skill.name,{name:skill.name,description:skill.content?.match(/description:\s*(.*)/)?.[1]??'External directory Skill'}])).values()];
-      if(current.blueprintScope)cliInstructions+="\nProject blueprint tools for this worker: use blueprint summary for existing module names. Before marking tracked work complete, use blueprint record with {result, decisions, lanes} for only this project's verified work and decisions. The host registers the worker and publishes its record on actual task acceptance. Never include Mandala IDs, private chat text or another project's results. Do not create a plan or subdivide a task without a request.";
-      if(current.blueprintReadable?.size)cliInstructions+="\nFor progress reports call blueprint report with taskId. Cite the returned record or module link. Distinguish this task's accepted records from other recent project activity; do not infer task completion from a module.";
       // Stable sections first and per-turn/per-config data last, so a runtime that resends the brief
       // keeps the longest possible cached prefix (role and identity rarely change; recalled memory,
       // file inputs, the directory snapshot and session scope can change every turn).
@@ -1241,7 +1212,6 @@ export function createSessionManager(
               }
               queueMicrotask(()=>{void wakeDirectories();});
               current.invocation = undefined;
-              if(current.blueprintScope)blueprints.finish(invocation.invocationId,current.stopRequested||p.turn.status==='interrupted'?'interrupted':p.turn.status==='failed'?'failed':'succeeded');
               revokeBusinessCli(current);
               appendEvent(id, "tool", { method: event.method, params: p });
               current.approvals.clear();
@@ -1462,12 +1432,6 @@ export function createSessionManager(
         current.sourceVersions=[...new Map([...(current.sourceVersions??[]),...receiptSources].map(ref=>[ref.versionId,ref])).values()];
         appendEvent(id,'metadata',{actualUse:'acknowledged',sourceVersions:receiptSources,receiptContext:true,receiptIds:inputSource.receiptIds,queuedInputId,invocationId});
       }
-      if(current.blueprintScope){
-        const fresh=await loadConfig();
-        if(readableBlueprints(fresh,chat(id)).get(current.blueprintScope.projectId)!==current.blueprintScope.planId)throw new DomainError('blueprint_scope_changed',409,'Blueprint settings changed before worker handoff');
-        if(!ownsPreparation())return;
-        blueprints.start(current.blueprintScope);
-      }
       resources.submitted(owner.kind,owner.id,invocation.invocationId,invocation.nativeSessionId);
       if(owner.kind!=='invocation')retainNativeOccupancy(store,owner.kind,owner.id,id);
       current.preparing = false;
@@ -1536,7 +1500,6 @@ export function createSessionManager(
       const oversize=error instanceof DomainError&&error.code==='handoff_input_too_large';
       if(oversize&&!before.nativeId)store.updateConversation(id,{nativeId:null,turnId:null,continuityPending:true});
       if(oversize&&current.queuedInputId&&scheduler.requeueUnsubmittedInput(current.queuedInputId,'handoff_input_too_large'))current.queuedInputId=undefined;
-      if(current.blueprintScope)blueprints.finish(invocationId,turnSubmitted?'unknown':'failed');
       const recoveredReceipt=!oversize&&!turnSubmitted&&!!current.queuedInputId&&scheduler.recoverReceiptInput(current.queuedInputId,invocationId);
       const deferredReceipt=!turnSubmitted&&!recoveredReceipt&&inputSource?.kind==='coordination'&&!!current.queuedInputId&&
         error instanceof DomainError&&error.status===403&&hasRevokedReceiptHistory(id)&&scheduler.requeueUnsubmittedInput(current.queuedInputId,'context_rebuild_deferred');
@@ -1981,7 +1944,7 @@ export function createSessionManager(
       return { client, cwd };
     },
   });
-  const progressTimer=setInterval(()=>{if(!closed){void blueprints.flush().catch(()=>{});void progressMonitor.tick().catch(()=>{});void continuity.tick().catch(()=>{});}},60000);progressTimer.unref();
+  const progressTimer=setInterval(()=>{if(!closed){void progressMonitor.tick().catch(()=>{});void continuity.tick().catch(()=>{});}},60000);progressTimer.unref();
   const prepareAutomation = async(taskId:string,input:AutomationRun) => {
     const commandKey=`automation:${input.id}`;
     const prior=tasks.findStart(root,taskId,commandKey);if(prior)return prior;
@@ -2614,53 +2577,6 @@ export function createSessionManager(
     async callBoundTool(token, name, args, commandKey) {
       const bound = tools.get(token), runtime = bound && live.get(bound.conversationId);
       if (!bound || !runtime || runtime.runId !== bound.invocationId || !runtime.invocation || runtime.stopRequested || runtime.controller.signal.aborted) throw new DomainError("forbidden",403,"Expired tool binding");
-      const assertBlueprintInvocation=()=>{
-        if(tools.get(token)!==bound||live.get(bound.conversationId)!==runtime||runtime.runId!==bound.invocationId||!runtime.invocation||runtime.stopRequested||runtime.controller.signal.aborted)throw new DomainError('forbidden',403,'Expired blueprint binding');
-      };
-      const blueprintAccess=(config:Config)=>{
-        assertBlueprintInvocation();bindProjectMembership(config);
-        const source=chat(bound.conversationId);
-        if(source.agentId!==bound.agentId||source.projectId!==bound.projectId)throw new DomainError('forbidden',403,'Execution scope changed');
-        const available=readableBlueprints(config,source);
-        return new Map([...(runtime.blueprintReadable??[])].filter(([id,plan])=>available.get(id)===plan));
-      };
-      const report=async(task:{id:string;revision:number;projectIds:string[]})=>{
-        if(!runtime.blueprintReadable?.size)return [];
-        const available=blueprintAccess(await loadConfig());
-        if(!task.projectIds.some(id=>available.has(id)))return [];
-        const reference=tasks.getTask(root,task.id).moduleRef;
-        const facts=await taskBlueprintFacts({...task,moduleRef:reference},available,plans,blueprints.recordsFor);
-        const principal={...root,...(bound.agentId?{agentId:bound.agentId}:{})};
-        const verifiedConfig=await loadConfig(),final=blueprintAccess(verifiedConfig);
-        const latest=isSystemAgent(verifiedConfig,bound.agentId)?(await tasks.observeTasks(principal)).find(t=>t.id===task.id):tasks.getTask(principal,task.id);
-        assertBlueprintInvocation();
-        if(!latest||latest.revision!==task.revision||task.projectIds.some(id=>!latest.projectIds.includes(id)))throw new DomainError('blueprint_scope_changed',409,'Task changed during blueprint read');
-        if(task.projectIds.some(id=>available.has(id)&&(blueprintBindings(home)?.plans.get(id)!==available.get(id)||!canPublishBlueprint(home,id,bound.agentId,bound.projectId===id))))throw new DomainError('blueprint_scope_changed',403,'Project access changed during blueprint read');
-        return facts.filter(f=>final.get(f.projectId)===available.get(f.projectId)&&latest.projectIds.includes(f.projectId));
-      };
-      if(name.startsWith('blueprint_')){
-        const fields:Record<string,string[]>={blueprint_summary:[],blueprint_record:['result','decisions','lanes'],blueprint_report:['taskId']};
-        if(!fields[name]||Object.keys(args).some(k=>!fields[name].includes(k)))throw new DomainError('invalid_tool_arguments',422,'Invalid blueprint arguments');
-        if(!runtime.blueprintReadable?.size)throw new DomainError('forbidden',403,'Blueprint unavailable');
-        if(name==='blueprint_report'){
-          if(typeof args.taskId!=='string')throw new DomainError('invalid_tool_arguments',422,'Task ID required');
-          const config=await loadConfig();assertBlueprintInvocation();bindProjectMembership(config);
-          const p={...root,...(bound.agentId?{agentId:bound.agentId}:{})};
-          const task=isSystemAgent(config,bound.agentId)?(await tasks.observeTasks(p)).find(t=>t.id===args.taskId):tasks.getTask(p,args.taskId);
-          if(!task)throw new DomainError('task_not_found',404,'Task unavailable');
-          return report(task);
-        }
-        const scope=runtime.blueprintScope,available=blueprintAccess(await loadConfig());
-        if(!scope||available.get(scope.projectId)!==scope.planId)throw new DomainError('forbidden',403,'Blueprint unavailable');
-        const snapshot=await plans.readSummary(scope.projectId,scope.planId);
-        if(blueprintAccess(await loadConfig()).get(scope.projectId)!==scope.planId)throw new DomainError('forbidden',403,'Blueprint scope changed');
-        if(name==='blueprint_summary')return snapshot;
-        if(Array.isArray(args.lanes)&&args.lanes.some(lane=>!snapshot.modules.some(m=>m.lane===lane)))throw new DomainError('blueprint_lane_missing',422,'Select an existing blueprint module');
-        const principal={...root,...(bound.agentId?{agentId:bound.agentId}:{})};
-        const task=scope.taskId?tasks.getTask(principal,scope.taskId):tasks.listLinkedTasks(principal,scope.conversationId).find(t=>t.executions.some(e=>e.conversationId===scope.conversationId&&!e.supersededByExecutionId));
-        if(!task)throw new DomainError('blueprint_task_unavailable',409,'An associated execution task is required before staging a record');
-        return blueprints.stage(scope,task,args,commandKey);
-      }
       if(name.startsWith('mandala_')){
         const source={agentId:bound.agentId,conversationId:bound.conversationId,invocationId:bound.invocationId,humanEventId:runtime.humanEventId,assertActive:()=>assertActive()};
         const assertActive=()=>{if(tools.get(token)!==bound||live.get(bound.conversationId)!==runtime||runtime.runId!==bound.invocationId||!runtime.invocation||runtime.stopRequested||runtime.controller.signal.aborted)throw new DomainError('forbidden',403,'Expired tool binding');};
@@ -2681,9 +2597,7 @@ export function createSessionManager(
         if(name==='mandala_receipts'){
           const id=String(args.taskId),p={...root,agentId:source.agentId};
           coordination.requireOwned(source,id);
-          const blueprint=await report(tasks.getTask(p,id));assertActive();
-          const receipts=tasks.listReceipts(p,id);
-          return blueprint.length?receipts.map((r,i)=>i===receipts.length-1?{...r,blueprint}:r):receipts;
+          return tasks.listReceipts(p,id);
         }
         if(name==='mandala_create')return coordination.requestCreation(source,args as unknown as Parameters<typeof coordination.create>[1],commandKey);
         if(name==='mandala_takeover')return coordination.takeover(source,args as unknown as Parameters<typeof coordination.takeover>[1],commandKey);
@@ -2824,7 +2738,7 @@ export function createSessionManager(
           return name==='conversation_read'?{conversation:{id:c.id,title:c.title,projectId:c.projectId,agentId:c.agentId,status:c.status},events}:events;
         }
         if(name==='task_list'&&isSystemAgent(config,source.agentId)){const observed=await tasks.observeTasks(p);return observed.filter(t=>(!args.projectId||t.projectIds.includes(String(args.projectId)))&&(!args.query||t.goal.toLowerCase().includes(String(args.query).toLowerCase()))&&(!args.conversationId||t.originConversationId===args.conversationId||tasks.listTasks(p).some(own=>own.id===t.id&&own.conversationIds.includes(String(args.conversationId))))).slice(0,100);}
-        if(name==='task_read'&&isSystemAgent(config,source.agentId)){if(typeof args.taskId!=='string')throw new DomainError('invalid_tool_arguments',422,'Task ID required');const observed=await tasks.observeTasks(p);const task=observed.find(t=>t.id===args.taskId);if(!task)throw new DomainError('task_not_found',404,'task_not_found');const blueprint=await report(task);return blueprint.length?{...task,blueprint}:task;}
+        if(name==='task_read'&&isSystemAgent(config,source.agentId)){if(typeof args.taskId!=='string')throw new DomainError('invalid_tool_arguments',422,'Task ID required');const observed=await tasks.observeTasks(p);const task=observed.find(t=>t.id===args.taskId);if(!task)throw new DomainError('task_not_found',404,'task_not_found');return task;}
         if(name==='task_runs'&&isSystemAgent(config,source.agentId)){
           if(typeof args.taskId!=='string')throw new DomainError('invalid_tool_arguments',422,'Task ID required');
           const runs=await tasks.observeRuns(p,args.taskId);
@@ -2834,15 +2748,11 @@ export function createSessionManager(
         }
         if(name==='task_list')return tasks.listTasks(p).filter(t=>(!args.projectId||t.projectIds.includes(String(args.projectId)))&&(!args.conversationId||t.originConversationId===args.conversationId||t.conversationIds.includes(String(args.conversationId)))&&(!args.query||t.goal.toLowerCase().includes(String(args.query).toLowerCase()))).slice(0,100);
         if(name==='task_runs'){if(typeof args.taskId!=='string')throw new DomainError('invalid_tool_arguments',422,'Task ID required');return tasks.listRuns(p,args.taskId);}
-        if(name==='task_read'){if(typeof args.taskId!=='string')throw new DomainError('invalid_tool_arguments',422,'Task ID required');const task=tasks.getTask(p,args.taskId),blueprint=await report(task);return blueprint.length?{...task,blueprint}:task;}
+        if(name==='task_read'){if(typeof args.taskId!=='string')throw new DomainError('invalid_tool_arguments',422,'Task ID required');return tasks.getTask(p,args.taskId);}
         if(name==='task_create'){
           if(!Object.hasOwn(args,'projectId'))throw new DomainError('invalid_tool_arguments',422,'Explicit projectId required; null is allowed');
           validateTaskConfiguration(config,args);if(args.projectId!==null&&source.agentId&&!isSystemAgent(config,source.agentId)&&!config.projects.find(v=>v.id===args.projectId)?.agentIds.includes(source.agentId))throw new DomainError('forbidden',403,'Project unavailable to this Agent');
           const input=args as unknown as import('../shared/tasks').TaskInput;
-          if(isSystemAgent(config,source.agentId)){
-            const review=await coordination.suggest({agentId:source.agentId,conversationId:source.id,invocationId:bound.invocationId,humanEventId:runtime.humanEventId,assertActive},input,commandKey,false);
-            if(review)return review;
-          }
           if(input.originConversationId===undefined||input.originConversationId===source.id)
             return tasks.createTaskFromChat(p,input,source.id,commandKey);
           return tasks.createTask(p,input,commandKey);
@@ -3210,7 +3120,6 @@ export function createSessionManager(
         state(id,'interrupted','service_closed');
       }
       for (const runtime of runtimes) {
-        if(runtime.blueprintScope)blueprints.finish(runtime.blueprintScope.invocationId,'unknown');
         if(runtime.queuedInputId&&messages.metadata(runtime.queuedInputId))messages.finish(runtime.queuedInputId,'unknown','');
         if(runtime.durableRun)tasks.markUnknown(runtime.durableRun.id);
         if(runtime.queuedInputId)scheduler.reconcileInput(runtime.queuedInputId,false);
@@ -3218,7 +3127,7 @@ export function createSessionManager(
       }
       lifetime.abort();
       for(const r of runtimes)r.finishStop?.();
-      const stops=[writerRecovery.close(),blueprints.flush(),...(skillLearning?[skillLearning.close()]:[]),...nativeClients.map(async client=>{
+      const stops=[writerRecovery.close(),...(skillLearning?[skillLearning.close()]:[]),...nativeClients.map(async client=>{
         const inputs=entries.filter(([id,runtime])=>!chat(id).executionLocation&&chat(id).cli==='omp'&&runtime.client===client&&!runtime.durableRun&&runtime.queuedInputId&&runtime.invocation?.nativeTurnId);
         await client.close();
         // OMP close waits for its process to exit. Its outcome remains unconfirmed,
@@ -3248,11 +3157,10 @@ export function createSessionManager(
       return closing;
     },
   };
-  void blueprints.flush().catch(()=>{});
   const call=manager.callBoundTool.bind(manager);
   const invoke:SessionManager['callBoundTool']=async(token,name,args,key)=>{
     const agentId=tools.get(token)?.agentId;
-    if (!agentId || !name.startsWith('task_') && !name.startsWith('mandala_') && !name.startsWith('blueprint_')) return call(token,name,args,key);
+    if (!agentId || !name.startsWith('task_') && !name.startsWith('mandala_')) return call(token,name,args,key);
     // Coordinating commands can rebuild the principal. Keep membership local to this verified call.
     const scope:{agentId:string; projects:Set<string> | null}={agentId,projects:new Set()};
     try { return await projectAccess.run(scope,()=>call(token,name,args,key)); }

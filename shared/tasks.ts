@@ -5,9 +5,8 @@ import type { ManifestFile } from './assets';
 import type { VersionRef } from './workspace-contracts';
 import type { ComposerReferenceSelection } from './composer-references';
 export type Criterion = { id: string; text: string; checkRef: string | null };
-export type TaskModuleRef = {projectId:string;lane:string};
 export type TaskInput = {
- projectIds?: string[] | null; moduleRef?: TaskModuleRef | null;
+ projectIds?: string[] | null;
  goal: string; criteria?: Criterion[]; acceptance?: 'delivery' | 'checks' | 'human';
  projectId?: string | null; assigneeAgentId?: string | null; originConversationId?: string | null;
  participantAgentIds?: string[];
@@ -32,26 +31,23 @@ export type Task = Omit<Required<TaskInput>,'projectIds'> & {
 export function projectTaskExecutions<T extends Task>(task:T,executions:TaskExecution[],canReadProject?:(projectId:string)=>boolean):T {
  const current=executions.filter(execution=>!execution.supersededByExecutionId);
  const inferred=new Set<string>();
- const executionProjects=new Set<string>();
  // A removed dispatch project may have a different, positively identified repository today.
  const replacedRoute=current.some(execution=>execution.projectId===task.projectId&&execution.attributedProjectId&&execution.attributedProjectId!==task.projectId);
  if(task.projectId&&!replacedRoute)inferred.add(task.projectId);
  for(const execution of current){
   const id=execution.attributedProjectId??execution.projectId;
-  if(id){inferred.add(id);executionProjects.add(id);}
+  if(id)inferred.add(id);
  }
  const projectIds=task.projectIdsMode==='manual'
   ? task.projectIds.filter(id=>!canReadProject||inferred.has(id)) : [...inferred];
- const ref=task.moduleRef;
- const moduleRef=ref&&projectIds.includes(ref.projectId)&&(!canReadProject||executionProjects.has(ref.projectId)&&canReadProject(ref.projectId))?ref:null;
- return {...task,executions,conversationIds:current.map(execution=>execution.conversationId),projectIds,moduleRef};
+ return {...task,executions,conversationIds:current.map(execution=>execution.conversationId),projectIds};
 }
 export function sourceExecutionConversation(task:Task):string|undefined {
  return task.executions.find(execution=>execution.conversationId===task.originConversationId&&!execution.supersededByExecutionId&&
   execution.agentId===task.assigneeAgentId&&execution.projectId===task.projectId)?.conversationId;
 }
 export type TaskProgressState = Exclude<TaskState, 'completed' | 'cancelled'>;
-export type TaskPatch = Partial<Pick<Task, 'goal' | 'criteria' | 'projectId' | 'assigneeAgentId' | 'originConversationId' | 'participantAgentIds' | 'automaticProgress'>> & Pick<TaskInput,'projectIds'|'moduleRef'> & { state?: TaskProgressState };
+export type TaskPatch = Partial<Pick<Task, 'goal' | 'criteria' | 'projectId' | 'assigneeAgentId' | 'originConversationId' | 'participantAgentIds' | 'automaticProgress'>> & Pick<TaskInput,'projectIds'> & { state?: TaskProgressState };
 export type RunIdentity = { runId: string; hostId: string; nativeSessionId: string; nativeTurnId: string };
 export type TerminalRunEvent = RunIdentity & { eventKey: string; outcome: 'succeeded' | 'failed' | 'interrupted'; summary: string; artifactVersions: VersionRef[] };
 export type Continuation = { taskId: string; conversationId: string; epoch: number; policy: 'notify' | 'resume' };

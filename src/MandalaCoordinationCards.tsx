@@ -1,4 +1,3 @@
-import {BlueprintRouteReview} from './BlueprintRouteReview';
 import {useState} from 'react';
 import IdentityAvatar from './IdentityAvatar';
 import type {Config} from '../shared/types';
@@ -64,8 +63,6 @@ export default function MandalaCoordinationCards({events,allEvents,onOpen,config
   </div>;
  };
  return <>{events.filter(event=>event.kind==='metadata').map(event=>{
-  const reviewId=(event.data as {blueprintRouteReview?:string}).blueprintRouteReview;
-  if(reviewId)return <BlueprintRouteReview key={reviewId} reviewId={reviewId} onOpen={onOpen}/>;
   const request=(event.data as {mandalaRequest?:{taskId:string;text:string;blocked:boolean}}).mandalaRequest;
   return request?<OperationCard key={event.id} attention icon="approval" title={request.blocked?t('目标受阻','Goal blocked'):t('需要你的决定','Your decision is needed')} status={t('等待你回复','Awaiting your reply')} tone="warning" footer={t('在当前对话回复即可继续。','Reply in this conversation to continue.')} actions={<OperationLink path={'/tasks/'+encodeURIComponent(request.taskId)} onOpen={onOpen} iconOnly={false}>{t('查看任务','View task')}</OperationLink>}><p>{request.text}</p></OperationCard>:null;
  })}{[...groups.entries()].map(([key,items])=>{

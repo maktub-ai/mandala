@@ -25,7 +25,6 @@ import Disclosure from './ui/Disclosure';
 import React, { useEffect, useRef, useState } from "react";
 import type { Agent, Cli, Config, ModelChoice, Project, RuntimeConfig } from "../shared/types";
 import AppSidebar, { SidebarToggle, type SidebarNavigation } from "./AppSidebar";
-import ProjectBlueprintSettings from './ProjectBlueprintSettings';
 import ProjectWorkspaces from "./ProjectWorkspaces";
 import CapabilityCatalog from "./CapabilityCatalog";
 import SkillLibrary from "./SkillLibrary";
@@ -120,9 +119,7 @@ export default function SettingsPage({ navigation, mobileNav, onMobileNav, secti
   const {text: localize,  t, language, setLanguage, languages, errorText } = useLanguage();
   const [desktopCliBusy,setDesktopCliBusy]=useState(false);
   useEffect(()=>{if(section!=='cli')return;onNavigationLockChange(desktopCliBusy);return()=>onNavigationLockChange(false);},[desktopCliBusy,onNavigationLockChange,section]);
-  const [blueprintBusy,setBlueprintBusy]=useState(false);
-  useEffect(()=>{if(!blueprintBusy)return;onNavigationLockChange(true);return()=>onNavigationLockChange(false);},[blueprintBusy,onNavigationLockChange]);
-  const locked = loading || runtimeSaving || desktopCliBusy || blueprintBusy;
+  const locked = loading || runtimeSaving || desktopCliBusy;
   const [projectId, setProjectId] = useState(initialProjectId);
   const [agentId, setAgentId] = useState(initialAgentId);
   const [agentTab, setAgentTab] = useState<string>(["profile", "settings", "capabilities", "execution", "knowledge"].includes(initialAgentTab) ? initialAgentTab : "profile");
@@ -286,9 +283,6 @@ export default function SettingsPage({ navigation, mobileNav, onMobileNav, secti
               <Select ariaLabel={t("默认回答风格")} searchable={false} value={effectiveResponseStyle(draft)} onChange={value => setDraft(current => ({ ...current, responseStyle: value as ResponseStyle }))} options={responseStyles.map(value => ({ value, label: t(responseStyleLabels[value]) }))} />
             </SettingRow>
           </SettingsGroup>
-          <SettingsGroup title={localize('项目', 'Projects')}>
-            <SettingSwitch label={localize('新项目默认开启蓝图', 'Enable blueprints for new projects')} hint={localize('新建项目时自动开启项目蓝图；已有项目不受影响。', 'New projects start with the project blueprint on. Existing projects are unchanged.')} checked={!!draft.blueprintDefaultEnabled} onChange={enabled => setDraft(current => ({ ...current, blueprintDefaultEnabled: enabled }))}/>
-          </SettingsGroup>
         </>}
         {section === "memory" && <>
           <SettingsGroup title={localize('读取', 'Reading')} description={<>{localize('记忆生成由系统任务完成，在', 'Memory generation runs as a system task; configure it in ')}<a href="/settings/system" onClick={openSettingsPath('/settings/system')}>{localize('系统任务', 'System tasks')}</a>{localize('中设置。', '.')}</>}>
@@ -350,7 +344,6 @@ export default function SettingsPage({ navigation, mobileNav, onMobileNav, secti
           </section> : project ? <>
             <ProjectNavigation project={project} active="settings" disabled={locked||objectPending} onNavigate={onOpenPath}/>
             <ObjectGroup title={localize('名称与外观', 'Name and appearance')}><div className="object-settings-editor object-identity-fields"><ObjectIdentityFields kind="project" object={project} nameLabel={t('项目名称')} onChange={patch=>patchProject(project.id,patch)}/></div></ObjectGroup>
-            <ProjectBlueprintSettings key={project.id} projectId={project.id} disabled={!!locked||objectPending} onBusyChange={setBlueprintBusy} onReload={onReloadSettings}/>
             <ObjectGroup id="resources" title={t('工作资源')}><div className="object-settings-editor"><ProjectWorkspaces key={project.id} project={project} machines={draft.executionMachines} onChange={patch=>patchProject(project.id,patch)}/><NativeSkillsPanel key={project.id} config={draft} savedConfig={saved} projectId={project.id} directoryOnly/></div></ObjectGroup>
             <ObjectGroup id="capabilities" title={t('项目专用能力')}><div className="object-settings-editor"><p className="field-hint">{t('项目资源仅用于此项目的对话；同名能力优先于 Agent 与原生配置。')}</p><CapabilityLinks config={draft} owner={project} onChange={patch=>patchProject(project.id,patch)} onManage={onNavigate}/></div></ObjectGroup>
             {project.legacyRuntime && <Disclosure className="settings-card" title={<> {t("待迁移的旧运行参数")} </>}>

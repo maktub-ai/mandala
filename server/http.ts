@@ -1,7 +1,5 @@
 import {chatDeliveries,conversationResults} from './conversation-results';
 import {createVoiceHttp} from './voice-http';
-import {createBlueprintHttp} from './blueprint-http';
-import {createBlueprintService,type BlueprintDraftGenerator} from './blueprint';
 import { createMessageReference } from "./composer-references";
 import { ensureMandalaConversation } from "./mandala";
 import { createTelegramService } from "./telegram";
@@ -108,7 +106,6 @@ export function createHttpServer({
   localOrigin,
   setupToken,
   taskDraftGenerate,
-  blueprintDraftGenerate,
   telegram: suppliedTelegram,
 }: {
   home: string;
@@ -124,7 +121,6 @@ export function createHttpServer({
   localOrigin?: string;
   setupToken?: string;
   taskDraftGenerate?: TaskDraftGenerator;
-  blueprintDraftGenerate?: BlueprintDraftGenerator;
   telegram?: ReturnType<typeof createTelegramService>;
 }): Server & { hasActiveWork(): boolean } {
   // Last connection check per SSH target, kept for this service's lifetime so settings can show a status without re-probing.
@@ -151,7 +147,6 @@ export function createHttpServer({
   const sectionFiles = createLibraryFiles();
   const chatPreferences = createChatPreferences(store);
   const voice = createVoiceHttp(home);
-  const blueprint = createBlueprintHttp(home,createBlueprintService(home,{draft:blueprintDraftGenerate}));
   let progress:ReturnType<typeof createConversationProgress>|undefined;
   const conversationProgress=()=>progress??=createConversationProgress(store,manager);
   const terminalService = terminals ?? createTerminals();
@@ -247,7 +242,6 @@ export function createHttpServer({
         return await handleTelegramRequest(telegram,req,res,url,()=>requestBody(req),json);
       }
       if (await handleDraftRequest(req,res,url)) return;
-      if (await blueprint(req,res,url,()=>requestBody(req))) return;
       if (await voice.handle(req,res,url)) return;
       if ((req.headers['x-mandala-cli'] ?? req.headers['x-openmana-cli']) === '1' && path.startsWith('/api/') &&
           method !== 'GET' && method !== 'HEAD' && req.headers['content-type']?.startsWith('application/json')) {
@@ -447,17 +441,6 @@ export function createHttpServer({
         }
         return json(res, 200, { path: directory, parent: dirname(directory) === directory ? null : dirname(directory),
           home: homedir(), breadcrumbs, entries });
-      }
-      const remoteReview=path.match(/^\/api\/remote\/mandala\/route-reviews\/([a-zA-Z0-9_-]{1,100})$/);
-      if(remoteReview){
-        const input=method==='POST'?await requestBody(req):undefined;
-        if(!remoteRequestAllowed(method??'',url.pathname+url.search,input))return json(res,403,{error:'Remote operation forbidden'});
-        const {config}=await readConfig(home);
-        const chat=store.listConversations().find(c=>c.purpose==='mandala-main'&&c.agentId===config.mandala?.agentId);
-        if(!chat)throw new DomainError('route_review_missing',404,'Task creation suggestion not found');
-        manager.authorizeConversationRead(chat.id);
-        const routes=manager.coordination.routes;
-        return json(res,200,method==='GET'?await routes.readForChat(remoteReview[1],chat.id):await routes.decideForChat(remoteReview[1],chat.id,input.selection));
       }
       if(path==='/api/mandala/goals'&&method==='GET')return json(res,200,readScope(()=>manager.coordination.list().map(own=>({...own,task:manager.taskService.getTask(workspacePrincipal(store),own.taskId)}))));
       if(path==='/api/mandala/proposals'&&method==='GET'){

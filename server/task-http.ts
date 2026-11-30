@@ -25,16 +25,6 @@ export function createTaskHttp(home:string,manager:SessionManager,store:Store,dr
   const key=()=>{const value=req.headers['idempotency-key'];if(typeof value!=='string'||!value||value.length>200)return invalid();return value;};
   const configured=async(projectId:string|null,agentId:string|null)=>{const {config}=await readConfig(home);if(projectId!==null&&!config.projects.some(p=>p.id===projectId)||agentId!==null&&!config.agents.some(a=>a.id===agentId))invalid();};
   if(req.method==='POST'&&id==='draft'&&parts.length===1){result=await draftTask(await body(req),draftGenerate);}
-  else if(req.method==='POST'&&id==='route-preview'&&parts.length===1){
-   const data=await body(req);fields(data,['goal','criteria','acceptance','projectId','assigneeAgentId','participantAgentIds','originConversationId','automaticProgress']);
-   result=await manager.coordination.routes.preview(data,key());
-  }else if(id==='route-reviews'&&parts.length===2&&req.method==='GET'){
-   result=manager.coordination.routes.read(action);
-  }else if(id==='route-reviews'&&parts.length===2&&req.method==='POST'){
-   const data=await body(req);fields(data,['selection']);if(!Object.hasOwn(data,'selection'))invalid();
-   if(data.selection!==null)fields(data.selection,['projectId','lane','assigneeAgentId']);
-   result=await manager.coordination.routes.decide(action,data.selection);
-  }
   else if(req.method==='GET'&&id==='context'&&parts.length===1){
    if([...url.searchParams.keys()].some(k=>k!=='conversationId'))invalid();
    const conversationId=url.searchParams.get('conversationId');if(!conversationId)invalid();
@@ -77,12 +67,12 @@ export function createTaskHttp(home:string,manager:SessionManager,store:Store,dr
    });
    result={task,runs,contexts,readableAssociatedChats,receipts:tasks.listReceipts(p,id),executions:task.executions,planVersions:tasks.planVersions(p,id)};
   } else if(req.method==='PATCH'&&parts.length===1){
-   const data=await body(req);fields(data,['expectedRevision','goal','criteria','projectId','projectIds','moduleRef','assigneeAgentId','participantAgentIds','originConversationId','automaticProgress','state']);
+   const data=await body(req);fields(data,['expectedRevision','goal','criteria','projectId','projectIds','assigneeAgentId','participantAgentIds','originConversationId','automaticProgress','state']);
    const {expectedRevision,...patch}=data;validateTaskConfiguration((await readConfig(home)).config,patch);
    result=tasks.updateTask(p,id,expectedRevision,patch,key());
   } else if(req.method==='POST'){
    const data=await body(req);
-   if(!parts.length){fields(data,['goal','criteria','acceptance','projectId','projectIds','moduleRef','assigneeAgentId','participantAgentIds','originConversationId','automaticProgress']);validateTaskConfiguration((await readConfig(home)).config,data);result=tasks.createTask(p,data,key());status=201;}
+   if(!parts.length){fields(data,['goal','criteria','acceptance','projectId','projectIds','assigneeAgentId','participantAgentIds','originConversationId','automaticProgress']);validateTaskConfiguration((await readConfig(home)).config,data);result=tasks.createTask(p,data,key());status=201;}
    else if(parts.length===2&&action==='executions'){
     fields(data,['conversationId','expectedRevision']);if(typeof data.conversationId!=='string'||!data.conversationId.trim()||!Number.isSafeInteger(data.expectedRevision)||data.expectedRevision<1)invalid();manager.authorizeConversationRead(data.conversationId);result=readableTask(tasks.attachExecution(p,id,data.expectedRevision,data.conversationId,key()));status=201;
    } else if(parts.length===4&&action==='executions'&&parts[3]==='remove'){

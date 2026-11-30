@@ -22,10 +22,7 @@ export default function TaskWorkCard({task,tasks,config,href,board=false,selecti
  const projectLinks=projectIds.length?projectIds.map(id=>{
   const project=config.projects.find(item=>item.id===id);
   if(!project)return <span key={id} className="task-work-project">{t('项目已移除','Project removed')}</span>;
-  const lane=(project.blueprintEnabled??config.blueprintDefaultEnabled)&&task.moduleRef?.projectId===id?task.moduleRef.lane:null;
-  // A module tag opens that module in the blueprint tab; a plain project tag opens the overview.
-  const path='/projects/'+encodeURIComponent(id)+(lane?'/blueprint?'+new URLSearchParams({lane}):'/overview');
-  const label=lane?project.name+' · '+lane:project.name;
+  const path='/projects/'+encodeURIComponent(id)+'/overview',label=project.name;
   return <a key={id} className="task-work-project" href={path} onClick={follow(path)} title={label}><IdentityAvatar identity={project} kind="project" size={14}/><span>{label}</span></a>;
  }):<span className="task-work-project">{t('无项目','No project')}</span>;
  const selected=location.pathname==='/tasks/'+task.id,title=task.goal.split('\n')[0];

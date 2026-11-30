@@ -83,15 +83,6 @@ export default function AssetLibrary({navigation,mobileNav,onMobileNav,config,on
  useEffect(()=>{
    if(!snapshot || requestedTab===tab)return;
    const url=new URL(location.href);
-   if(requestedTab==='plan'&&!section){
-     const plan=url.searchParams.get('plan');
-     const matches=config.projects.filter(p=>!p.archivedAt&&p.planId&&(!projectId||p.id===projectId)&&(!plan||plan===p.planId));
-     if(matches.length){
-       const path=matches.length===1?'/projects/'+encodeURIComponent(matches[0].id)+'/overview':'/projects';
-       history.replaceState(history.state,'',path);
-       dispatchEvent(new PopStateEvent('popstate'));return;
-     }
-   }
    url.searchParams.set('tab',tab);
    history.replaceState(history.state,'',url.pathname+url.search);
    setRoute(url.pathname+url.search);

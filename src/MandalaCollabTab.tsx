@@ -80,14 +80,12 @@ export default function MandalaCollabTab({conversationId,config,goals,tasks,rows
   </article>;
  };
 
- // The Task keeps one project tag (with its blueprint lane) so the project and its module stay one click away.
+ // The Task keeps one project tag so the project stays one click away.
  const projectLink=(task:Task)=>{
   const id=task.projectIds?.[0];if(!id)return null;
   const project=config.projects.find(item=>item.id===id);if(!project)return null;
-  const lane=(project.blueprintEnabled??config.blueprintDefaultEnabled)&&task.moduleRef?.projectId===id?task.moduleRef.lane:null;
-  // A module tag opens that module in the blueprint tab; a plain project tag opens the overview.
-  const path='/projects/'+encodeURIComponent(id)+(lane?'/blueprint?'+new URLSearchParams({lane}):'/overview');
-  const label=lane?project.name+' · '+lane:project.name,more=(task.projectIds?.length??1)-1;
+  const path='/projects/'+encodeURIComponent(id)+'/overview';
+  const label=project.name,more=(task.projectIds?.length??1)-1;
   return <a className="mandala-collab-task-project" href={path} title={label+(more?t(` 等 ${more+1} 个项目`,` and ${more} more`):'')} aria-label={label} onClick={follow(path)}><IdentityAvatar identity={project} kind="project" size={12}/><span>{label}</span>{more>0&&<small>+{more}</small>}</a>;
  };
  const taskRow=(item:Extract<CollabItem,{kind:'task'}>)=>{

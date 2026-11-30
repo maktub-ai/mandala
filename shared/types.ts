@@ -46,8 +46,6 @@ export type ExecutionMachine = { id: string; name: string; host: string };
 export type ExecutionLocation = { machineId: string; machineName: string; host: string; cwd: string };
 export type Workspace = { id: string; name: string; cwd: string; machineId?: string; resources: Resource[]; codeGraph?: import("./code-graph").CodeGraphSettings };
 export type Project = {
-  blueprintEnabled?: boolean;
-  planId?: string;
   archivedAt?: string;
   id: string;
   name: string;
@@ -104,7 +102,7 @@ export type MandalaSettings = {
   /** Retained for compatibility with profiles written by older desktop builds. */
   showExecutionDetails?: boolean;
 };
-export type Config = { version: 2; blueprintDefaultEnabled?: boolean; mandala?: MandalaSettings; responseStyle?: ResponseStyle; projects: Project[]; agents: Agent[]; executionMachines?: ExecutionMachine[]; system?: SystemConfig; runtimes?: Cli[]; runtimeDefaults?: RuntimeConfig; connections?: McpConnection[]; skillLibrary?: SkillDefinition[]; chatDefaults?: ChatDefaults; marketInstallations?: MarketInstallation[] };
+export type Config = { version: 2; mandala?: MandalaSettings; responseStyle?: ResponseStyle; projects: Project[]; agents: Agent[]; executionMachines?: ExecutionMachine[]; system?: SystemConfig; runtimes?: Cli[]; runtimeDefaults?: RuntimeConfig; connections?: McpConnection[]; skillLibrary?: SkillDefinition[]; chatDefaults?: ChatDefaults; marketInstallations?: MarketInstallation[] };
 export type LegacyConfig = {
   version: 1;
   projects: Pick<Project, "id" | "name" | "cwd">[];

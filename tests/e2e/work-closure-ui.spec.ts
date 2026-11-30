@@ -36,7 +36,7 @@ test('task list and board share filters, reasons and detail links while URL rest
   const { config } = await (await request.get('/api/config')).json();
   const projectId = config.projects[0].id, agentId = config.agents[0].id;
   const tasks: Task[] = ['todo', 'running', 'waiting', 'review', 'completed', 'cancelled'].map((state, i) => ({
-    projectIds: [projectId], projectIdsMode: 'auto', moduleRef: null, automaticProgress: true, id: 'closure-board-' + state, goal: 'Board ' + state, state, criteria: [], acceptance: 'delivery', projectId, assigneeAgentId: agentId,
+    projectIds: [projectId], projectIdsMode: 'auto', automaticProgress: true, id: 'closure-board-' + state, goal: 'Board ' + state, state, criteria: [], acceptance: 'delivery', projectId, assigneeAgentId: agentId,
     originConversationId: null, executions: [], participantAgentIds:[],conversationIds:[],ownerUserId: 'local', creatorAgentId: null, waitingReason: state === 'waiting' ? 'input' : null,
     revision: 1, continuationEpoch: 0, futureAutoResume: false, completion: null, legacyId: null, createdAt: new Date(i).toISOString(),
   } as Task));

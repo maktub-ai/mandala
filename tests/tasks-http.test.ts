@@ -35,16 +35,14 @@ test('workspace users can override and reset the project groups independently of
  const task=await created.json(),path='/api/v2/tasks/'+task.id;
  const list=async(id:string)=>(await(await request('/api/v2/tasks?projectId='+id)).json()).map((t:{id:string})=>t.id);
  expect(await list('service')).toEqual([task.id]);
- const moduleRef={projectId:'service',lane:'API'};
- const linked=await request(path,'PATCH',{expectedRevision:task.revision,moduleRef},'link-module');
- expect(linked.status).toBe(200);
- expect((await linked.json()).moduleRef).toEqual(moduleRef);
- expect((await request(path,'PATCH',{expectedRevision:task.revision+1,projectIds:['missing']},'unknown')).status).toBe(422);
- const cleared=await request(path,'PATCH',{expectedRevision:task.revision+1,projectIds:[],moduleRef:null},'clear-groups');
- expect(await cleared.json()).toMatchObject({projectId:'app',projectIds:[],moduleRef:null});
+ // The built-in blueprint's module field is gone; the API rejects it as an unknown field.
+ expect((await request(path,'PATCH',{expectedRevision:task.revision,moduleRef:{projectId:'service',lane:'API'}},'link-module')).status).toBe(422);
+ expect((await request(path,'PATCH',{expectedRevision:task.revision,projectIds:['missing']},'unknown')).status).toBe(422);
+ const cleared=await request(path,'PATCH',{expectedRevision:task.revision,projectIds:[]},'clear-groups');
+ expect(await cleared.json()).toMatchObject({projectId:'app',projectIds:[]});
  expect(await list('app')).toEqual([]);
  expect(await list('service')).toEqual([]);
- const reset=await request(path,'PATCH',{expectedRevision:task.revision+2,projectIds:null},'auto-groups');
+ const reset=await request(path,'PATCH',{expectedRevision:task.revision+1,projectIds:null},'auto-groups');
  expect(await reset.json()).toMatchObject({projectId:'app',projectIds:['app']});
  expect(await list('app')).toEqual([task.id]);
 });

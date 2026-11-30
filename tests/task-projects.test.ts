@@ -41,36 +41,33 @@ test('projects follow visible current executions, deduplicate worktrees and pres
 
 test('manual project selection is distinct from clearing or resuming inference and survives replay',()=>{
  const {tasks,owner,chat}=setup();
- const moduleRef={projectId:'beta',lane:'Data'};
- let task=tasks.createTask(owner,{goal:'Record',projectIds:['beta'],moduleRef},'create');
- expect(task).toMatchObject({projectIds:['beta'],projectIdsMode:'manual',moduleRef,projectId:null});
+ let task=tasks.createTask(owner,{goal:'Record',projectIds:['beta']},'create');
+ expect(task).toMatchObject({projectIds:['beta'],projectIdsMode:'manual',projectId:null});
  task=tasks.attachExecution(owner,task.id,task.revision,chat('alpha').id,'attach');
- expect(tasks.updateTask(owner,task.id,task.revision,{goal:'Renamed'},'rename')).toMatchObject({projectIds:['beta'],moduleRef});
- const cleared=tasks.updateTask(owner,task.id,task.revision+1,{projectIds:[],moduleRef:null},'clear');
- expect(cleared).toMatchObject({projectIds:[],projectIdsMode:'manual',moduleRef:null});
+ expect(tasks.updateTask(owner,task.id,task.revision,{goal:'Renamed'},'rename')).toMatchObject({projectIds:['beta']});
+ const cleared=tasks.updateTask(owner,task.id,task.revision+1,{projectIds:[]},'clear');
+ expect(cleared).toMatchObject({projectIds:[],projectIdsMode:'manual'});
  const reset=tasks.updateTask(owner,task.id,cleared.revision,{projectIds:null},'reset');
- expect(reset).toMatchObject({projectIds:['alpha'],projectIdsMode:'auto',moduleRef:null});
+ expect(reset).toMatchObject({projectIds:['alpha'],projectIdsMode:'auto'});
  expect(tasks.updateTask(owner,task.id,cleared.revision,{projectIds:null},'reset')).toEqual(reset);
  expect(()=>tasks.updateTask(owner,task.id,cleared.revision,{projectIds:[]},'reset')).toThrow(expect.objectContaining({code:'idempotency_conflict'}));
 });
 
-test('rejects malformed project sets and modules outside the selected projects',()=>{
+test('rejects malformed project sets',()=>{
  const {tasks,owner}=setup();
- for(const invalid of [{projectIds:'foo'},{projectIds:['']},{projectIds:['p','p']},{moduleRef:{projectId:'p',lane:''}},{projectIds:['a'],moduleRef:{projectId:'b',lane:'Data'}}]){
+ for(const invalid of [{projectIds:'foo'},{projectIds:['']},{projectIds:['p','p']}]){
   expect(()=>tasks.createTask(owner,{goal:'Invalid',...invalid} as any,'bad')).toThrow(expect.objectContaining({code:'invalid_task'}));
  }
  expect(tasks.listTasks(owner)).toEqual([]);
 });
 
-test('project module from an inferred hidden execution cannot be read',()=>{
+test('a project inferred from a hidden execution cannot be read',()=>{
  const {tasks,owner,chat,denied}=setup(),c=chat('','beta');
  let task=tasks.createTask(owner,{goal:'Module'},'create');
  task=tasks.attachExecution(owner,task.id,task.revision,c.id,'attach');
- const moduleRef={projectId:'beta',lane:'Data'};
- task=tasks.updateTask(owner,task.id,task.revision,{moduleRef},'module');
- expect(task.moduleRef).toEqual(moduleRef);
+ expect(task.projectIds).toEqual(['beta']);
  denied.add(c.id);
- expect(tasks.getTask(owner,task.id)).toMatchObject({projectIds:[],moduleRef:null});
+ expect(tasks.getTask(owner,task.id)).toMatchObject({projectIds:[]});
 });
 
 test('legacy single-project tasks retain their route and project across repeated migrations',()=>{
@@ -78,22 +75,21 @@ test('legacy single-project tasks retain their route and project across repeated
  store.database.exec("ALTER TABLE work_tasks DROP COLUMN project_ids_override; ALTER TABLE work_tasks DROP COLUMN module_ref; DELETE FROM schema_migrations WHERE key='task_project_attribution_001'");
  for(let iteration=0;iteration<2;iteration++){
   const upgraded=createTasks(store).getTask(owner,task.id);
-  expect(upgraded).toMatchObject({projectId:'legacy',projectIds:['legacy'],projectIdsMode:'auto',moduleRef:null,revision:1});
+  expect(upgraded).toMatchObject({projectId:'legacy',projectIds:['legacy'],projectIdsMode:'auto',revision:1});
  }
 });
 
 test('Agent commands cannot write manual project labels or expose a manual private project',()=>{
  const {tasks,owner,chat,denied}=setup(),agent={...owner,agentId:'a'};
- const moduleRef={projectId:'private',lane:'Private module'};
- const task=tasks.createTask(owner,{goal:'Work',assigneeAgentId:'a',projectId:'route',projectIds:['visible','private','route'],moduleRef},'owner-create');
+ const task=tasks.createTask(owner,{goal:'Work',assigneeAgentId:'a',projectId:'route',projectIds:['visible','private','route']},'owner-create');
  const c=chat('visible');
  tasks.attachExecution(owner,task.id,task.revision,c.id,'attach');
- expect(tasks.getTask(agent,task.id)).toMatchObject({projectIds:['visible','route'],moduleRef:null});
+ expect(tasks.getTask(agent,task.id)).toMatchObject({projectIds:['visible','route']});
  denied.add(c.id);
  const edited=tasks.updateTask(agent,task.id,2,{goal:'Changed'},'agent-edit');
- expect(edited).toMatchObject({projectIds:['route'],moduleRef:null});
- expect(tasks.getTask(owner,task.id)).toMatchObject({projectIds:['visible','private','route'],moduleRef});
- for(const patch of [{projectIds:[]},{projectIds:null},{moduleRef:null}]){
+ expect(edited).toMatchObject({projectIds:['route']});
+ expect(tasks.getTask(owner,task.id)).toMatchObject({projectIds:['visible','private','route']});
+ for(const patch of [{projectIds:[]},{projectIds:null}]){
   expect(()=>tasks.updateTask(agent,task.id,edited.revision,patch,'agent-label')).toThrow(expect.objectContaining({code:'forbidden'}));
  }
  expect(()=>tasks.createTask(agent,{goal:'New',projectIds:['private']},'agent-create')).toThrow(expect.objectContaining({code:'forbidden'}));
@@ -142,12 +138,11 @@ test('read-only observation reports project labels within the observer’s own s
  expect((await snapshot()).projectIds).toEqual(['visible']);
 });
 
-test('inferred projects and modules require both current membership and readable executions',async()=>{
+test('inferred projects require both current membership and readable executions',async()=>{
  const {store,tasks,owner,chat}=setup(),agent={...owner,agentId:'a'};
- const c=chat('','private'),moduleRef={projectId:'private',lane:'Confidential module'};
+ const c=chat('','private');
  let task=tasks.createTask(owner,{goal:'Membership',projectId:'route',assigneeAgentId:'a'},'membership');
  task=tasks.attachExecution(owner,task.id,task.revision,c.id,'attach');
- task=tasks.updateTask(owner,task.id,task.revision,{moduleRef},'module');
  const executionId=task.executions[0].id;
  let member=false,readable=true;
  const scoped=createTasks(store,{
@@ -157,15 +152,15 @@ test('inferred projects and modules require both current membership and readable
  const view=()=>scoped.getTask(agent,task.id);
  const observe=async()=>(await scoped.observeTasks(agent))[0];
  const expectHidden=async()=>{
-  expect(view()).toMatchObject({projectId:'route',projectIds:['route'],moduleRef:null});
+  expect(view()).toMatchObject({projectId:'route',projectIds:['route']});
   expect((await observe()).projectIds).toEqual(['route']);
   for(const execution of scoped.listExecutions(agent,task.id))expect(execution).not.toHaveProperty('attributedProjectId');
  };
  await expectHidden();
  expect(scoped.getExecution(agent,executionId)).not.toHaveProperty('attributedProjectId');
- expect(tasks.getTask(agent,task.id)).toMatchObject({projectIds:['route'],moduleRef:null});
+ expect(tasks.getTask(agent,task.id)).toMatchObject({projectIds:['route']});
  member=true;
- expect(view()).toMatchObject({projectIds:['route','private'],moduleRef,executions:[{projectId:null,attributedProjectId:'private'}]});
+ expect(view()).toMatchObject({projectIds:['route','private'],executions:[{projectId:null,attributedProjectId:'private'}]});
  expect((await observe()).projectIds).toEqual(['route','private']);
  expect(scoped.executionForConversation(agent,c.id)).toMatchObject({attributedProjectId:'private'});
  task=tasks.updateTask(owner,task.id,task.revision,{projectIds:['route','private']},'manual');
@@ -173,5 +168,5 @@ test('inferred projects and modules require both current membership and readable
  await expectHidden();
  member=true;readable=false;
  await expectHidden();
- expect(tasks.getTask(owner,task.id)).toMatchObject({projectIds:['route','private'],moduleRef});
+ expect(tasks.getTask(owner,task.id)).toMatchObject({projectIds:['route','private']});
 });

@@ -147,8 +147,8 @@ it('bootstraps a minimal temporary executor without any user Agent or coordinato
 it('project goals and takeover keep executor context while archived projects retain records',async()=>{
  const cfg=await readConfig(home);await writeConfig(home,{...cfg.config,projects:[{id:'p',name:'Project',cwd:home,agentIds:[],resources:[],mcp:[],skills:[]}]},cfg.revision);
  const goal=await service.create(source,{goal:'Project goal',criteria,projectId:'p'},'project-goal');expect(goal).toMatchObject({projectId:'p',assigneeAgentId:null});
- const existing=tasks.createTask({userId:store.ownerUserId},{goal:'Other task',projectId:'p',assigneeAgentId:'executor',projectIds:['p','private'],moduleRef:{projectId:'private',lane:'Private module'}},'other');
- const adopted=await service.takeover(source,{taskId:existing.id,expectedRevision:existing.revision,criteria},'adopt-project');expect(adopted).toMatchObject({projectId:'p',assigneeAgentId:'executor',projectIds:['p'],moduleRef:null});
+ const existing=tasks.createTask({userId:store.ownerUserId},{goal:'Other task',projectId:'p',assigneeAgentId:'executor',projectIds:['p','private']},'other');
+ const adopted=await service.takeover(source,{taskId:existing.id,expectedRevision:existing.revision,criteria},'adopt-project');expect(adopted).toMatchObject({projectId:'p',assigneeAgentId:'executor',projectIds:['p']});
  expect(tasks.getTask({userId:store.ownerUserId},existing.id).projectIds).toEqual(['p','private']);
  await service.configure(source,{kind:'project',action:'archive',id:'p'},'direct','archive-project',()=>{});
  const {assertExecutionAvailable}=await import('../server/conversation-context');

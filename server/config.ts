@@ -1,6 +1,4 @@
-import {blueprintBindings,publishBlueprintBindings} from './blueprint-bindings';
 import { responseStyles } from "../shared/response-style";
-import {isBlueprintPlanId} from '../shared/blueprint';
 import { renameSync, readFileSync } from "node:fs";
 import { createSkillCatalog } from "./skill-catalog";
 import { withSkillEvidenceRead } from "./skill-evidence";
@@ -25,7 +23,6 @@ import { isIdentityEmoji, projectIcons } from "../shared/identity";
 import { clawHubCatalogIdPattern, marketSkillImage } from "../shared/market";
 const mandalaAuthority = Symbol("mandala-config");
 const windowsReplaceBackoff = [15, 35] as const;
-const blueprintAuthority = Symbol("blueprint-config");
 const empty: Config = { version: 2, projects: [], agents: [] };
 const hash = (text: string) => createHash("sha256").update(text).digest("hex");
 function validateAgentEffort(value: unknown): asserts value is AgentEffort {
@@ -39,11 +36,15 @@ function normalizeConfig(value: unknown): Config {
   const c = value as Config | LegacyConfig;
   if (!c || !Array.isArray(c.projects) || !Array.isArray(c.agents))
     throw new Error("invalid configuration");
-  if (c.version === 2) return normalizeCatalog({ ...c, projects: c.projects.map(p => ({ ...p,
+  // The built-in project blueprint was removed; its settings in older homes are dropped on read.
+  if (c.version === 2) {
+    const {blueprintDefaultEnabled:_retiredDefault,...current}=c as Config & {blueprintDefaultEnabled?:unknown};
+    return normalizeCatalog({ ...current, projects: c.projects.map(({blueprintEnabled:_retiredEnabled,planId:_retiredPlan,...p}:Config['projects'][number]&{blueprintEnabled?:unknown;planId?:unknown}) => ({ ...p,
     cwd: p.workspaces !== undefined ? p.workspaces[0]?.cwd ?? "" : p.cwd,
     resources: p.workspaces !== undefined ? p.workspaces[0]?.resources ?? [] : p.resources,
     workspaces: projectWorkspaces(p),
   })) });
+  }
   if (c.version !== 1) throw new Error("invalid configuration");
   return {
     version: 2,
@@ -71,11 +72,6 @@ export function validateConfig(value: unknown): asserts value is Config {
   )
     invalid();
   if (c.responseStyle !== undefined && !responseStyles.includes(c.responseStyle)) invalid();
-  if (c.blueprintDefaultEnabled !== undefined && typeof c.blueprintDefaultEnabled !== 'boolean') invalid();
-  for (const project of c.projects) {
-    if (project.blueprintEnabled !== undefined && typeof project.blueprintEnabled !== 'boolean') invalid();
-    if (project.planId !== undefined && !isBlueprintPlanId(project.planId)) invalid();
-  }
   if (c.runtimes !== undefined && (!Array.isArray(c.runtimes) ||
       c.runtimes.some((cli) => !isCli(cli)) ||
       new Set(c.runtimes).size !== c.runtimes.length)) invalid();
@@ -311,7 +307,6 @@ export async function readConfig(
   home: string,
   options: { hydrateSkills?: boolean } = {},
 ): Promise<{ config: Config; revision: string }> {
-  const beforeRead=blueprintBindings(home);
   await mkdir(home, { recursive: true, mode: 0o700 });
   const path = join(home, "config.json");
   let text: string;
@@ -346,7 +341,6 @@ export async function readConfig(
     }));
   }
   const revision=hash(text);
-  if(blueprintBindings(home)===beforeRead)publishBlueprintBindings(home,revision,config);
   return { config, revision };
 }
 const writes = new Map<string, Promise<unknown>>();
@@ -368,18 +362,6 @@ export async function writeConfig(
       validateConfig(config);
       const previous = await readConfig(home);
       if (previous.revision !== expectedRevision) throw new Error("configuration changed");
-      for (const project of config.projects) {
-        const before = previous.config.projects.find(item => item.id === project.id);
-        if (authority !== blueprintAuthority) {
-          if (project.planId === undefined && before?.planId) project.planId = before.planId;
-          else if (project.planId !== before?.planId) throw new Error('Blueprint binding is managed by project settings');
-        }
-        if (project.blueprintEnabled === undefined && (before || config.blueprintDefaultEnabled !== undefined)) {
-          if (before?.blueprintEnabled !== undefined) project.blueprintEnabled = before.blueprintEnabled;
-          else if (before && previous.config.blueprintDefaultEnabled !== config.blueprintDefaultEnabled) project.blueprintEnabled = previous.config.blueprintDefaultEnabled ?? false;
-          else if (!before) project.blueprintEnabled = config.blueprintDefaultEnabled ?? false;
-        }
-      }
       if (authority !== mandalaAuthority) {
         const old = previous.config.mandala, next = config.mandala;
         if (JSON.stringify(old) !== JSON.stringify(next)) throw new Error("Mandala settings are system managed");
@@ -398,10 +380,8 @@ export async function writeConfig(
         agent.defaultEffort.cli !== agent.defaultCli || agent.models[agent.defaultCli] && agent.models[agent.defaultCli] !== agent.defaultEffort.model
       )) delete agent.defaultEffort;
       for (const p of config.projects) {
-        const existing = authority === blueprintAuthority ? previous.config.projects.find(project=>project.id===p.id)?.workspaces : undefined;
         for (const workspace of p.workspaces ?? []) {
           if (workspace.machineId !== undefined) continue;
-          if (existing?.some(old=>old.id===workspace.id&&old.machineId===workspace.machineId&&old.cwd===workspace.cwd)) continue;
           if (!workspace.cwd) {
             workspace.cwd = workspace.id === "default" ? join(home, "workspaces", p.id) : join(home, "workspaces", p.id, workspace.id);
             await mkdir(workspace.cwd, { recursive: true });
@@ -450,7 +430,6 @@ export async function writeConfig(
             await delay(wait);
           }
         }
-        publishBlueprintBindings(home,hash(text),config);
         codeGraphRevisions.set(home,(codeGraphRevisions.get(home)??0)+1);
         if(config.skillLibrary?.some(skill=>skill.versionRef)){const store=openStore(home);try{createSkillCatalog(home,store).recover(config);}finally{store.close();}}
       } catch(error){
@@ -476,11 +455,6 @@ export async function writeConfig(
   } finally {
     if (writes.get(home) === operation) writes.delete(home);
   }
-}
-
-// Lazy migration keeps old homes and ordinary configuration reads unchanged.
-export function writeBlueprintConfig(home:string, config:Config, expectedRevision:string) {
-  return writeConfig(home, config, expectedRevision, undefined, blueprintAuthority);
 }
 
 export async function ensureMandalaConfig(home: string, assertActive?:()=>void): Promise<{ config: Config; revision: string }> {

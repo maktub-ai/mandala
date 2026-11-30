@@ -4,7 +4,6 @@ const chat = '/api/conversations/:conversationId';
 const asset = '/api/v2/assets/:assetId';
 const task = '/api/v2/tasks/:taskId';
 export const COMMANDS = [
-  ...[['summary',[],true],['record',['result','decisions','lanes'],false],['report',['taskId'],true]].map(([name,boundFields,readOnly])=>command('blueprint '+name,'POST','/api/cli/invoke',{invocationOnly:true,boundTool:'blueprint_'+name,boundFields,readOnly})),
   command('progress report', 'POST', '/api/cli/invoke', { invocationOnly:true, boundTool:'progress_report', boundFields:['text','steps'] }),
   command('service status', 'GET', '/api/status'),
   command('workbench overview', 'GET', '/api/workbench'),

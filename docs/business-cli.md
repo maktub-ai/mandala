@@ -307,5 +307,3 @@ Mandala 的按需团队规划同时整理长期职责和已有能力。仅在当
 用户确认具体范围后，复用现有配置提议／确认机制。已有库对象用 ID 绑定；外部 Skill 可用 `skills: [{name, path}]` 绑定包含 `SKILL.md` 的完整目录，运行时准备会携带整个包。它是外部引用，后续会受源包修改影响，不等于导入不可变的托管版本。不能只注册正文而丢掉脚本和资源。
 
 新增原生 MCP 的跨 Runtime 导入、插件安装、凭据和全局库编辑，没有受限工具支持时保留为设置中的人工配置事项。发现不会暴露密钥，也不会代替用户授权。保存设置仅证明已配置；实际加载和安全工具调用必须另有目标 Runtime 证据，未验收则明确报告。草稿确认本身不自动启动模型或验证任务。
-
-When task creation returns `awaiting_confirmation`, the desktop shows a blueprint routing suggestion. Wait for the user to choose the project, module and observer. A review ID identifies a suggestion. Only a confirmed task can be delegated or started.

@@ -42,7 +42,7 @@ export function createTasks(store: Store, options: TaskOptions = {}) {
    projectId: row.project_id as string | null, assigneeAgentId: row.assignee_agent_id as string | null, originConversationId: row.origin_conversation_id as string | null, executions,
    participantAgentIds: db.prepare('SELECT agent_id FROM task_participants WHERE task_id=? ORDER BY agent_id').all(row.id as string).map(r=>r.agent_id as string),
    conversationIds:[],projectIds:row.project_ids_override===null?[]:parse<string[]>(row.project_ids_override),
-   projectIdsMode:row.project_ids_override===null?'auto':'manual',moduleRef:typeof row.module_ref==='string'&&row.module_ref.trimStart().startsWith('{')?parse<NonNullable<Task['moduleRef']>>(row.module_ref):null,
+   projectIdsMode:row.project_ids_override===null?'auto':'manual',
    state: row.state as Task['state'], waitingReason: row.waiting_reason as Task['waitingReason'], revision: Number(row.revision),
    continuationEpoch: Number(row.continuation_epoch), futureAutoResume: Boolean(row.future_auto_resume), completion: row.completion ? parse(row.completion) : null,
    legacyId: row.legacy_id as string | null, createdAt: row.created_at as string,
@@ -333,11 +333,10 @@ export function createTasks(store: Store, options: TaskOptions = {}) {
     db.prepare("UPDATE task_receipts SET delivery_state=CASE WHEN ?='succeeded' THEN 'consumed' ELSE delivery_state END,claim_error=? WHERE claimed_by_run_id=?").run(event.outcome, event.outcome === 'succeeded' ? null : event.outcome, run.id);
 
  };
- const validateProjectFields=(p:Principal,input:Pick<TaskInput,'projectIds'|'moduleRef'>)=>{
-  if(p.agentId!==undefined&&(input.projectIds!==undefined||input.moduleRef!==undefined))fail('forbidden',403);
-  const {projectIds,moduleRef}=input;
+ const validateProjectFields=(p:Principal,input:Pick<TaskInput,'projectIds'>)=>{
+  if(p.agentId!==undefined&&input.projectIds!==undefined)fail('forbidden',403);
+  const {projectIds}=input;
   if(projectIds!=null&&(!Array.isArray(projectIds)||projectIds.some(id=>!nonempty(id))||new Set(projectIds).size!==projectIds.length))fail('invalid_task',422);
-  if(moduleRef!=null&&(typeof moduleRef!=='object'||Array.isArray(moduleRef)||Object.keys(moduleRef).some(key=>!['projectId','lane'].includes(key))||!nonempty(moduleRef.projectId)||!nonempty(moduleRef.lane)))fail('invalid_task',422);
  };
  const validateInput = (input: Required<TaskInput>) => {
   if (typeof input.automaticProgress!=='boolean' || !nonempty(input.goal) || !['delivery','checks','human'].includes(input.acceptance) ||
@@ -364,12 +363,12 @@ export function createTasks(store: Store, options: TaskOptions = {}) {
   return db.prepare('SELECT * FROM work_tasks WHERE owner_user_id=? ORDER BY created_at DESC,id').all(p.userId).map(taskRow).filter(task=>p.agentId===undefined||p.agentId===task.creatorAgentId||p.agentId===task.assigneeAgentId||task.participantAgentIds.includes(p.agentId)||task.executions.some(execution=>execution.agentId===p.agentId));
  };
  const prepareCreate = (p: Principal, submitted: TaskInput, commandKey: string, creationSource?:'system', sourceChat?:string) => {
-   if(!submitted||typeof submitted!=='object'||Array.isArray(submitted)||Object.keys(submitted).some(key=>!['goal','criteria','acceptance','projectId','assigneeAgentId','originConversationId','participantAgentIds','automaticProgress','projectIds','moduleRef'].includes(key)))fail('invalid_task',422);
+   if(!submitted||typeof submitted!=='object'||Array.isArray(submitted)||Object.keys(submitted).some(key=>!['goal','criteria','acceptance','projectId','assigneeAgentId','originConversationId','participantAgentIds','automaticProgress','projectIds'].includes(key)))fail('invalid_task',422);
    validateProjectFields(p,submitted);
    const chat=sourceChat?store.getConversation(sourceChat):null;
    const {goal,criteria=[],acceptance='human',projectId=chat?.projectId||null,assigneeAgentId=chat?.purpose==='mandala-main'?null:chat?.agentId||null,participantAgentIds=[],automaticProgress=true}=submitted;
    const originConversationId=sourceChat??submitted.originConversationId??null;
-   const input:Required<TaskInput>={goal,criteria,acceptance,projectId,assigneeAgentId,originConversationId,participantAgentIds,automaticProgress,projectIds:submitted.projectIds??null,moduleRef:submitted.moduleRef??null};validateInput(input);
+   const input:Required<TaskInput>={goal,criteria,acceptance,projectId,assigneeAgentId,originConversationId,participantAgentIds,automaticProgress,projectIds:submitted.projectIds??null};validateInput(input);
    const createBody = { action: 'create', input:submitted,...(creationSource?{creationSource}:{}) };
    const body = sourceChat?{...createBody,sourceChat}:createBody;
    return { commit: () => {
@@ -378,9 +377,9 @@ export function createTasks(store: Store, options: TaskOptions = {}) {
     validateLinks(p,input);
     if (previous) return taskView(p,getTask(p, previous.task_id as string));
     const id = randomUUID();
-    db.prepare(`INSERT INTO work_tasks(id,owner_user_id,creator_agent_id,goal,criteria,acceptance,project_id,assignee_agent_id,origin_conversation_id,state,revision,continuation_epoch,future_auto_resume,created_at,automatic_progress,project_ids_override,module_ref)
-     VALUES (?,?,?,?,?,?,?,?,?,'todo',1,0,0,?,?,?,?)`).run(id, p.userId, p.agentId ?? null,
-     input.goal, JSON.stringify(input.criteria), input.acceptance, input.projectId, input.assigneeAgentId, input.originConversationId, new Date().toISOString(),Number(input.automaticProgress),input.projectIds===null?null:JSON.stringify(input.projectIds),input.moduleRef===null?null:JSON.stringify(input.moduleRef));
+    db.prepare(`INSERT INTO work_tasks(id,owner_user_id,creator_agent_id,goal,criteria,acceptance,project_id,assignee_agent_id,origin_conversation_id,state,revision,continuation_epoch,future_auto_resume,created_at,automatic_progress,project_ids_override)
+     VALUES (?,?,?,?,?,?,?,?,?,'todo',1,0,0,?,?,?)`).run(id, p.userId, p.agentId ?? null,
+     input.goal, JSON.stringify(input.criteria), input.acceptance, input.projectId, input.assigneeAgentId, input.originConversationId, new Date().toISOString(),Number(input.automaticProgress),input.projectIds===null?null:JSON.stringify(input.projectIds));
     db.prepare('INSERT INTO task_creation_sources VALUES (?,?)').run(id,p.agentId?'agent':creationSource??'user');
     writeLinks(id,input);
     if(chat?.agentId&&chat.purpose!=='mandala-main'&&chat.agentId===assigneeAgentId&&(chat.projectId||null)===projectId&&
@@ -392,13 +391,12 @@ export function createTasks(store: Store, options: TaskOptions = {}) {
     store.enqueueOutbox({ type: 'task.created', aggregateId: id, aggregateRevision: 1, causationId: commandKey, payload: { taskId: id } });
 
     const created=taskView(p,loadTask(id));
-    if(input.moduleRef&&!created.projectIds.includes(input.moduleRef.projectId))fail('invalid_task',422);
     return created;
    } };
  };
  const commitUpdateTask = (p:Principal,id:string,revision:number,patch:TaskPatch,commandKey:string,body:unknown):Task => {
     const previous=replay(p,commandKey,body).row,task=getTask(p,id);
-    if(!patch||typeof patch!=='object'||Array.isArray(patch)||Object.keys(patch).some(key=>!['goal','criteria','projectId','assigneeAgentId','originConversationId','participantAgentIds','state','automaticProgress','projectIds','moduleRef'].includes(key)))fail('invalid_task',422);
+    if(!patch||typeof patch!=='object'||Array.isArray(patch)||Object.keys(patch).some(key=>!['goal','criteria','projectId','assigneeAgentId','originConversationId','participantAgentIds','state','automaticProgress','projectIds'].includes(key)))fail('invalid_task',422);
     validateProjectFields(p,patch);
     const updated={...task,...patch};validateInput(updated);validateLinks(p,updated,task);
     if(patch.state!==undefined&&!['todo','running','waiting','review'].includes(patch.state))fail('invalid_task',422);
@@ -408,13 +406,10 @@ export function createTasks(store: Store, options: TaskOptions = {}) {
     if(patch.assigneeAgentId!==undefined&&patch.assigneeAgentId!==task.assigneeAgentId&&db.prepare("SELECT id FROM task_runs WHERE task_id=? AND state IN ('queued','starting','running','approval','unknown')").get(id))fail('assignment_unavailable',409);
     const state=patch.state??task.state,reason=state==='waiting'?(patch.state==='waiting'?'input':task.waitingReason??'input'):null;
     db.prepare('UPDATE work_tasks SET goal=?,criteria=?,project_id=?,assignee_agent_id=?,origin_conversation_id=?,state=?,waiting_reason=?,automatic_progress=?,revision=revision+1 WHERE id=?').run(updated.goal,JSON.stringify(updated.criteria),updated.projectId,updated.assigneeAgentId,updated.originConversationId,state,reason,Number(updated.automaticProgress),id);
-    if(patch.projectIds!==undefined||patch.moduleRef!==undefined){
+    if(patch.projectIds!==undefined){
      const previousOverride=task.projectIdsMode==='manual'?task.projectIds:null;
      const manual=patch.projectIds===undefined?previousOverride:patch.projectIds;
-     const proposed:Task={...updated,projectIds:manual??[],projectIdsMode:manual===null?'auto':'manual'};
-     const visible=taskView(p,proposed);
-     if(patch.moduleRef&&!visible.projectIds.includes(patch.moduleRef.projectId))fail('invalid_task',422);
-     db.prepare('UPDATE work_tasks SET project_ids_override=?,module_ref=? WHERE id=?').run(manual===null?null:JSON.stringify(manual),visible.moduleRef?JSON.stringify(visible.moduleRef):null,id);
+     db.prepare('UPDATE work_tasks SET project_ids_override=? WHERE id=?').run(manual===null?null:JSON.stringify(manual),id);
     }
     writeLinks(id,updated);saveCommand(p,commandKey,body,id,null);
     store.enqueueOutbox({type:'task.updated',aggregateId:id,aggregateRevision:revision+1,causationId:commandKey,payload:{taskId:id,...(state!==task.state?{state}:{})}});

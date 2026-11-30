@@ -1,4 +1,3 @@
-import {migrateLegacyBlueprint} from './blueprint-migration';
 import { claimServiceHome } from './service-home-lock';
 import { claimServiceRecord, handleServiceControl, removeServiceRecord, type IdleStopResult } from '../desktop/service-discovery';
 import { productEnv, productHome } from "../cli/product-env.mjs";
@@ -44,7 +43,6 @@ const serviceHome=claimServiceHome(home);
 process.once('exit',()=>{try{serviceHome.release();}catch{/* An unsafe replaced lock is never removed. */}});
 const setupToken = process.env.MANDALA_DESKTOP === "1" ? randomBytes(32).toString("base64url") : undefined;
 const serviceRecord = (persistentDesktop || Boolean(process.env.MANDALA_ACCOUNT_WORKER_KEY)) ? claimServiceRecord(home, `http://127.0.0.1:${reservedPort}`, setupToken!) : undefined;
-await migrateLegacyBlueprint(home).catch(()=>console.warn('Legacy blueprint upgrade pending; the installed extension and original files are retained.'));
 const startupConfig=await readConfig(home);
 await migrateWorkspace(home, "apply");
 const store = openStore(home);

@@ -101,7 +101,7 @@ const manager = createSessionManager(
   id => { void systemTasks.onSettled(id).catch(() => {}); },
   id => { void systemTasks.onMessage(id).catch(() => {}); },
   memoryRuntime,
-  {routeGenerate:async(_config,prompt)=>{const {projects}=JSON.parse(prompt.split('SOURCE_JSON:\n')[1]);const p=projects[0];return JSON.stringify({projectId:p.id,lane:p.modules[0]??null,assigneeAgentId:p.observers[0]?.id??null});}, wikiGenerate:wikiFixtureGenerate,generate:async(_config,prompt)=>prompt.includes('skill-learning-fixture')?JSON.stringify({action:'new',name:'dialogue-inspect',content:'---\nname: dialogue-inspect\ndescription: Inspect a persisted fixture result\n---\nRead back stored state and verify related states.'}):JSON.stringify({action:'skip'})},
+  {wikiGenerate:wikiFixtureGenerate,generate:async(_config,prompt)=>prompt.includes('skill-learning-fixture')?JSON.stringify({action:'new',name:'dialogue-inspect',content:'---\nname: dialogue-inspect\ndescription: Inspect a persisted fixture result\n---\nRead back stored state and verify related states.'}):JSON.stringify({action:'skip'})},
 );
  const systemTasks = createSystemTasks({ home, store, memoryRuntime, loadConfig: async () => (await readConfig(home)).config,
   generate: async (_config, prompt) => {
@@ -113,7 +113,7 @@ memoryRuntime.start();
 manager.knowledgeBase.start();
 const automations = createAutomations({ home, store, manager, loadConfig: async () => (await readConfig(home)).config });
 automations.start();
-const apiServer = createHttpServer({blueprintDraftGenerate:async()=>['编辑器','同步服务'],taskDraftGenerate:async(description)=>({goal:description,criteria:[]}),requireIdentity:false, home, store, manager, systemTasks, automations, memoryRuntime, market: createMarket(home, marketSource) });
+const apiServer = createHttpServer({taskDraftGenerate:async(description)=>({goal:description,criteria:[]}),requireIdentity:false, home, store, manager, systemTasks, automations, memoryRuntime, market: createMarket(home, marketSource) });
 const server = createServer(async(req,res)=>{
   if (req.method === 'GET' && req.url?.startsWith('/__test__/response-instructions?')) {
     const id = new URL(req.url, 'http://127.0.0.1').searchParams.get('conversationId') ?? '';

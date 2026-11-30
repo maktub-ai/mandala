@@ -4,7 +4,7 @@ export function humanOutput(argv, env, tty) {
   return !context && !argv.includes('--json') && (argv.includes('--human') || Boolean(tty));
 }
 const groups = {
-  blueprint: 'Project blueprint and progress', mandala: 'Mandala coordination', progress: 'Agent progress updates',
+  mandala: 'Mandala coordination', progress: 'Agent progress updates',
   service: 'Local service status', workbench: 'Workspace overview', workspace: 'Search workspace content', usage: 'Observed model usage',
   config: 'Workspace configuration', agents: 'Agent identities', projects: 'Project configuration', project: 'Project membership',
   directories: 'Browse local directories', capabilities: 'Available and effective capabilities', models: 'Native model catalog', cli: 'Native CLI status',

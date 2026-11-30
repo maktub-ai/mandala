@@ -2,7 +2,6 @@ import type {ReactNode} from 'react';
 import type {Task} from '../shared/tasks';
 import type {Config} from '../shared/types';
 import {taskProjectIds} from './object-scope';
-import {BlueprintGroupSummary} from './ProjectBlueprint';
 import IdentityAvatar from './IdentityAvatar';
 import Icon from './ui/Icon';
 import {useLanguage} from './i18n';
@@ -29,9 +28,9 @@ export function groupTasksByIdentity(tasks:readonly Task[],mode:TaskGrouping) {
  return groups;
 }
 
-export default function TaskIdentityGroups({tasks,grouping,config,onOpen,children,className='',showBlueprint=true}:{
+export default function TaskIdentityGroups({tasks,grouping,config,onOpen,children,className=''}:{
  tasks:readonly Task[]; grouping:TaskGrouping; config:Config; onOpen:(path:string)=>void;
- children:(members:Task[])=>ReactNode; className?:string; showBlueprint?:boolean;
+ children:(members:Task[])=>ReactNode; className?:string;
 }) {
  const {text:say}=useLanguage();
  return <>{[...groupTasksByIdentity(tasks,grouping)].map(([id,members])=>{
@@ -47,7 +46,6 @@ export default function TaskIdentityGroups({tasks,grouping,config,onOpen,childre
    <header><h2>{identity?<IdentityAvatar identity={identity} kind={grouping} size={18}/>:<Icon name={grouping} size={16}/>}<span>{name}</span></h2>
     {path&&<a href={path} onClick={event=>{if(event.button===0&&!event.metaKey&&!event.ctrlKey&&!event.shiftKey&&!event.altKey){event.preventDefault();onOpen(path);}}}>{say('打开项目','Open project')}<Icon name="arrowRight" size={13}/></a>}
    </header>
-   {showBlueprint&&project&&(project.blueprintEnabled??config.blueprintDefaultEnabled)&&<BlueprintGroupSummary projectId={project.id}/>}
    {children(members)}
   </section>;
  })}</>;
