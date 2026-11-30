@@ -121,3 +121,11 @@ App 只从已合入并同步远端的干净 `main` 固定提交构建。构建�
 日常 `main` 合并与远端同步、独立本地服务发布、桌面 App 更新分别记录。桌面构建、手动更新、正常停机、备份／回退与签名边界以 [桌面说明](desktop.md) 为准；`release:local` 更新的是独立服务，不会替换 `/Applications/Mandala.app`。当前已有 Electron 桌面构建；DMG 默认在 macOS 本机用 `npm run desktop:build` 生成，安装包核对源提交、版本和校验和。版本化云端工作流仅保留手动入口，不由 Tag 自动触发。默认同步主线不自动启用发布 Hook、重启服务或替换 App。
 
 CI 配置依据：[GitHub Workflow syntax](https://docs.github.com/en/actions/reference/workflows-and-actions/workflow-syntax)、[Node.js 构建与测试](https://docs.github.com/en/actions/tutorials/build-and-test-code/nodejs)。
+
+
+### 公开桌面版检查清单
+
+1. 固定用户确认的版本和干净的远端 `main` SHA。Dev v0.0.1 的 tag 是 `v0.0.1-dev`，构建值是 `0.0.1-dev`。Mac 和 Windows 均使用同一个 `MANDALA_VERSION`（从 tag 去掉 `v`）；不要用 `package.json` 的本地默认值。开发版标题可写作 Mandala Dev v0.0.1，但官网数字、tag、两个文件名和包内元数据的核心版本必须全部是 0.0.1。
+2. 从同一 SHA 构建 Mac arm64 DMG 和 Windows x64 EXE。分别检查安装包内的 App 版本及 `runtime/build.json`（版本、平台、架构、提交、`sourceDirty: false`）；不要用改文件名代替重建。生成 `SHA256SUMS.txt` 并与两个包一起上传。从 GitHub 检查上传后的文件名、大小及 SHA-256，再公开发布。
+3. 未签名／未公证状态和实际测试结果按实写入说明。若新版本号在 SemVer 上低于旧包，旧 App 不会自动提示降级，在发行说明中提示手动安装。不能放宽正式版的预览过滤或签名检查来绕过。
+4. 版本替换时先备份旧 Release 的说明和资产，并验证新版 GitHub Latest 和两个匿名下载。若官网按 SemVer 仍选出待撤下的旧版，先用官网逻辑验证新版单独存在时的两个按钮，再撤下经授权的旧 Release（保留 tag）。等网站缓存刷新后，匿名检查 `/api/releases`、官网两个按钮的可见版本和真实链接；确认都指向同一新版，不能只看 Release 标题。
