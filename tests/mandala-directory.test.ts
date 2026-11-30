@@ -32,7 +32,7 @@ it('provides a bounded, current coordinator introduction without granting direct
  const many={...config,agents:[config.agents[0],...Array.from({length:100},(_,i)=>({...config.agents[1],id:'worker-'+i,name:'N'.repeat(2000)}))]};
  const text=mandalaInstructions(many,{agentId:'main',purpose:'mandala-main'} as Conversation);
  expect(text).toContain("user's system coordinator");expect(text).toContain('Before asking the user to restate');
- expect(text).toContain('MANDALA_DIRECTORY_SUMMARY_JSON');expect(text.length).toBeLessThan(14000);
+ expect(text).toContain('MANDALA_DIRECTORY_SUMMARY_JSON');expect(text.length).toBeLessThan(14600);
  expect(text).not.toContain('PRIVATE');expect(text).toContain('metadata, never filesystem or memory access');
  config.agents[1].name='Renamed researcher';
  expect(mandalaInstructions(config,{agentId:'main'} as Conversation)).toContain('Renamed researcher');

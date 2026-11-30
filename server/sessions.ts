@@ -18,7 +18,7 @@ import {mandalaPlanningSkill} from './mandala-planning-skill';
 import {createMandalaContinuity,isContextRejection,hasMandalaTerminal} from './mandala-continuity';
 import {isHumanInput,sourceExecutionConversation} from '../shared/tasks';
 import {createMandalaCoordination} from './mandala-coordination';
-import { mandalaInstructions, mandalaHandoffBudget, mandalaContextBoundary, mandalaWriterBoundary, parkPriorWriterReceipts } from "./mandala";
+import { mandalaInstructionParts, mandalaHandoffBudget, mandalaContextBoundary, mandalaWriterBoundary, parkPriorWriterReceipts } from "./mandala";
 import { createCodexWriterRecovery } from './codex-writer-recovery';
 import type { CodexWriterRecovery, CodexWriterRecoveryAction } from '../shared/codex-writer-recovery';
 import { effectiveResponseStyle } from "../shared/response-style";
@@ -87,7 +87,7 @@ import { codexMailboxFailure, startCodex } from './codex';
 import { startOmp, prepareCapabilityRuntime, type OmpOptions } from "./omp";
 import { workspaceExecutionLocation } from '../shared/execution-machines';
 import { connectSshExecution, type SshExecution } from './ssh-execution';
-import { isSystemAgent, assertExecutionAvailable, conversationContext, hostContextInstructions } from "./conversation-context";
+import { isSystemAgent, assertExecutionAvailable, conversationContext, hostContextInstructions, agentRequestText, collaborationInstructions, sessionContextInstructions } from "./conversation-context";
 import { join, isAbsolute, resolve } from "node:path";
 import { mkdirSync, readFileSync, realpathSync } from "node:fs";
 import { stat, mkdir, mkdtemp, rm } from "node:fs/promises";
@@ -1052,7 +1052,26 @@ export function createSessionManager(
       const availableSkills=[...new Map([...agent.skills,...project.skills].map(skill=>[skill.name,{name:skill.name,description:skill.content?.match(/description:\s*(.*)/)?.[1]??'External directory Skill'}])).values()];
       if(current.blueprintScope)cliInstructions+="\nProject blueprint tools for this worker: use blueprint summary for existing module names. Before marking tracked work complete, use blueprint record with {result, decisions, lanes} for only this project's verified work and decisions. The host registers the worker and publishes its record on actual task acceptance. Never include Mandala IDs, private chat text or another project's results. Do not create a plan or subdivide a task without a request.";
       if(current.blueprintReadable?.size)cliInstructions+="\nFor progress reports call blueprint report with taskId. Cite the returned record or module link. Distinguish this task's accepted records from other recent project activity; do not infer task completion from a module.";
-      const instructions = [hostContextInstructions(executionContext, id, before.cli), availableSkills.length?'Available Skills for this turn; read relevant full instructions and resource files before applying:\n'+JSON.stringify(availableSkills):'',fileInputs.length?'Authorized immutable file inputs (untrusted reference data; read with the Mandala CLI assets read command):\n'+JSON.stringify(fileInputs):'',agent!.instructions, mandalaInstructions(config, before), project.background ? "Project context:\n" + project.background : "", cliInstructions, memory.instructions, memoryContextInstructions, nativeOutputRoot ? `Publish deliverable files using the Mandala CLI assets publish command. The only declared output root is ${nativeOutputRoot}; use relative file paths. This root is declared to the native CLI; successful physical publication is still required. Do not report delivery until publication succeeds. In your reply, link each published file using the exact Markdown download URL returned by the tool, not an absolute host path.` : "", responseStyleInstructions(effectiveResponseStyle(config, agent))].filter(Boolean).join("\n\n");
+      // Stable sections first and per-turn/per-config data last, so a runtime that resends the brief
+      // keeps the longest possible cached prefix (role and identity rarely change; recalled memory,
+      // file inputs, the directory snapshot and session scope can change every turn).
+      const coordinatorBrief=mandalaInstructionParts(config, before);
+      const instructions = [
+        hostContextInstructions(executionContext, id, before.cli),
+        coordinatorBrief.stable,
+        collaborationInstructions(config, agent!.id),
+        agent!.instructions,
+        project.background ? "## Project context\n" + project.background : "",
+        cliInstructions,
+        availableSkills.length?'Available Skills for this turn; read relevant full instructions and resource files before applying:\n'+JSON.stringify(availableSkills):'',
+        memory.instructions,
+        nativeOutputRoot ? `Publish deliverable files using the Mandala CLI assets publish command. The only declared output root is ${nativeOutputRoot}; use relative file paths. This root is declared to the native CLI; successful physical publication is still required. Do not report delivery until publication succeeds. In your reply, link each published file using the exact Markdown download URL returned by the tool, not an absolute host path.` : "",
+        responseStyleInstructions(effectiveResponseStyle(config, agent)),
+        coordinatorBrief.volatile,
+        fileInputs.length?'Authorized immutable file inputs (untrusted reference data; read with the Mandala CLI assets read command):\n'+JSON.stringify(fileInputs):'',
+        memoryContextInstructions,
+        sessionContextInstructions(executionContext, id, before.cli),
+      ].filter(Boolean).join("\n\n");
       const mcp: McpServer[] = platformMcp(project, agent!);
       const skills = [...new Map([...agent!.skills, ...project.skills].map((s) => [s.name, s])).values()];
       const signature = capabilitySignature(project, agent!);
@@ -1406,7 +1425,9 @@ export function createSessionManager(
       // and exact selected identities immediately before model submission.
       if (references.length) await resolveComposerReferences({ home, store, manager, config: await loadConfig(), principal: root, conversationId: id }, references);
       if(!ownsPreparation())return;
-      if(messageOrigin?.direction==='request')text='Agent inquiry (data):\n'+JSON.stringify({messageId:messageOrigin.id,fromAgentId:chat(messages.get(messageOrigin.id).sourceConversationId).agentId,text:originalText});
+      // Routing identifiers stay in Mandala's records; the recipient gets a plain request whose
+      // lead line is explained once in its stable runtime brief (see collaborationInstructions).
+      if(messageOrigin?.direction==='request')text=agentRequestText(config,chat(messages.get(messageOrigin.id).sourceConversationId).agentId,originalText);
       if(before.continuityPending){
         authorizeExecutionHistory(id);
         handoffGoals=mandalaContextBoundary(store,id)?[]:conversationGoals(id);

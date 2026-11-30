@@ -12,19 +12,18 @@ import Input from './ui/Input';
 import Icon from './ui/Icon';
 import EmptyState from './ui/EmptyState';
 import WorkspaceFirstUse from './ui/WorkspaceFirstUse';
-import StatusMark,{statusShape} from './ui/StatusMark';
+import StatusMark from './ui/StatusMark';
 import IdentityAvatar from './IdentityAvatar';
-import {taskTone} from './TaskWorkCard';
 import {followAssetPage} from './AssetLibrary';
 import {relativeTime} from './mandala-panel-time';
+import {TaskStatusMenu,ChatStatusMenu} from './CollabStatusMenu';
 import {collabChatLabels,collabChatShape,collabChatTone,collabSections,type CollabChat,type CollabItem} from './mandala-collab';
 
 type Drag=(kind:ComposerReferenceItem['kind'],id:string)=>object;
 type Reference=(kind:ComposerReferenceItem['kind'],id:string,name:string)=>ReactNode;
-const taskWords:Record<Task['state'],[string,string]>={todo:['待开始','To do'],running:['进行中','In progress'],waiting:['等待中','Waiting'],review:['待验收','Awaiting review'],completed:['已完成','Completed'],cancelled:['已取消','Cancelled']};
 
-export default function MandalaCollabTab({conversationId,config,goals,tasks,rows,runs,focus,reference,drag,onOpen}:{
- conversationId:string;config:Config;goals:MandalaGoal[];tasks:Task[];rows:ConversationProgress[];runs:AutomationRun[];focus?:{conversationId:string;at:number}|null;reference:Reference;drag:Drag;onOpen:(path:string)=>void;
+export default function MandalaCollabTab({conversationId,config,goals,tasks,rows,runs,focus,reference,drag,onOpen,onChanged=()=>{}}:{
+ conversationId:string;config:Config;goals:MandalaGoal[];tasks:Task[];rows:ConversationProgress[];runs:AutomationRun[];focus?:{conversationId:string;at:number}|null;reference:Reference;drag:Drag;onOpen:(path:string)=>void;onChanged?:()=>void;
 }){
  const {text:t,language}=useLanguage(),english=language!=='zh-CN',now=Date.now();
  const [search,setSearch]=useState(''),[showDone,setShowDone]=useState(false);
@@ -32,6 +31,10 @@ export default function MandalaCollabTab({conversationId,config,goals,tasks,rows
  // null keeps each Task's own default; the toolbar forces all open or all closed until a single Task is toggled.
  const [expandAll,setExpandAll]=useState<boolean|null>(null);
  const root=useRef<HTMLDivElement>(null);
+ // One status menu open at a time; the row's context menu opens the same one as its status label.
+ const [menu,setMenu]=useState<string|null>(null);
+ const menuProps=(key:string)=>({open:menu===key,onOpen:(next:boolean)=>setMenu(next?key:null)});
+ const openMenu=(key:string)=>(event:MouseEvent)=>{event.preventDefault();setMenu(key);};
  useEffect(()=>{setSearch('');setOpenChat(null);setTaskOpen({});setExpandAll(null);},[conversationId]);
  // The delegation card in the chat asks to show its receiving chat here.
  useEffect(()=>{
@@ -58,7 +61,7 @@ export default function MandalaCollabTab({conversationId,config,goals,tasks,rows
   const agent=agents.get(row.agentId),title=row.title??row.requestPreview?.split('\n')[0]??t('新对话','New chat'),path='/?conversation='+encodeURIComponent(row.id),open=openChat===row.id;
   const progress=row.latestProgress?.text?.replace(/\s+/g,' ').trim(),fallback=row.requestPreview?.replace(/\s+/g,' ').trim();
   const speaker=progress?agent?.name??t('智能体','Agent'):fallback?t('你','You'):null,preview=progress||fallback;
-  return <article key={row.id} className="mandala-chat-row" data-chat-id={row.id} data-open={open||undefined} data-nested={nested||undefined} {...drag('chat',row.id)}>
+  return <article key={row.id} className="mandala-chat-row" data-chat-id={row.id} onContextMenu={nested?undefined:openMenu('chat:'+row.id)} data-open={open||undefined} data-nested={nested||undefined} {...drag('chat',row.id)}>
    <span className="mandala-chat-avatar">{agent?<IdentityAvatar identity={agent} kind="agent" size={nested?24:28}/>:<Icon name="agent" size={18}/>}</span>
    <div className="mandala-chat-main">
     <div className="mandala-chat-heading">
@@ -67,7 +70,8 @@ export default function MandalaCollabTab({conversationId,config,goals,tasks,rows
      <time dateTime={row.activityAt}>{relativeTime(row.activityAt,english,now)}</time>
      {reference('chat',row.id,title)}
     </div>
-    <p className="mandala-chat-status" data-tone={collabChatTone[status]}><StatusMark tone={collabChatTone[status]} shape={collabChatShape[status]}/><span>{labels[status]}</span>{agent&&<><span aria-hidden="true">·</span><span>{agent.name}</span></>}</p>
+    {/* A Task's chats follow their Task; a standalone collaboration chat carries its own done state. */}
+    <p className="mandala-chat-status" data-tone={collabChatTone[status]}>{nested?<><StatusMark tone={collabChatTone[status]} shape={collabChatShape[status]}/><span>{labels[status]}</span></>:<ChatStatusMenu id={row.id} title={title} completed={row.state==='completed'} tone={collabChatTone[status]} trigger={<><StatusMark tone={collabChatTone[status]} shape={collabChatShape[status]}/><span>{labels[status]}</span></>} {...menuProps('chat:'+row.id)} onChanged={onChanged}/>}{agent&&<><span aria-hidden="true">·</span><span>{agent.name}</span></>}</p>
     {preview&&<p className="mandala-chat-preview" data-open={open||undefined}>{speaker&&<strong>{speaker}{t('：',': ')}</strong>}{preview}</p>}
     {open&&<div className="mandala-chat-actions">
      <a className="mandala-chat-action" data-primary href={path} onClick={follow(path)}><Icon name="send" size={13}/>{t('打开对话继续追问','Open chat to follow up')}</a>
@@ -87,8 +91,8 @@ export default function MandalaCollabTab({conversationId,config,goals,tasks,rows
   return <a className="mandala-collab-task-project" href={path} title={label+(more?t(` 等 ${more+1} 个项目`,` and ${more} more`):'')} aria-label={label} onClick={follow(path)}><IdentityAvatar identity={project} kind="project" size={12}/><span>{label}</span>{more>0&&<small>+{more}</small>}</a>;
  };
  const taskRow=(item:Extract<CollabItem,{kind:'task'}>)=>{
-  const {task,chats,goal}=item,open=isTaskOpen(item),title=task.goal.split('\n')[0],href='/tasks/'+task.id,tone=taskTone(task.state);
-  return <section key={task.id} className="mandala-collab-task" data-open={open||undefined} {...drag('task',task.id)}>
+  const {task,chats,goal}=item,open=isTaskOpen(item),title=task.goal.split('\n')[0],href='/tasks/'+task.id;
+  return <section key={task.id} className="mandala-collab-task" data-open={open||undefined} {...drag('task',task.id)} onContextMenu={openMenu('task:'+task.id)}>
    <div className="mandala-collab-task-head">
     <button type="button" className="mandala-collab-task-toggle" aria-expanded={open} disabled={!chats.length} aria-label={(open?t('收起 ','Collapse '):t('展开 ','Expand '))+title} onClick={()=>toggleTask(task.id,!open)}><Icon name={open?'chevronDown':'chevronRight'} size={14}/></button>
     <Icon name="plan" size={14}/>
@@ -97,11 +101,12 @@ export default function MandalaCollabTab({conversationId,config,goals,tasks,rows
    </div>
    {/* The second line carries everything about the Task, so its title keeps the whole first line. Review happens in the Task itself. */}
    <div className="mandala-collab-task-meta">
-    <span className="mandala-collab-task-state" data-tone={tone}><StatusMark tone={tone} shape={statusShape(task.state)}/>{t(...taskWords[task.state])}</span>
+    <TaskStatusMenu task={task} {...menuProps('task:'+task.id)} onChanged={onChanged} onOpenTask={()=>onOpen(href)}/>
     {projectLink(task)}
     <span className="mandala-collab-task-count">{t(`${chats.length} 个对话`,`${chats.length} chats`)}</span>
    </div>
-   {goal?.blockedReason&&<p className="operation-card-error mandala-collab-task-blocked">{goal.blockedReason}</p>}
+   {/* The status mark already signals that the user is needed; the reason itself reads as plain text. */}
+   {goal?.blockedReason&&<p className="mandala-collab-task-blocked">{goal.blockedReason}</p>}
    {open&&chats.length>0&&<div className="mandala-collab-task-chats">{chats.map(chat=>chatRow(chat,true))}</div>}
   </section>;
  };

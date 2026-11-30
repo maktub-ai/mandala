@@ -57,7 +57,7 @@ export default function MandalaPanels({conversationId,config,references,onRefere
  return <div className="mandala-panels"><MandalaPetCard name={mandalaName} onOpen={onOpen} active={visible}/><Tabs id="mandala-panel" label={say('Mandala 工作','Mandala work')} value={tab} onChange={setTab} options={[{value:'collab',label:say('协作','Collaboration')},{value:'teams',label:say('智能体','Agents')}]}/>
   <TabPanel id="mandala-panel" value={tab} className="mandala-panel-body">
    {loading?<LoadingState label={say('正在读取…','Loading…')}/>:error?<div role="alert"><p>{error}</p><Button onClick={()=>{setLoading(true);setRetry(value=>value+1);}}>{say('重试','Retry')}</Button></div>:<>
-   {tab==='collab'&&<MandalaCollabTab conversationId={conversationId} config={config} goals={goals} tasks={tasks} rows={rows} runs={schedules.runs} focus={focus} reference={reference} drag={drag} onOpen={onOpen}/>}
+   {tab==='collab'&&<MandalaCollabTab conversationId={conversationId} config={config} goals={goals} tasks={tasks} rows={rows} runs={schedules.runs} focus={focus} reference={reference} drag={drag} onOpen={onOpen} onChanged={()=>setRetry(value=>value+1)}/>}
    {tab==='teams'&&<MandalaTeamsTab config={config} agents={agents} groups={groups} rows={maintainedRows} tasks={tasks} rules={rules} expandAll={teamsExpanded} onExpandAll={()=>setTeamsExpanded(value=>!value)} reference={reference} drag={drag} onOpen={onOpen}/>}
    </>}
   </TabPanel><p className="mandala-panel-hint">{say('点击或拖动对话、任务、项目、Agent 可加入引用。','Click or drag a chat, Task, Project or Agent to reference it.')}</p>

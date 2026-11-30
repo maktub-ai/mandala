@@ -1,6 +1,6 @@
 import { expect, test } from 'vitest';
 import type { Config, Conversation } from '../shared/types';
-import { conversationContext, hostContextInstructions } from '../server/conversation-context';
+import { conversationContext, sessionContextInstructions } from '../server/conversation-context';
 
 function fixture() {
   const config: Config = { version: 2, agents: [], executionMachines: [{ id: 'dev', name: 'Dev', host: 'dev-server' }], projects: [{ id: 'project', name: 'Project', cwd: '/srv/project', agentIds: [], mcp: [], skills: [], resources: [], workspaces: [{ id: 'work', name: 'Server', cwd: '/srv/project', machineId: 'dev', resources: [] }] }] };
@@ -34,8 +34,8 @@ test('new workspace selection resolves the remote machine and host instructions 
   const { config } = fixture();
   const context = conversationContext(config, { projectId: 'project', workspaceId: 'work' }, '/local/fallback');
   expect(context.executionLocation).toMatchObject({ host: 'dev-server', cwd: '/srv/project' });
-  expect(hostContextInstructions(context, 'new-chat', 'codex')).toContain('dev-server');
-  expect(hostContextInstructions(context, 'new-chat', 'codex')).toContain('"kind":"ssh"');
+  expect(sessionContextInstructions(context, 'new-chat', 'codex')).toContain('dev-server');
+  expect(sessionContextInstructions(context, 'new-chat', 'codex')).toContain('"kind":"ssh"');
 });
 
 test('a pinned remote location remains readable when the directory group is removed', () => {

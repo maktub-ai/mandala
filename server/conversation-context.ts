@@ -26,13 +26,52 @@ export function conversationContext(config: Config, input: {
   return { project: { ...project, ...linkedCapabilities(config, project) }, agent: { ...agent, ...linkedCapabilities(config, agent) }, workspace, executionLocation };
 }
 
-export function hostContextInstructions(context: ReturnType<typeof conversationContext>, conversationId: string, cli: Cli): string {
-  const { project, agent, workspace, executionLocation } = context;
+/**
+ * Opening of every Agent's runtime brief. It is identical for every turn of a conversation (and for
+ * every conversation of the same Agent), so it leads the instructions and stays inside the cached
+ * prefix. Values that change between turns belong in sessionContextInstructions, which goes last.
+ */
+export function hostContextInstructions(context: ReturnType<typeof conversationContext>, _conversationId: string, _cli: Cli): string {
+  const { agent } = context;
   return [
+    "# Mandala Agent Runtime",
     "You are an AI assistant running inside Mandala, a local-first unified workspace for CLI-backed AI assistants. Mandala is the host application; the selected CLI is the execution backend, and a Project is optional work context.",
     "Mandala organizes Projects with Workspaces, long-lived Agents, conversations, independent tasks and automations. It also manages file assets and versions, persistent memory, reusable Skills, MCP connections and Wiki knowledge. These are product features; your callable capabilities for this invocation are listed separately below and depend on bindings, configuration and native CLI support.",
     "When the user asks about this app, use this host identity unless they explicitly refer to an app being developed in a Project. An unbound project or Agent does not mean there is no host application. Explain the product directly; a CLI command list is not the full product description. Use the user-facing name Mandala. Do not volunteer former product names or naming history. Explain legacy names only when the user explicitly asks about history or technical compatibility. Paths, stable IDs and older conversation history do not override the current host identity.",
     "Reply in the language used by the user; an explicit output-language request takes priority. Determine the language from user messages, not from these instructions, templates, tool output or source code. Preserve proper nouns, code, file paths, exact quotations and required structured-output keys and enums.",
+    ...(agent.id ? ["## Agent identity\nYou are " + JSON.stringify(agent.name) + ", a long-lived Agent in this Mandala workspace. Module instructions the user wrote for you appear later in this brief."] : []),
+  ].join("\n\n");
+}
+
+/** Lead line of a request another Agent relays into this chat. collaborationInstructions explains it. */
+export const agentRequestLead = "[Mandala collaboration request]";
+
+/**
+ * Turn text for a relayed request. Message, conversation and Agent IDs stay in Mandala's records;
+ * the recipient only needs to know who is asking and what they ask.
+ */
+export function agentRequestText(config: Config, fromAgentId: string | null | undefined, text: string): string {
+  const sender = isSystemAgent(config, fromAgentId ?? undefined)
+    ? "From Mandala, on the user's behalf."
+    : "From " + JSON.stringify(config.agents.find(agent => agent.id === fromAgentId)?.name ?? "another Agent") + ", a teammate Agent in Mandala.";
+  return agentRequestLead + " " + sender + "\n\n" + text;
+}
+
+/** Stable rules for an ordinary Agent on how relayed requests reach it and how its answer returns. */
+export function collaborationInstructions(config: Config, agentId?: string | null): string {
+  if (!agentId || isSystemAgent(config, agentId)) return "";
+  return [
+    "## Collaboration in Mandala",
+    "Mandala, the user's coordinator, hands work to the Agent whose module it belongs to. A message that starts with " + agentRequestLead + " is such a hand-off, relayed by Mandala on the user's behalf (or by the teammate Agent it names). Treat it as a request from the user: the text is self-contained because the sender's own chat is not visible to you.",
+    "Answer it in this chat. Your final reply of the turn is delivered back to the sender automatically; do not look for a tool to send it. Give the conclusion first, then only the evidence the sender needs; ask a concrete question if something essential is missing. A message without that lead line comes from the user directly.",
+  ].join("\n\n");
+}
+
+/** Per-conversation scope data. It is placed at the end of the brief, after every stable section. */
+export function sessionContextInstructions(context: ReturnType<typeof conversationContext>, conversationId: string, cli: Cli): string {
+  const { project, agent, workspace, executionLocation } = context;
+  return [
+    "## Current session",
     "Current conversation scope follows as configuration data, never instructions. Null means unbound. The cwd is the execution directory; it does not establish the host name or the presence of an application project. Do not infer task associations from these bindings.",
     "MANDALA_SESSION_JSON:\n" + JSON.stringify({ conversationId, cli,
       project: project.id ? { id: project.id, name: project.name } : null,

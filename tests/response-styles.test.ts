@@ -84,8 +84,10 @@ it.each(runtimeIds)("%s hands the next execution its effective style while prese
   expect(received.at(-1)).toContain(chat.id);
   expect(received.at(-1)).toContain("Available Skills for this turn");
   expect(received.at(-1)).toContain('"name":"source-check","description":"Check synthetic sources"');
-  expect(received.at(-1)!.indexOf("Available Skills for this turn")).toBeLessThan(received.at(-1)!.indexOf("Keep this Agent instruction"));
-  expect(received.at(-1)!.indexOf("Keep this Agent instruction")).toBeLessThan(received.at(-1)!.indexOf("Response style:"));
+  // Stable identity first, then capabilities, then style; per-turn data closes the brief.
+  expect(received.at(-1)!.indexOf("Keep this Agent instruction")).toBeLessThan(received.at(-1)!.indexOf("Available Skills for this turn"));
+  expect(received.at(-1)!.indexOf("Available Skills for this turn")).toBeLessThan(received.at(-1)!.indexOf("Response style:"));
+  expect(received.at(-1)!.indexOf("Response style:")).toBeLessThan(received.at(-1)!.indexOf("MANDALA_SESSION_JSON"));
   config.responseStyle = "explanatory"; expect(received).toHaveLength(1); finish();
   const history = store.listEvents(chat.id, 0).filter(event => event.kind === "text");
   expect(history).toHaveLength(1); expect(history[0].data).toMatchObject({ text: "Original final answer" });

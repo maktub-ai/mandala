@@ -210,7 +210,7 @@ a.mandala-rule-last:hover > svg:last-child,.mandala-rule:focus-within a.mandala-
 .mandala-collab-task-head + .mandala-collab-task-meta { margin-top:-4px; }
 .mandala-collab-task-title { flex:1 1 auto; }
 .mandala-collab-task-head:is(:hover,:focus-within) .mandala-reference { opacity:1; }
-.mandala-collab-task-blocked { margin:2px 0 4px 30px; font-size:var(--type-meta); }
+.mandala-collab-task-blocked { margin:2px 0 4px 36px; color:var(--text); font-size:var(--type-meta); line-height:18px; overflow-wrap:anywhere; }
 .mandala-collab-task-chats { margin:2px 0 6px 7px; padding-left:12px; border-left:1px solid var(--border); }
 :is(.mandala-collab-task-title,a.mandala-collab-run):focus-visible { outline:2px solid var(--focus); outline-offset:2px; border-radius:4px; }
 
@@ -227,3 +227,25 @@ a.mandala-rule-last:hover > svg:last-child,.mandala-rule:focus-within a.mandala-
 .mandala-team-schedule-meta { flex:none; color:var(--muted); font-size:var(--type-meta); font-variant-numeric:tabular-nums; }
 :is(.mandala-team-agent-schedule,.mandala-team-schedule):focus-visible { outline:2px solid var(--focus); outline-offset:2px; }
 @media(pointer:coarse) { .mandala-panels :is(.mandala-chat-title,.mandala-collab-task-title,.mandala-collab-task-toggle,.mandala-team-agent-schedule,.mandala-team-schedule,.mandala-chat-action) { min-height:44px; } }
+
+/* Status labels in the collaboration panel double as the status menu trigger (CollabStatusMenu). */
+.mandala-panels button.collab-status-trigger { display:inline-flex; align-items:center; gap:4px; width:auto; height:auto; min-height:20px; min-width:0; margin:0 -4px; padding:0 4px; border:0; border-radius:4px; background:none; color:inherit; font:inherit; font-weight:500; white-space:nowrap; cursor:pointer; }
+.mandala-panels button.collab-status-trigger > svg:last-child { opacity:0; color:var(--muted); transition:opacity .12s; }
+.mandala-panels button.collab-status-trigger:is(:hover,:focus-visible,[data-state=open]) { background:var(--raised); }
+.mandala-panels button.collab-status-trigger:is(:hover,:focus-visible,[data-state=open]) > svg:last-child { opacity:1; }
+.mandala-panels button.collab-status-trigger:focus-visible { outline:2px solid var(--focus); outline-offset:1px; }
+.mandala-panels button.collab-status-trigger .status-mark { width:12px; height:12px; }
+.mandala-chat-status:has(> .collab-status-trigger) > span { color:var(--muted); font-weight:400; }
+@media(pointer:coarse) { .mandala-panels button.collab-status-trigger > svg:last-child { opacity:1; } }
+[data-slot="dropdown-menu-content"].collab-status-menu { width:auto; min-width:184px; max-width:260px; }
+.collab-status-menu .collab-status-menu-label { padding:4px 6px 2px; color:var(--muted); font-size:var(--type-meta); font-weight:500; }
+.collab-status-menu .collab-status-menu-text { flex:1; min-width:0; }
+.collab-status-menu .status-mark { width:14px; height:14px; }
+.collab-status-menu-hint, .collab-status-menu-error { margin:2px 6px 4px; color:var(--muted); font-size:var(--type-meta); line-height:16px; }
+.collab-status-menu-error { color:var(--text); }
+.collab-status-mark { display:inline-grid; place-items:center; color:var(--muted); }
+.collab-status-mark[data-tone=active] { color:var(--status-running); }
+.collab-status-mark[data-tone=success] { color:var(--success); }
+.collab-status-mark[data-tone=warning] { color:var(--warning); }
+.collab-status-mark[data-tone=danger] { color:var(--danger); }
+.collab-status-menu .collab-status-mark .status-mark { width:14px; height:14px; }
