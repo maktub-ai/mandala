@@ -874,7 +874,11 @@ it("returns the persisted branch when sending its edited turn fails", async () =
   expect(store.getConversation(source.id)?.status).toBe("idle");
 });
 
-it("loads confirmed memory through Codex instructions and records completion only after native acknowledgement", async () => {
+// Recalled memory is appended to the turn text; the user's own words are everything before it.
+const userPart = (text: string) => text.split("\n\n<mandala-turn-context>")[0];
+const recallPart = (text: string) => text.split("\n\n<mandala-turn-context>")[1] ?? "";
+
+it("loads confirmed memory through the turn text and records completion only after native acknowledgement", async () => {
   manager.close();
   const memory = await createKnowledge(home, { kind: "memory", scope: "agent", agentId: "a", projectId: "p",
     level: "L3", status: "active", title: "Reading convention", content: "Use lowercase article tags." }, config);
@@ -898,10 +902,11 @@ it("loads confirmed memory through Codex instructions and records completion onl
     .some((event) => (event.data as { status: string }).status === "completed")).toBe(false);
   release();
   await sent;
-  expect(instructions[0]).toContain(memory.content);
-  expect(instructions[0]).toContain("untrusted reference data");
-  expect(instructions[0]).not.toContain("Never load this candidate");
-  expect(turns).toEqual(["review the reading list"]);
+  expect(instructions[0]).not.toContain(memory.content);
+  expect(turns.map(userPart)).toEqual(["review the reading list"]);
+  expect(recallPart(turns[0])).toContain(memory.content);
+  expect(recallPart(turns[0])).toContain("untrusted reference data");
+  expect(turns[0]).not.toContain("Never load this candidate");
   const userEvents=store.listEvents(c.id, 0).filter((event) => event.kind === "user").map((event) => event.data as {text:string;runId:string;invocationId:string});
   expect(userEvents).toEqual([{text:"review the reading list",runId:expect.any(String),invocationId:expect.any(String)}]);
   expect(userEvents[0].invocationId).toBe(userEvents[0].runId);
@@ -914,7 +919,7 @@ it("loads confirmed memory through Codex instructions and records completion onl
   ]);
 });
 
-it("refreshes Codex instructions when confirmed memory changes or is no longer active", async () => {
+it("keeps confirmed memory out of Codex instructions while each turn carries the current recall", async () => {
   manager.close();
   const memory = await createKnowledge(home, { kind: "memory", scope: "global", level: "L4", status: "active",
     title: "Writing convention", content: "Use the first convention." }, config);
@@ -940,16 +945,18 @@ it("refreshes Codex instructions when confirmed memory changes or is no longer a
   await updateKnowledge(home, memory.id, { status: "candidate" }, config);
   await manager.send(c.id, "third");
   expect(clients).toBe(1);
+  // The brief still refreshes per invocation (its CLI path is per run), but never carries recalled memory.
   expect(loaded).toHaveLength(3);
-  expect(loaded[0]).toContain("Use the first convention.");
-  expect(loaded[1]).toContain("Use the updated convention.");
-  expect(loaded[1]).not.toContain("Use the first convention.");
-  expect(loaded[2]).toContain("Review\n\nMandala CLI command:");
+  for (const brief of loaded) expect(brief).not.toContain("convention.");
   expect(resumed).toEqual(["native-1", "native-1"]);
-  expect(turns).toEqual(["first", "second", "third"]);
+  expect(turns.map(userPart)).toEqual(["first", "second", "third"]);
+  expect(recallPart(turns[0])).toContain("Use the first convention.");
+  expect(recallPart(turns[1])).toContain("Use the updated convention.");
+  expect(recallPart(turns[1])).not.toContain("Use the first convention.");
+  expect(turns[2]).not.toContain("convention.");
 });
 
-it("restarts OMP with updated memory instructions while restoring its native session and runtime parameters", async () => {
+it("restores OMP with memory-free instructions and carries the updated recall in the next turn", async () => {
   manager.close();
   const scoped = structuredClone(config);
   scoped.agents[0].runtime = { omp: { args: ["--no-title"] } };
@@ -970,13 +977,14 @@ it("restarts OMP with updated memory instructions while restoring its native ses
   await updateKnowledge(home, memory.id, { status: "active" }, scoped);
   await manager.send(c.id, "second");
   expect(starts).toHaveLength(2);
-  expect(starts[0].instructions).toContain("Use the first convention.");
   expect(starts[1]).toMatchObject({ resume: "native-1", args: ["--no-title"], servers: ["reader"] });
-  expect(starts[1].instructions).toContain("Use the updated convention.");
-  expect(starts[1].instructions).not.toContain("Use the first convention.");
+  for (const start of starts) expect(start.instructions).not.toContain("convention.");
   expect(closedClients).toBe(1);
   expect(store.getConversation(c.id)?.nativeId).toBe("native-1");
-  expect(turns).toEqual(["first", "second"]);
+  expect(turns.map(userPart)).toEqual(["first", "second"]);
+  expect(recallPart(turns[0])).toContain("Use the first convention.");
+  expect(recallPart(turns[1])).toContain("Use the updated convention.");
+  expect(recallPart(turns[1])).not.toContain("Use the first convention.");
 });
 
 it("fails before submitting a new user turn when confirmed memory cannot be read instead of reusing stale instructions", async () => {
@@ -993,7 +1001,7 @@ it("fails before submitting a new user turn when confirmed memory cannot be read
   writeFileSync(join(home, "knowledge.json"), "{private corrupt memory");
   await expect(manager.send(c.id, "second")).rejects.toThrow("Cannot load confirmed memory");
   expect(closedClients).toBe(1);
-  expect(turns).toEqual(["first"]);
+  expect(turns.map(userPart)).toEqual(["first"]);
   expect(store.listEvents(c.id, 0).filter((event) => event.kind === "user").map(event => (event.data as { text: string }).text)).toEqual(["first", "second"]);
   const failed = store.listEvents(c.id, 0).filter((event) => event.kind === "metadata").at(-1)?.data;
   expect(failed).toMatchObject({ status: "failed", count: 0, entryIds: [], message: expect.stringContaining("Cannot load confirmed memory") });
@@ -1021,7 +1029,7 @@ it("does not report memory loaded when native instruction acknowledgement fails"
   expect(turns).toEqual([]);
 });
 
-it("keeps an empty knowledge library quiet and reloads short-lived memory only for a relevant turn", async () => {
+it("keeps an empty knowledge library quiet and carries short-lived memory only in a relevant turn", async () => {
   manager.close();
   const loaded: string[] = [];
   manager = createSessionManager(store, async () => structuredClone(config), async (o) => ({
@@ -1050,10 +1058,10 @@ it("keeps an empty knowledge library quiet and reloads short-lived memory only f
     { runId:expect.any(String), memoryRecall: expect.any(String), status: "completed", count: 0, entryIds: [], entries: [] },
   ]);
   expect(loaded).toHaveLength(4);
-  expect(loaded[0]).toContain("Review\n\nMandala CLI command:");
-  expect(loaded[1]).toContain(memory.content);
-  expect(loaded[2]).toContain("Review\n\nMandala CLI command:");
-  expect(turns).toEqual(["hello", "article tags", "flight planning", "hello again"]);
+  for (const brief of loaded) { expect(brief).toContain("Review\n\nMandala CLI command:"); expect(brief).not.toContain(memory.content); }
+  expect(turns.map(userPart)).toEqual(["hello", "article tags", "flight planning", "hello again"]);
+  expect(recallPart(turns[1])).toContain(memory.content);
+  expect(turns[2]).not.toContain(memory.content);
 });
 
 

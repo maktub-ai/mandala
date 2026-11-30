@@ -46,3 +46,14 @@ it('asks the coordinator to delegate by default and keeps the directory snapshot
   expect(stable).not.toContain('MANDALA_DIRECTORY_SUMMARY_JSON');
   expect(volatile).toContain('MANDALA_DIRECTORY_SUMMARY_JSON');
 });
+
+it('wraps per-turn recall as reference data appended after the request', async () => {
+  const { turnContextBlock } = await import('../server/conversation-context');
+  expect(turnContextBlock(['', '  '])).toBe('');
+  const block = turnContextBlock(['<memory_context>\nfact\n</memory_context>', 'doc note']);
+  expect(block.startsWith('\n\n<mandala-turn-context>\n')).toBe(true);
+  expect(block).toContain('not part of the user\'s message');
+  expect(block).toContain('fact');
+  expect(block).toContain('doc note');
+  expect(block.endsWith('</mandala-turn-context>')).toBe(true);
+});

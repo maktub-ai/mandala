@@ -26,12 +26,13 @@ async function setup(){
  const fact=add('Deployment uses the approved release checklist.');
  const scene=runtime.memory.applyProposal(root,{collectionId:collection.id,layer:'L2',contentType:'procedure',text:'Deployment scene: verify the release commit before installation.',semanticKey:'scene.release',operation:'store',replaces:[],evidence:fact.evidence,dependencies:[{recordId:fact.recordId,revision:fact.revision}],validUntil:null,certainty:'observed',pipeline:'request'},collection.generation,'layer_summary')!;
  const profile=runtime.memory.applyProposal(root,{collectionId:collection.id,layer:'L3',contentType:'procedure',text:'Stable working principle: check evidence before reporting completion.',semanticKey:'persona.operating-doctrine',operation:'store',replaces:[],evidence:fact.evidence,dependencies:[{recordId:scene.recordId,revision:scene.revision}],validUntil:null,certainty:'observed',pipeline:'request'},collection.generation,'layer_summary')!;
- let options!:CodexOptions,turn=0,token='',instructions='';
+ // Recalled memory now travels in the turn text, so a turn's native context is the brief plus that text.
+ let options!:CodexOptions,turn=0,token='',instructions='',turnText='';
  const capture=(text='')=>{instructions=text;token=businessCliContext(text).token;};
- const factory=async(o:CodexOptions):Promise<CodexClient>=>{options=o;return {getStatus:async()=>({status:'ready',version:'fixture'}),listModels:async()=>[],startThread:async p=>{capture(p.instructions);return 'native';},resumeThread:async(_id,_mcp,text)=>{capture(text);},startTurn:async()=>`turn-${++turn}`,interrupt:async()=>{},replyApproval(){},close(){}};};
+ const factory=async(o:CodexOptions):Promise<CodexClient>=>{options=o;return {getStatus:async()=>({status:'ready',version:'fixture'}),listModels:async()=>[],startThread:async p=>{capture(p.instructions);return 'native';},resumeThread:async(_id,_mcp,text)=>{capture(text);},startTurn:async(_id,text)=>{turnText=text;return `turn-${++turn}`;},interrupt:async()=>{},replyApproval(){},close(){}};};
  const manager=createSessionManager(store,async()=>config,factory,undefined,home,undefined,undefined,runtime),chat=await manager.create('','',undefined,'codex');
  cleanups.push(async()=>{await manager.close();await runtime.close();store.close();rmSync(home,{recursive:true,force:true});});
- return {runtime,store,config,manager,chat,queries,add,fact,scene,profile,get instructions(){return instructions;},get token(){return token;},finish(){options.onEvent({method:'turn/completed',params:{threadId:'native',turn:{id:`turn-${turn}`,status:'completed'}}});}};
+ return {runtime,store,config,manager,chat,queries,add,fact,scene,profile,get instructions(){return instructions+'\n\n'+turnText;},get token(){return token;},finish(){options.onEvent({method:'turn/completed',params:{threadId:'native',turn:{id:`turn-${turn}`,status:'completed'}}});}};
 }
 
 function searchHooks(s:Awaited<ReturnType<typeof setup>>){

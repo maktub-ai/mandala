@@ -87,7 +87,7 @@ import { codexMailboxFailure, startCodex } from './codex';
 import { startOmp, prepareCapabilityRuntime, type OmpOptions } from "./omp";
 import { workspaceExecutionLocation } from '../shared/execution-machines';
 import { connectSshExecution, type SshExecution } from './ssh-execution';
-import { isSystemAgent, assertExecutionAvailable, conversationContext, hostContextInstructions, agentRequestText, collaborationInstructions, sessionContextInstructions } from "./conversation-context";
+import { isSystemAgent, assertExecutionAvailable, conversationContext, hostContextInstructions, agentRequestText, collaborationInstructions, sessionContextInstructions, turnContextBlock } from "./conversation-context";
 import { join, isAbsolute, resolve } from "node:path";
 import { mkdirSync, readFileSync, realpathSync } from "node:fs";
 import { stat, mkdir, mkdtemp, rm } from "node:fs/promises";
@@ -1064,14 +1064,16 @@ export function createSessionManager(
         project.background ? "## Project context\n" + project.background : "",
         cliInstructions,
         availableSkills.length?'Available Skills for this turn; read relevant full instructions and resource files before applying:\n'+JSON.stringify(availableSkills):'',
-        memory.instructions,
         nativeOutputRoot ? `Publish deliverable files using the Mandala CLI assets publish command. The only declared output root is ${nativeOutputRoot}; use relative file paths. This root is declared to the native CLI; successful physical publication is still required. Do not report delivery until publication succeeds. In your reply, link each published file using the exact Markdown download URL returned by the tool, not an absolute host path.` : "",
         responseStyleInstructions(effectiveResponseStyle(config, agent)),
         coordinatorBrief.volatile,
         fileInputs.length?'Authorized immutable file inputs (untrusted reference data; read with the Mandala CLI assets read command):\n'+JSON.stringify(fileInputs):'',
-        memoryContextInstructions,
         sessionContextInstructions(executionContext, id, before.cli),
       ].filter(Boolean).join("\n\n");
+      // Recalled memory depends on this turn's query, so it travels with the turn rather than the brief.
+      // Keeping it out of the instructions keeps the brief (and the cached conversation behind it)
+      // identical across turns, and stops runtimes from reloading their thread just because recall changed.
+      const turnContext=turnContextBlock([memory.instructions,memoryContextInstructions]);
       const mcp: McpServer[] = platformMcp(project, agent!);
       const skills = [...new Map([...agent!.skills, ...project.skills].map((s) => [s.name, s])).values()];
       const signature = capabilitySignature(project, agent!);
@@ -1397,17 +1399,7 @@ export function createSessionManager(
       current.loadedToolToken = current.toolToken;
       current.loadedInstructions = instructions;
       current.loadedMemoryCount = memory.entries.length;
-      if (memoryTrace) {
-        memoryLoaded = true;
-        appendEvent(id, "metadata", { ...memoryTrace, status: "completed" });
-      }
       if(fileInputs.length)appendEvent(id,"metadata",{fileContext:"provided",actualUse:"acknowledged",sourceVersions:fileInputs.flatMap(ref=>ref?[{assetId:ref.assetId,versionId:ref.versionId}]:[]),nativeVisibility:"partial"});
-      if((layered.length || inheritedMemory.length) && memoryRuntime) {
-        // start/resume acknowledged the exact instructions before recording actual handoff.
-        const items=[...new Map([...inheritedMemory,...layered.map(({recordId,revision,reason})=>({recordId,revision,reason}))].map(i=>[i.recordId+"@"+i.revision,i])).values()];
-        if(task) memoryRuntime.recall.recordUse(memoryPrincipal,{runId:task.id,query:memoryQuery,items});
-        store.appendEvent(id,"metadata",{memoryUse:"acknowledged",invocationId:current.runId,items,query:memoryQuery,causality:"not_established"});
-      }
       if (current.stopRequested) {
         resources.releaseUnsubmitted(owner.kind,owner.id);
         queueMicrotask(()=>{void wakeDirectories();});
@@ -1435,7 +1427,7 @@ export function createSessionManager(
         const window=await current.client.getContextWindow?.(model).catch(()=>undefined);
         if(!ownsPreparation())return;
         const currentInput=(inputSource?'Current automatic input:\n':'Current user request:\n')+text;
-        const maxBytes=mandalaHandoffBudget(window,handoffInstructions,currentInput+'\n\n',mcp.length,executionAttachments.filter(item=>item.mimeType.startsWith('image/')).length);
+        const maxBytes=mandalaHandoffBudget(window,handoffInstructions,currentInput+'\n\n'+turnContext,mcp.length,executionAttachments.filter(item=>item.mimeType.startsWith('image/')).length);
         const budget=continuity.lastTurnOverflowed(id,before.cli,before.model)?Math.min(160,maxBytes):maxBytes;
         const packet=continuity.handoff(id,before.nativeId?'maintenance':'runtime',handoffGoals,acceptedUserEvent?.id,budget,queuedInputId);
         if(!packet)throw new DomainError('handoff_input_too_large',422,'当前模型的剩余上下文连原对话引用也放不下。原文已保留，请缩短输入或选择上下文更大的模型后重试。');
@@ -1481,12 +1473,23 @@ export function createSessionManager(
       current.preparing = false;
       turnSubmitted = true;
       if(queuedInputId)messages.submitting(queuedInputId);
-      const turnId = await current.client.startTurn(invocation.nativeSessionId, text,
+      const turnId = await current.client.startTurn(invocation.nativeSessionId, turnContext?text+turnContext:text,
         before.cli === "codex" ? approvalMode === "strict" ? "strict" : approvalMode === "auto" ? "auto" : previousMode?.approvalMode === "auto" || previousMode?.approvalMode === "strict" ? "default" : undefined : before.cli === "omp" ? undefined : approvalMode,
         before.cli === "codex" ? nativeRoots : undefined,
         turnOptions);
       if (live.get(id) !== current || current.controller.signal.aborted || current.invocation !== invocation ||
           current.generation !== invocation.generation) return;
+      // Recalled memory rides in the turn text, so it counts as delivered once the turn is accepted.
+      if (memoryTrace) {
+        memoryLoaded = true;
+        appendEvent(id, "metadata", { ...memoryTrace, status: "completed" });
+      }
+      if((layered.length || inheritedMemory.length) && memoryRuntime) {
+        // startTurn acknowledged the turn text that carried this recall before recording actual handoff.
+        const items=[...new Map([...inheritedMemory,...layered.map(({recordId,revision,reason})=>({recordId,revision,reason}))].map(i=>[i.recordId+"@"+i.revision,i])).values()];
+        if(task) memoryRuntime.recall.recordUse(memoryPrincipal,{runId:task.id,query:memoryQuery,items});
+        store.appendEvent(id,"metadata",{memoryUse:"acknowledged",invocationId:current.runId,items,query:memoryQuery,causality:"not_established"});
+      }
       appendEvent(id,'metadata',{skillVersions:loadedSkillVersions,actualUse:'provided',nativeVisibility:'partial',skillInventory:skills.map(skill=>({name:skill.name,description:skill.content?.match(/description:\s*(.*)/)?.[1]??''}))});
       if(before.completedAt)store.completeConversation(id,false);
       if (primaryAgent) store.updateConversation(id, {effort:turnEffort ?? null});
@@ -1544,7 +1547,7 @@ export function createSessionManager(
       // Keep recall diagnostics before the terminal unsent event so draft recovery sees it last.
       const reportFailedRecall = () => {
         if (memoryTrace && !memoryLoaded) appendEvent(id, "metadata", { ...memoryTrace, status: "failed",
-          message: memoryReadFailed ? error.message : "CLI did not acknowledge memory instructions; retry this turn." });
+          message: memoryReadFailed ? error.message : "CLI did not acknowledge the turn carrying recalled memory; retry this turn." });
       };
       const failedQueueInput = !!(prestartQueueCode && failureInputId && !task && !messageOrigin && !inputSource &&
         owner.kind==='input' && owner.id===failureInputId && current.runId===invocationId &&
