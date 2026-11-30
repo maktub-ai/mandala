@@ -10,6 +10,9 @@ export type ChatHistoryPage = { events: DisplayEvent[]; before: number | null };
 
 export type ChatMessage = {
   questionAnswers?: QuestionAnswer[];
+  inTurnQuestionReply?: boolean;
+  questionReplyUnconfirmed?: boolean;
+  submittedAfter?: number;
   source?:import('./tasks').QueuedInputSource;
   kind: "user" | "text" | "error" | "agent_message";
   agentMessage?: Partial<AgentMessage> & {id:string;direction:'sent'|'request'|'reply';autoResumeAllowed?:boolean};
@@ -30,6 +33,17 @@ export type ChatTurn = {
   blocks: ChatBlock[];
 };
 
+const position = (id:number, submittedAfter?:number) => submittedAfter === undefined ? id : submittedAfter + 0.5;
+export function isInTurnQuestionReply(event:DisplayEvent) {
+  return event.kind==='metadata'&&(event.data as {inTurnQuestionReply?:boolean}).inTurnQuestionReply===true;
+}
+export function chatEventPosition(event:DisplayEvent) {
+  return position(event.id,isInTurnQuestionReply(event)?(event.data as {submittedAfter?:number}).submittedAfter:undefined);
+}
+export function chatMessageOrder(a:ChatMessage,b:ChatMessage) {
+  return position(a.key,a.submittedAfter) - position(b.key,b.submittedAfter);
+}
+
 export function mergeChatEvents(previous: DisplayEvent[], incoming: DisplayEvent[]): DisplayEvent[] {
   let next = [...previous], ids = new Set(previous.map(event => event.id)), changed = false;
   for (const event of incoming) {
@@ -46,6 +60,10 @@ export function mergeChatEvents(previous: DisplayEvent[], incoming: DisplayEvent
 
 export function groupChatTurns(events: DisplayEvent[], presentReply=questionReplyPresenter(events)): ChatTurn[] {
   const turns: ChatTurn[] = [];
+  const confirmedReplies=new Set(events.flatMap(event=>{
+    const id=event.kind==='metadata'?(event.data as {questionReplyConfirmed?:number}).questionReplyConfirmed:undefined;
+    return id===undefined?[]:[id];
+  }));
   const latestMessages=new Map<string,ChatMessage['agentMessage']>();
   const messageHeads=new Map<string,number>();
   for(const event of events){const m=(event.data as {agentMessage?:ChatMessage['agentMessage']}).agentMessage;if(event.kind==='metadata'&&m){const key=m.id+':'+m.direction;if(!messageHeads.has(key)&&(m.direction!=='reply'||m.reply?.trim()))messageHeads.set(key,event.id);latestMessages.set(m.id,m);}}
@@ -103,8 +121,10 @@ export function groupChatTurns(events: DisplayEvent[], presentReply=questionRepl
   for (const turn of turns) {
     // The CLI acknowledges startup before the stored user event; show that work under
     // the request that caused it while preserving the original event log in turn.events.
-    const user = turn.events.find((event) => event.kind === "user");
-    const ordered = user ? [user, ...turn.events.filter((event) => event !== user)] : turn.events;
+    const user = turn.events.find(event=>event.kind==="user");
+    const ordered = turn.events.filter(event=>event!==user);
+    if(ordered.some(isInTurnQuestionReply))ordered.sort((a,b)=>chatEventPosition(a)-chatEventPosition(b));
+    if(user)ordered.unshift(user);
     let mergeText = false;
     for (const event of ordered) {
       if (eventOperations.has(event.id)) mergeText = false;
@@ -139,14 +159,18 @@ export function groupChatTurns(events: DisplayEvent[], presentReply=questionRepl
         turn.messages.push(message);turn.blocks.push({kind:'message',key:event.id,message});mergeText=false;continue;
       }
       if(event.kind==='user'&&agentMessage)continue;
-      if (event.kind !== "user" && event.kind !== "text" && event.kind !== "error") continue;
-      const data = event.data as { questionAnswers?:QuestionAnswer[]; queuedInputId?: string; source?:ChatMessage["source"]; text?: string; message?: string; itemId?: string; task?: ChatMessage["task"]; attachments?: NativeAttachment[]; referenceItems?: ComposerReferenceItem[] };
+      const inTurnQuestionReply = isInTurnQuestionReply(event);
+      const kind = inTurnQuestionReply ? "user" : event.kind;
+      if (kind !== "user" && kind !== "text" && kind !== "error") continue;
+      const data = event.data as { questionAnswers?:QuestionAnswer[]; questionReplyUnconfirmed?:boolean; submittedAfter?:number; queuedInputId?: string; source?:ChatMessage["source"]; text?: string; message?: string; itemId?: string; task?: ChatMessage["task"]; attachments?: NativeAttachment[]; referenceItems?: ComposerReferenceItem[] };
       const last = turn.blocks.at(-1);
       if (mergeText && event.kind === "text" && last?.kind === "message" && last.message.kind === "text" && last.message.item === data.itemId)
         last.message.text += data.text ?? "";
       else {
-        const message: ChatMessage = { kind: event.kind, text: data.text ?? data.message ?? "", key: event.id, item: data.itemId,
-          ...(event.kind === "user" && data.text ? data.questionAnswers?{questionAnswers:data.questionAnswers}:presentReply(data.queuedInputId, data.text) : undefined),
+        const message: ChatMessage = { kind, text: data.text ?? data.message ?? "", key: event.id, item: data.itemId,
+          ...(kind === "user" && data.text ? data.questionAnswers?{questionAnswers:data.questionAnswers}:presentReply(data.queuedInputId, data.text) : undefined),
+          ...(inTurnQuestionReply ? {inTurnQuestionReply:true,submittedAfter:data.submittedAfter} : undefined),
+          ...(inTurnQuestionReply&&data.questionReplyUnconfirmed&&!confirmedReplies.has(event.id)?{questionReplyUnconfirmed:true}:undefined),
           ...(event.kind === "user" && data.attachments ? { attachments: data.attachments } : {}),
           ...(event.kind === 'user' && data.referenceItems ? { referenceItems: data.referenceItems } : {}),
           ...(event.kind === "user" && data.source ? {source:data.source} : {}),

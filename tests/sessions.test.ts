@@ -1654,6 +1654,161 @@ it('submits a durable async question answer whose id contains a colon over HTTP'
  } finally {server.close();}
 });
 
+it('delivers a structured async question reply to its active Codex turn ahead of queued text', async () => {
+ const steerTurn = vi.fn(async (_threadId:string,_turnId:string,_text:string) => true);
+ await manager.close();
+ manager = createSessionManager(store, async () => structuredClone(config), async o => ({ ...await factory(o), steerTurn }));
+ const chat = await manager.create('p','a');
+ await manager.send(chat.id,'ask');
+ options.onEvent({method:'turn/started',params:{threadId:'native-1',turn:{id:'turn-1'}}});
+ options.onEvent({method:'item/completed',params:{threadId:'native-1',turnId:'turn-1',item:{
+  id:'delivery-choice',type:'agentMessage',delivery:'async',text:'Where?',questions:[{title:'Where?',options:['In app','In terminal']}],
+ }}});
+ const approval = manager.getApprovals(chat.id)[0];
+ const queued = manager.enqueueUserInput(chat.id,'An unrelated follow-up','ordinary-follow-up');
+ expect(store.getConversation(chat.id)?.status).toBe('running');
+ await manager.answerQuestions(chat.id,approval.id,{'0':{answers:['In app']}});
+
+ expect(steerTurn).toHaveBeenCalledOnce();
+ const [threadId,turnId,text] = steerTurn.mock.calls[0];
+ expect([threadId,turnId]).toEqual(['native-1','turn-1']);
+ expect(JSON.parse(text.split('\n')[1])).toEqual([{
+  questionItemId:'["request_user_input_async","delivery-choice",0]',question:'Where?',answer:'In app',
+ }]);
+ expect(turns).toEqual(['ask']);
+ expect(manager.listUserInputs(chat.id)).toEqual([expect.objectContaining({id:queued.id,state:'queued'})]);
+ expect(manager.getApprovals(chat.id)).toEqual([]);
+ const rendered = groupChatTurns(store.listEvents(chat.id,0));
+ expect(rendered).toHaveLength(1);
+ expect(rendered[0].messages.at(-1)).toMatchObject({kind:'user',questionAnswers:[{question:'Where?',answer:'In app'}]});
+});
+
+it('continues with the async question reply first when the question turn ends during submission', async () => {
+ const steerTurn = vi.fn(async () => {
+  options.onEvent({method:'turn/completed',params:{threadId:'native-1',turn:{id:'turn-1',status:'completed'}}});
+  return false;
+ });
+ await manager.close();
+ manager = createSessionManager(store, async () => structuredClone(config), async o => ({ ...await factory(o), steerTurn }));
+ const chat = await manager.create('p','a');
+ await manager.send(chat.id,'ask');
+ options.onEvent({method:'turn/started',params:{threadId:'native-1',turn:{id:'turn-1'}}});
+ options.onEvent({method:'item/completed',params:{threadId:'native-1',turnId:'turn-1',item:{
+  id:'ending-choice',type:'agentMessage',delivery:'async',text:'Which?',questions:[{title:'Which?',options:['First','Second']}],
+ }}});
+ const approval = manager.getApprovals(chat.id)[0];
+ const queued = manager.enqueueUserInput(chat.id,'An unrelated follow-up','ordinary-follow-up');
+ await manager.answerQuestions(chat.id,approval.id,{'0':{answers:['Second']}});
+
+ await vi.waitFor(()=>expect(turns[1]).toEqual(expect.stringContaining('<send_user_message_question_reply>')));
+ expect(steerTurn).toHaveBeenCalledOnce();
+ expect(JSON.parse(turns[1].split('\n')[1])).toEqual([{
+  questionItemId:'["request_user_input_async","ending-choice",0]',question:'Which?',answer:'Second',
+ }]);
+ expect(manager.listUserInputs(chat.id).find(input=>input.id===queued.id)?.state).toBe('queued');
+});
+
+it('preserves the native reply in a fork when turn completion arrives before the steer acknowledgment', async () => {
+ const steerTurn = vi.fn(async () => {
+  options.onEvent({method:'item/completed',params:{threadId:'native-1',turnId:'turn-1',item:{
+   id:'follow-up',type:'agentMessage',phase:'final_answer',text:'Choice received',
+  }}});
+  options.onEvent({method:'turn/completed',params:{threadId:'native-1',turn:{id:'turn-1',status:'completed'}}});
+  return true;
+ });
+ const forkThread = vi.fn(async (_id:string,_inputs:string[],_beforeIndex:number) => 'native-branch');
+ await manager.close();
+ manager = createSessionManager(store, async () => structuredClone(config), async o => ({ ...await factory(o), steerTurn, forkThread }));
+ const chat = await manager.create('p','a');
+ await manager.send(chat.id,'Pick a display');
+ options.onEvent({method:'turn/started',params:{threadId:'native-1',turn:{id:'turn-1'}}});
+ options.onEvent({method:'item/completed',params:{threadId:'native-1',turnId:'turn-1',item:{
+  id:'fork-choice',type:'agentMessage',delivery:'async',text:'Which display?',questions:[{title:'Which display?'}],
+ }}});
+ const approval = manager.getApprovals(chat.id)[0];
+ await manager.answerQuestions(chat.id,approval.id,{'0':{answers:['Second']}});
+
+ const fork = await manager.fork(chat.id);
+ expect(forkThread).toHaveBeenCalledWith('native-1',['Pick a display',expect.stringContaining('"answer":"Second"')],2,expect.anything());
+ const messages = groupChatTurns(store.listEvents(fork.id,0)).flatMap(turn=>turn.messages);
+ expect(messages.map(message=>message.text)).toEqual(['Pick a display','Which display?','Which display?\nSecond','Choice received']);
+});
+
+it('masks secret replies from Agent-accessible history while delivering them to the requesting turn', async () => {
+ const steerTurn = vi.fn(async (_threadId:string,_turnId:string,_text:string) => true);
+ await manager.close();
+ manager = createSessionManager(store, async () => structuredClone(config), async o => ({ ...await factory(o), steerTurn }));
+ const chat = await manager.create('p','a');
+ await manager.send(chat.id,'Ask for a test secret');
+ options.onEvent({method:'turn/started',params:{threadId:'native-1',turn:{id:'turn-1'}}});
+ options.onEvent({method:'item/completed',params:{threadId:'native-1',turnId:'turn-1',item:{
+  id:'secret-answer',type:'agentMessage',delivery:'async',questions:[{title:'Private value?',isSecret:true}],
+ }}});
+ const approval = manager.getApprovals(chat.id)[0];
+ await manager.answerQuestions(chat.id,approval.id,{'0':{answers:['synthetic-secret-value']}});
+
+ expect(steerTurn.mock.calls[0][2]).toContain('synthetic-secret-value');
+ expect(store.listAgentHistory(chat.id,0,false).at(-1)?.data).toMatchObject({text:'Private value?\n••••••'});
+ expect(JSON.stringify(store.listAgentHistory(chat.id,0,false))).not.toContain('synthetic-secret-value');
+});
+
+it.each(['item/started','item/completed'])('accepts native delivery evidence (%s) when the steer response is lost', async (method) => {
+ let rejectResponse!:(error:Error)=>void;
+ const response = new Promise<boolean>((_,reject)=>{rejectResponse=reject;});
+ const steerTurn = vi.fn(async (threadId:string,turnId:string,text:string,clientUserMessageId?:string) => {
+  options.onEvent({method,params:{threadId,turnId,item:{
+   id:'native-confirmed-answer',clientId:clientUserMessageId,type:'userMessage',content:[{type:'text',text}],
+  }}});
+  return response;
+ });
+ await manager.close();
+ manager = createSessionManager(store, async () => structuredClone(config), async o => ({ ...await factory(o), steerTurn }));
+ const chat = await manager.create('p','a');
+ await manager.send(chat.id,'Ask for a choice');
+ options.onEvent({method:'turn/started',params:{threadId:'native-1',turn:{id:'turn-1'}}});
+ options.onEvent({method:'item/completed',params:{threadId:'native-1',turnId:'turn-1',item:{
+  id:'accepted-choice',type:'agentMessage',delivery:'async',questions:[{title:'Which choice?'}],
+ }}});
+ const approval = manager.getApprovals(chat.id)[0], answers = {'0':{answers:['Option A']}};
+ await manager.answerQuestions(chat.id,approval.id,answers);
+ rejectResponse(new Error('CLI request timed out: turn/steer'));
+
+ await expect(manager.answerQuestions(chat.id,approval.id,answers)).rejects.toThrow('question expired');
+ expect(steerTurn).toHaveBeenCalledOnce();
+ expect(manager.listUserInputs(chat.id)).toEqual([]);
+ const messages = groupChatTurns(store.listEvents(chat.id,0)).flatMap(turn=>turn.messages);
+ expect(messages.at(-1)?.questionAnswers).toEqual([{question:'Which choice?',answer:'Option A'}]);
+});
+
+it('keeps a reply from being sent twice when native confirmation arrives after a timeout', async () => {
+ const steerTurn = vi.fn(async (_threadId:string,_turnId:string,_text:string,_clientUserMessageId:string) => {
+  throw new Error('CLI request timed out: turn/steer');
+ });
+ await manager.close();
+ manager = createSessionManager(store, async () => structuredClone(config), async o => ({ ...await factory(o), steerTurn }));
+ const chat = await manager.create('p','a');
+ await manager.send(chat.id,'Ask for a choice');
+ options.onEvent({method:'turn/started',params:{threadId:'native-1',turn:{id:'turn-1'}}});
+ options.onEvent({method:'item/completed',params:{threadId:'native-1',turnId:'turn-1',item:{
+  id:'late-choice',type:'agentMessage',delivery:'async',questions:[{title:'Which choice?'}],
+ }}});
+ const approval = manager.getApprovals(chat.id)[0], answers = {'0':{answers:['Option A']}};
+ await expect(manager.answerQuestions(chat.id,approval.id,answers)).rejects.toThrow();
+ expect(manager.getApprovals(chat.id)).toEqual([]);
+ const displayedReply = () => groupChatTurns(store.listEvents(chat.id,0)).flatMap(turn=>turn.messages).find(message=>message.questionAnswers);
+ expect(displayedReply()).toMatchObject({questionReplyUnconfirmed:true});
+
+ const [threadId,turnId,text,clientId] = steerTurn.mock.calls[0];
+ options.onEvent({method:'item/completed',params:{threadId,turnId,item:{
+  id:'late-native-confirmation',clientId,type:'userMessage',content:[{type:'text',text}],
+ }}});
+ expect(displayedReply()).not.toHaveProperty('questionReplyUnconfirmed');
+ expect(displayedReply()?.questionAnswers).toEqual([{question:'Which choice?',answer:'Option A'}]);
+ await expect(manager.answerQuestions(chat.id,approval.id,answers)).rejects.toThrow('question expired');
+ expect(steerTurn).toHaveBeenCalledOnce();
+ expect(manager.listUserInputs(chat.id)).toEqual([]);
+});
+
 it('publishes removal of an asynchronously resolved question for UI refresh', async () => {
  const chat=await manager.create('p','a');await manager.send(chat.id,'ask');
  options.onEvent({method:'turn/started',params:{threadId:'native-1',turn:{id:'turn-1'}}});

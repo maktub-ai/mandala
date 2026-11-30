@@ -54,8 +54,9 @@ import { effortModel, matchingAgentEffort, supportedAgentEffort, validateEffort,
 import { createTaskResources, type DirectoryOwner } from './task-resources';
 import {createTaskRecovery, retainNativeOccupancy, canReleaseNativeOccupancy, hasUnprovenNativeOccupancy, type RecoveryReport} from './task-recovery';
 import type {AutomationRun} from '../shared/automations';
-import { nativeQuestions, questionResponse, projectQuestionAnswer, firstBlockingApproval, hasBlockingApprovals } from "../shared/questions";
-import { asyncQuestions, asyncQuestionReply, initializeAsyncQuestions } from './async-questions';
+import { questionResponse, projectQuestionAnswer, firstBlockingApproval, hasBlockingApprovals, presentSubmittedQuestions } from "../shared/questions";
+import { chatEventPosition, isInTurnQuestionReply } from '../shared/chat-turns';
+import { asyncQuestions, asyncQuestionReply, confirmUnverifiedQuestionReply, initializeAsyncQuestions } from './async-questions';
 import { nativeApprovalResponse, type ApprovalDecision } from "../shared/approvals";
 import { createAttachmentAssets } from "./attachment-assets";
 import { createRunArtifacts, reconcileArtifactCommands } from "./run-artifacts";
@@ -263,9 +264,12 @@ export function createSessionManager(
   initializeAsyncQuestions(store);
   const queuePumps = new Set<Promise<void>>();
   const queueStarts = new Map<string,string>();
+  const questionRepliesInFlight = new Map<string,{
+    request:{threadId:string;turnId:string;text:string;clientId:string;confirm:()=>void}; delivery:Promise<void>;
+  }>();
   const interjections = new Set<string>();
   const backgroundSends = new Map<string,{inputId:string;timer:ReturnType<typeof setTimeout>}>();
-  const queuedSendPending = (id:string) => queueStarts.has(id)||backgroundSends.has(id);
+  const queuedSendPending = (id:string) => queueStarts.has(id)||backgroundSends.has(id)||questionRepliesInFlight.has(id);
   const queuedSendUnavailable = (id:string,inputId='') => queuedSendPending(id) ||
     !live.get(id)?.preparing && !live.get(id)?.invocation &&
     Boolean(store.database.prepare('SELECT owner_id FROM task_directory_claims WHERE conversation_id=? AND submitted=0 AND owner_id<>?').get(id,inputId));
@@ -1136,6 +1140,18 @@ export function createSessionManager(
             const p = event.params ?? {};
             const c = chat(id);
             if (p.threadId && c.nativeId && p.threadId !== c.nativeId) return;
+            if(before.cli==='codex'&&(event.method==='item/started'||event.method==='item/completed')&&
+               p.item?.type==='userMessage'&&Array.isArray(p.item.content)&&p.threadId===c.nativeId&&typeof p.turnId==='string'){
+              const text=p.item.content.find((part:{type?:string;text?:string})=>part?.type==='text'&&
+                typeof part.text==='string'&&part.text.startsWith('<send_user_message_question_reply>'))?.text;
+              const clientId=p.item.clientId;
+              if(text&&(clientId==null||typeof clientId==='string')){
+                const request=questionRepliesInFlight.get(id)?.request;
+                if(request&&request.threadId===p.threadId&&request.turnId===p.turnId&&request.text===text&&(clientId==null||clientId===request.clientId))
+                  request.confirm();
+                else confirmUnverifiedQuestionReply(store,id,{threadId:p.threadId,turnId:p.turnId,text,clientId:clientId??undefined});
+              }
+            }
             if(event.method?.startsWith('mandala/usage')||event.method?.startsWith('openmana/usage')||event.method==='thread/tokenUsage/updated') {current.usage?.event(event);return;}
             // Item IDs are scoped to a native turn, not merely to its session.
             if(event.method?.startsWith('item/')&&
@@ -1723,7 +1739,8 @@ export function createSessionManager(
       const data = event.data as { runId?: string; nativeTurnSubmitted?: boolean };
       return ["error", "metadata"].includes(event.kind) && data.nativeTurnSubmitted === false && data.runId ? [data.runId] : [];
     }));
-    const nativeUsers = users.filter(event => !unsubmitted.has((event.data as { runId?: string }).runId ?? ""));
+    const nativeUsers = events.filter(event => (event.kind==='user'||isInTurnQuestionReply(event)&&!(event.data as {questionReplyUnconfirmed?:boolean}).questionReplyUnconfirmed) &&
+      !unsubmitted.has((event.data as { runId?: string }).runId ?? "")).sort((a,b)=>chatEventPosition(a)-chatEventPosition(b));
     const checkpoint = events.find(event => event.id === eventId);
     if (afterReply && (checkpoint?.kind !== "status" || (checkpoint.data as {status?: string}).status !== "idle"))
       throw new Error("invalid reply checkpoint");
@@ -1751,7 +1768,7 @@ export function createSessionManager(
       if (!client?.forkThread) throw new Error("Native message branching unavailable");
       nativeId = await client.forkThread(source.nativeId!,
         nativeUsers.map((event) => (event.data as { text: string; nativeText?: string }).nativeText ?? (event.data as { text: string }).text),
-        nativeUsers.filter(event => afterReply ? event.id <= target!.id : event.id < target!.id).length, source.model ?? undefined);
+        nativeUsers.filter(event=>chatEventPosition(event)<(afterReply?eventId:target!.id)).length, source.model ?? undefined);
       await client?.close();
       client = undefined;
       if (closed) throw new Error("service closed");
@@ -1782,8 +1799,14 @@ export function createSessionManager(
         store.inheritConversationTaskRuns(branch.id,protectedRuns);
         if(inheritedMemory.length)store.appendEvent(branch.id,"metadata",{memoryHistory:"inherited",items:inheritedMemory,causality:"not_established"});
         store.appendEvent(branch.id,"metadata",{actualUse:"acknowledged",sourceVersions:inheritedSources,nativeVisibility:"partial",inheritedNativeHistory:true});
-        for (const event of events) {
-          if (afterReply ? event.id > eventId : event.id >= prefixEnd) break;
+        for (const event of [...events].sort((a,b)=>chatEventPosition(a)-chatEventPosition(b))) {
+          const position=chatEventPosition(event);
+          if (afterReply ? position > eventId : position >= prefixEnd) break;
+          if(isInTurnQuestionReply(event)){
+            const {submittedAfter,...data}=event.data as {submittedAfter?:number};
+            store.appendEvent(branch.id,event.kind,data,afterReply?event.createdAt:undefined);
+            continue;
+          }
           if (event.kind !== "approval" && event.kind !== "task" &&
               (event.kind !== "metadata" || afterReply && !(event.data as {systemTask?: string}).systemTask))
             store.appendEvent(branch.id, event.kind, event.data, afterReply ? event.createdAt : undefined);
@@ -2960,17 +2983,21 @@ export function createSessionManager(
       if(live.get(id)?.preparing||['running','approval'].includes(chat(id).status)||releasedExecutionId!==null&&releasedExecutionId!==stoppedExecutionId)throw new DomainError('execution_changed',409,'Execution changed; refresh before stopping');
       const confirmed=!live.get(id)?.invocation && !hasUnprovenNativeOccupancy(store,id) &&
         !store.database.prepare('SELECT owner_id FROM task_directory_claims WHERE conversation_id=? AND submitted=1').get(id);
-      if(confirmed&&continueQueued){const next=scheduler.listUserInputs(id).find(input=>input.state==='queued'&&isHumanInput(input));if(next)await manager.sendQueuedInput(id,next.id,releasedExecutionId);}
+      if(confirmed&&continueQueued){
+        await questionRepliesInFlight.get(id)?.delivery.catch(()=>{});
+        const next=scheduler.listUserInputs(id).find(input=>input.state==='queued'&&isHumanInput(input));
+        if(next)await manager.sendQueuedInput(id,next.id,releasedExecutionId);
+      }
       return confirmed;
     },
     submitAsyncQuestion(id,approvalId,answers,telegramRequestId) {
       authorizeExecutionHistory(id);
+      if(questionRepliesInFlight.has(id))throw new Error("conversation busy");
       const submit=()=>{
         const approval=asyncQuestions(store,id).find(a=>a.id===approvalId);
         if(!approval)throw new Error('question expired');
-        const text=asyncQuestionReply(approval,answers);
+        const {text,publicQuestionItems}=asyncQuestionReply(approval,answers);
         const input=telegramRequestId?manager.enqueueTelegramInput(id,text,telegramRequestId,[]):manager.enqueueUserInput(id,text,approval.id);
-        const publicQuestionItems=nativeQuestions(approval).flatMap((q,index)=>q.isSecret===false||q.isSecret===undefined?[JSON.stringify(['request_user_input_async',approval.nativeRequestId,index])]:[]);
         store.appendEvent(id,'metadata',{answeredQuestionId:approval.id,queuedInputId:input.id,publicQuestionItems});
         return input;
       };
@@ -2978,7 +3005,54 @@ export function createSessionManager(
     },
     async answerQuestions(id, approvalId, answers) {
       authorizeExecutionHistory(id);
-      if(approvalId.startsWith('async:')){manager.submitAsyncQuestion(id,approvalId,answers);return;}
+      if(approvalId.startsWith('async:')){
+        if(closed||questionRepliesInFlight.has(id)||writerRecovery.busy(id))throw new Error("conversation busy");
+        const approval=asyncQuestions(store,id).find(a=>a.id===approvalId);
+        if(!approval)throw new Error("question expired");
+        const question=approval.params as {threadId:string;turnId:string;runId:string};
+        const c=chat(id), runtime=live.get(id), client=runtime?.client, invocation=runtime?.invocation;
+        if(c.status!=='running'||!runtime||!client?.steerTurn||!invocation||runtime.stopRequested||runtime.controller.signal.aborted||
+           invocation.nativeSessionId!==question.threadId||invocation.nativeTurnId!==question.turnId||
+           invocation.invocationId!==question.runId||invocation.generation!==runtime.generation){
+          manager.submitAsyncQuestion(id,approvalId,answers);
+          return;
+        }
+        const reply=asyncQuestionReply(approval,answers);
+        const submittedAfter=Number(store.database.prepare("SELECT MAX(id) AS id FROM events WHERE conversationId=?").get(id)!.id);
+        let observed=false, confirm!:()=>void;
+        const confirmation=new Promise<true>(resolve=>{confirm=()=>{observed=true;resolve(true);};});
+        const request={threadId:question.threadId,turnId:question.turnId,text:reply.text,clientId:randomUUID(),confirm};
+        const display=presentSubmittedQuestions(reply.text,reply.publicQuestionItems)!;
+        const recordReply=(confirmed:boolean)=>store.appendEvent(id,"metadata",{...display,answeredQuestionId:approvalId,
+          inTurnQuestionReply:true,submittedAfter,runId:question.runId,nativeText:request.text,
+          ...(!confirmed?{questionReplyUnconfirmed:true,questionReplyThreadId:request.threadId,
+            questionReplyTurnId:request.turnId,questionReplyClientId:request.clientId}:{})});
+        const delivery=Promise.resolve().then(async()=>{
+          let accepted:boolean;
+          try{
+            accepted=await Promise.race([client.steerTurn!(request.threadId,request.turnId,request.text,request.clientId),confirmation]);
+          }catch{
+            if(!observed){
+              recordReply(false);
+              throw new DomainError('question_reply_unconfirmed',409,'Answer saved. Codex delivery is unconfirmed.');
+            }
+            accepted=true;
+          }
+          if(!accepted&&!observed){
+            questionRepliesInFlight.delete(id);
+            if(closed)throw new Error("service closed");
+            manager.submitAsyncQuestion(id,approvalId,answers);
+            return;
+          }
+          recordReply(true);
+        }).finally(()=>{
+          questionRepliesInFlight.delete(id);
+          if(!closed&&chat(id).status==='idle')void pump(id);
+        });
+        questionRepliesInFlight.set(id,{request,delivery});
+        await delivery;
+        return;
+      }
       const c=chat(id),r=live.get(id),approval=r?.approvals.get(approvalId);
       if(!r?.client||!approval||r.stopRequested||!["running","approval"].includes(c.status)||
          approval.method!=="item/tool/requestUserInput"||(approval.params as {turnId?:string}).turnId!==r.invocation?.nativeTurnId)
@@ -3055,7 +3129,7 @@ export function createSessionManager(
     },
     hasActiveWork() {
       const db = store.database;
-      return !!(branching.size || queuePumps.size || queueStarts.size || backgroundSends.size || initializations.size ||
+      return !!(branching.size || queuePumps.size || queueStarts.size || questionRepliesInFlight.size || backgroundSends.size || initializations.size ||
         continuity.hasActiveWork() || progressMonitor.hasActiveWork() || skillLearning?.hasActiveWork() ||
         fileMaintenance.hasActiveWork() || knowledgeBase.hasActiveWork() || codeGraph.hasActiveWork() ||
         [...live.values()].some(runtime => runtime.preparing || runtime.invocation || runtime.stopping || runtime.approvals.size) ||
@@ -3144,7 +3218,9 @@ export function createSessionManager(
       remoteExecutions.clear();
       queueRemoteAdmission.clear();
       // Failed factories report through their send; still await their cancellation/cleanup.
-      closing=Promise.allSettled([codeGraph.close(),knowledgeBase.close(),fileMaintenance.close(),...stops,continuity.close(),...queuePumps,...[...initializations].map(p=>p.catch(()=>{}))]).then(results=>{const failure=results.find(r=>r.status==='rejected');if(failure?.status==='rejected')throw failure.reason;});
+      closing=Promise.allSettled([codeGraph.close(),knowledgeBase.close(),fileMaintenance.close(),...stops,continuity.close(),...queuePumps,
+        ...[...questionRepliesInFlight.values()].map(({delivery})=>delivery.catch(()=>{})),
+        ...[...initializations].map(p=>p.catch(()=>{}))]).then(results=>{const failure=results.find(r=>r.status==='rejected');if(failure?.status==='rejected')throw failure.reason;});
       return closing;
     },
   };

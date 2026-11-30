@@ -33,6 +33,7 @@ const errors: Record<string, Message> = {
   "File diff is unavailable or too large to preview": "文件差异不可用或过大，无法预览。",
   "停止尚未确认，请稍后重试；消息仍保留在输入框。": "停止尚未确认，请稍后重试；消息仍保留在输入框。",
   "question expired": "问题已过期，请查看当前问题。",
+  "Answer saved. Codex delivery is unconfirmed.": "回答已保存，Codex 是否收到尚未确认。",
   "invalid question answers": "请完整填写每个问题的回答。",
   "File preview requires a chat": "请在对话中打开文件链接。",
   "File is outside this chat's preview scope": "该文件不在此对话的预览范围内。",

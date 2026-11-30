@@ -3,6 +3,7 @@ import {isHumanInput} from '../shared/tasks';
 import type { Config, Conversation } from '../shared/types';
 import type { Store } from './store';
 import {DomainError} from '../shared/workspace-contracts';
+import {isInTurnQuestionReply} from '../shared/chat-turns';
 
 export function ensureMandalaConversation(store: Store, config: Config): Conversation {
   const agent = config.agents.find(a => a.id === config.mandala?.agentId && a.systemRole === 'mandala');
@@ -109,10 +110,12 @@ export function mandalaContinuity(store:Store,id:string,reason:'runtime'|'mainte
     if(!batch.length)break;
     cursor=batch[batch.length-1].id;
     for(const event of batch){
-      if(event.id===omitEventId||event.kind!=='user'&&event.kind!=='text')continue;
+      const questionReply=isInTurnQuestionReply(event);
+      if(event.id===omitEventId||event.kind!=='user'&&event.kind!=='text'&&!questionReply)continue;
+      if(questionReply&&(event.data as {questionReplyUnconfirmed?:boolean}).questionReplyUnconfirmed)continue;
       const data=event.data as {text?:string;queuedInputId?:string;runId?:string;turnId?:string;itemId?:string;phase?:string;snapshot?:boolean;source?:unknown;agentMessage?:unknown;task?:unknown};
       if(typeof data.text!=='string'||event.kind==='user'&&data.queuedInputId&&options.unsubmittedInputIds?.has(data.queuedInputId))continue;
-      const role=event.kind==='user'?(isHumanInput(data)?'user':'automatic'):'assistant';
+      const role=questionReply?'user':event.kind==='user'?(isHumanInput(data)?'user':'automatic'):'assistant';
       if(event.kind==='user'){items.clear();privateItems.clear();}
       const key=role==='assistant'&&data.itemId?JSON.stringify([data.runId,data.itemId]):undefined;
       let message=key?items.get(key):undefined;
@@ -129,7 +132,7 @@ export function mandalaContinuity(store:Store,id:string,reason:'runtime'|'mainte
         if(key)items.set(key,message);
         recent.push(message);if(recent.length>30)recent.shift();
       }
-      if(role==='user'){
+      if(role==='user'&&!questionReply){
         initial??=message;latestHuman=message;
         if(goal.test(message.text))explicitGoal=message;
         if(requirement.test(message.text))remember(requirements,message);

@@ -383,11 +383,16 @@ export function openStore(home: string, maintenanceToken?:symbol): Store {
     listAgentHistory(id, afterId, latest) {
       const rows = db.prepare(`SELECT id,conversationId,kind,data,createdAt FROM events
         WHERE conversationId=? AND id>? AND superseded=0 AND
-          (kind IN ('user','text','status') OR (kind='tool' AND json_extract(data,'$.method')='item/completed'
+          (kind IN ('user','text','status') OR (kind='metadata' AND json_extract(data,'$.inTurnQuestionReply')=1)
+            OR (kind='tool' AND json_extract(data,'$.method')='item/completed'
             AND json_extract(data,'$.params.item.type')='agentMessage' AND json_type(data,'$.params.item.text')='text'))
         ORDER BY id ${latest ? "DESC" : "ASC"} LIMIT 200`).all(id, afterId);
       if (latest) rows.reverse();
       return rows.map(row => ({ ...row, data: JSON.parse(row.data as string) }) as DisplayEvent).flatMap(event => {
+        if(event.kind==='metadata'){
+          const {nativeText,...data}=event.data as {nativeText?:string};
+          return [{...event,data}];
+        }
         if (["user", "text", "status"].includes(event.kind)) return [event];
         const data = event.data as { method?: string; runId?: string; params?: { item?: { id: string; type: string; text?: string; phase?: string } } }, item = data.params?.item;
         return event.kind === "tool" && data.method === "item/completed" && item?.type === "agentMessage" && typeof item.text === "string"

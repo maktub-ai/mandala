@@ -349,6 +349,20 @@ export async function connectCodex(rpc: RpcClient, cwd?: string, fullAccess = tr
         })
       ).turn.id;
     },
+    async steerTurn(threadId, expectedTurnId, text, clientUserMessageId) {
+      try {
+        const result = await rpc.request("turn/steer", {
+          threadId, expectedTurnId, clientUserMessageId, input: [{ type: "text", text, text_elements: [] }],
+        });
+        if (result?.turnId !== expectedTurnId) throw new Error("Codex did not confirm the question reply");
+        return true;
+      } catch (error) {
+        if (error instanceof RpcResponseError && (error.code === -32601 || error.code === -32600 &&
+          (["no active turn to steer", "cannot steer a review turn", "cannot steer a compact turn"].includes(error.message) ||
+            error.message.startsWith(`expected active turn id \`${expectedTurnId}\` but found `)))) return false;
+        throw error;
+      }
+    },
     async interrupt(threadId, turnId) {
       await rpc.request("turn/interrupt", { threadId, turnId });
     },

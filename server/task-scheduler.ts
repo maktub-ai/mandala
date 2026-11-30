@@ -118,7 +118,10 @@ export function createTaskScheduler(store: Store, tasks: ReturnType<typeof creat
  };
  const busy = (id: string) => Boolean(options.isConversationBusy?.(id) || hasUnprovenNativeOccupancy(store,id));
  const nextUserInput=(conversationId:string)=>{
-  const eligible=db.prepare("SELECT * FROM task_user_inputs WHERE conversation_id=? AND state='queued' AND context_window_hold=0 ORDER BY rowid").all(conversationId)
+  const eligible=db.prepare(`SELECT i.* FROM task_user_inputs i WHERE i.conversation_id=? AND i.state='queued' AND i.context_window_hold=0
+    ORDER BY EXISTS (SELECT 1 FROM events e WHERE e.conversationId=i.conversation_id AND e.kind='metadata'
+      AND json_extract(e.data,'$.answeredQuestionId') IS NOT NULL AND json_extract(e.data,'$.answeredQuestionId') LIKE 'async:%'
+      AND json_extract(e.data,'$.queuedInputId')=i.id) DESC, i.rowid`).all(conversationId)
     .map(inputRow).filter(input=>options.inputEligible?.(input)!==false);
   return eligible.find(isHumanInput) ?? eligible[0];
  };

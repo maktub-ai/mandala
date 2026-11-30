@@ -10,7 +10,7 @@ const saveThreads = (threads) => writeFileSync(statePath, JSON.stringify(threads
 const readNames = () => {
   try { return JSON.parse(readFileSync(statePath + ".names", "utf8")); } catch { return {}; }
 };
-let activeThread = "native-1", activeTurn = "turn-1";
+let activeThread = "native-1", activeTurn = "turn-1", active;
 const send = (x) => process.stdout.write(JSON.stringify(x) + "\n");
 createInterface({ input: process.stdin }).on("line", (line) => {
   const r = JSON.parse(line);
@@ -87,6 +87,18 @@ createInterface({ input: process.stdin }).on("line", (line) => {
     saveThreads(threads);
     result = { thread: { id: activeThread } };
   }
+  if (r.method === "turn/steer") {
+    if (active !== "async-question-running" || r.params.threadId !== activeThread || r.params.expectedTurnId !== activeTurn) {
+      send({ id:r.id,error:{code:-32600,message:"no active turn to steer"} });
+      return;
+    }
+    result = { turnId:activeTurn };
+    if (persistent) {
+      const threads = readThreads();
+      threads[activeThread].find(turn => turn.id === activeTurn).items.push({ type:"userMessage",content:r.params.input });
+      saveThreads(threads);
+    }
+  }
   if (r.method === "turn/start") {
     activeThread = r.params.threadId;
     activeTurn = persistent ? "turn-" + randomUUID() : "turn-1";
@@ -112,7 +124,6 @@ createInterface({ input: process.stdin }).on("line", (line) => {
   }
 });
 if (process.argv.includes("--chat")) {
-  let active;
   const complete = (status) => {
     if (active) {
       if (persistent) {
@@ -154,6 +165,16 @@ if (process.argv.includes("--chat")) {
       setTimeout(() => complete("interrupted"), 10);
       return;
     }
+    if (r.method === "turn/steer" && active === "async-question-running" &&
+        r.params.threadId === activeThread && r.params.expectedTurnId === activeTurn) {
+      const [reply] = JSON.parse(r.params.input[0].text.split("\n")[1]);
+      if (reply.questionItemId !== '["request_user_input_async","fixture-live-choice",0]') { complete("failed"); return; }
+      send({method:"item/completed",params:{threadId:activeThread,turnId:activeTurn,
+        item:{id:"fixture-live-reply",type:"userMessage",clientId:r.params.clientUserMessageId,content:r.params.input}}});
+      send({method:"item/completed",params:{threadId:activeThread,turnId:activeTurn,
+        item:{id:"fixture-live-answer",type:"agentMessage",phase:"final_answer",text:"Live question answered: "+reply.answer}}});
+      return;
+    }
     if (r.method !== "turn/start") return;
     active = r.params.input[0].text;
     const text = active;
@@ -165,6 +186,12 @@ if (process.argv.includes("--chat")) {
           turn: { id: activeTurn, status: "inProgress" },
         },
       });
+      if (text === "async-question-running") {
+        send({method:"item/completed",params:{threadId:activeThread,turnId:activeTurn,
+          item:{id:"fixture-live-choice",type:"agentMessage",phase:"final_answer",delivery:"async",text:"Where should the live preview open?",
+            questions:[{title:"Where should the live preview open?",options:["In app","In browser"]}]}}});
+        return;
+      }
       if (text === "请确认使用的 Codex 界面。") {
         send({ method: "item/completed", params: { threadId: activeThread, turnId: activeTurn,
           item: { id: "fixture-choice", type: "agentMessage", delivery: "async",

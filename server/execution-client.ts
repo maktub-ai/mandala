@@ -48,6 +48,7 @@ export interface ExecutionClient {
   listSkills?(cwd: string): Promise<{ name: string; path: string }[]>;
   prepareTurn?(nativeId: string, options?: TurnOptions): Promise<void>;
   startTurn(nativeId: string, text: string, approvalMode?: ApprovalMode, runtimeWorkspaceRoots?: string[], options?: TurnOptions): Promise<string>;
+  steerTurn?(nativeId: string, expectedTurnId: string, text: string, clientUserMessageId: string): Promise<boolean>;
   interrupt(nativeId: string, turnId: string): Promise<void>;
   replyApproval(id: string | number, result: unknown): void;
   close(): void | Promise<void>;

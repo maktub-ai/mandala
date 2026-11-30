@@ -50,13 +50,34 @@ export function asyncQuestions(store:Store,conversationId:string):Approval[] {
   return [...pending.values()];
 }
 
-export function asyncQuestionReply(approval:Approval,answers:unknown):string {
+export function asyncQuestionReply(approval:Approval,answers:unknown) {
   const response=questionResponse(approval,answers);
-  const replies=nativeQuestions(approval).map((q,index)=>({
+  const questions=nativeQuestions(approval);
+  const replies=questions.map((q,index)=>({
     questionItemId:JSON.stringify(['request_user_input_async',approval.nativeRequestId,index]),
     question:q.question,answer:response.answers[q.id].answers[0],
   }));
-  return '<send_user_message_question_reply>\n'+JSON.stringify(replies)+'\n</send_user_message_question_reply>';
+  return {
+    text:'<send_user_message_question_reply>\n'+JSON.stringify(replies)+'\n</send_user_message_question_reply>',
+    publicQuestionItems:replies.filter((_,index)=>questions[index].isSecret===undefined||questions[index].isSecret===false)
+      .map(reply=>reply.questionItemId),
+  };
+}
+
+// Preserve a single receipt when the native user item follows a failed RPC response.
+export function confirmUnverifiedQuestionReply(store:Store,conversationId:string,reply:{threadId:string;turnId:string;text:string;clientId?:string}) {
+  const db=store.database;
+  const event=db.prepare(`SELECT id,json_extract(data,'$.runId') AS runId FROM events WHERE conversationId=? AND kind='metadata' AND superseded=0
+    AND json_extract(data,'$.questionReplyUnconfirmed')=1
+    AND json_extract(data,'$.questionReplyThreadId')=? AND json_extract(data,'$.questionReplyTurnId')=?
+    AND json_extract(data,'$.nativeText')=? AND (? IS NULL OR json_extract(data,'$.questionReplyClientId')=?)
+    ORDER BY id DESC LIMIT 1`).get(conversationId,reply.threadId,reply.turnId,reply.text,reply.clientId??null,reply.clientId??null);
+  if(!event)return;
+  store.transaction(()=>{
+    db.prepare(`UPDATE events SET data=json_remove(data,'$.questionReplyUnconfirmed','$.questionReplyThreadId',
+      '$.questionReplyTurnId','$.questionReplyClientId') WHERE id=?`).run(event.id as number);
+    store.appendEvent(conversationId,'metadata',{questionReplyConfirmed:event.id,runId:event.runId});
+  });
 }
 
 // Read the durable receipt even when the original form or receipt falls outside

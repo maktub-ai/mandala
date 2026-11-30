@@ -105,6 +105,7 @@ export const english = {
   "默认模型": "default model",
   "请检查 CLI 是否已安装": "Check that the CLI and its ACP adapter are installed, then retry.",
   "执行状态未知":"Execution outcome unknown", "执行未完成":"Execution did not finish", "已回复":"Replied",
+  "回答已保存，Codex 是否收到尚未确认。":"Answer saved. Codex delivery is unconfirmed.",
   "已停止接续，等待回复":"Resuming stopped; waiting for reply",
   "已发送 Agent 询问":"Agent inquiry sent", "Agent 回复":"Agent reply", "接收的 Agent 询问":"Received Agent inquiry",
   "已保存，未自动接续":"Saved without resuming", "等待接续":"Waiting to resume", "等待回复":"Waiting for reply",

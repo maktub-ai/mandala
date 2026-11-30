@@ -105,7 +105,7 @@ import {WorkspacePage,PageHeader} from "./ui/WorkspacePage";
 import CommandPalette, { type PaletteAction } from "./CommandPalette";
 import KeyboardShortcuts from './KeyboardShortcuts';
 import { composingKey, useShortcuts, shortcutLabel, shortcutAria } from './shortcuts';
-import { CHAT_HISTORY_PAGE_TURNS, groupChatTurns, mergeChatEvents, recoverableUnsubmittedDraft, type ChatHistoryPage, type ChatMessage, type ChatTurn } from "./chatTurns";
+import { CHAT_HISTORY_PAGE_TURNS, chatMessageOrder, groupChatTurns, mergeChatEvents, recoverableUnsubmittedDraft, type ChatHistoryPage, type ChatMessage, type ChatTurn } from "./chatTurns";
 import "./journeys.css";
 import "./ui/design-system.css";
 import "./workspace.css";
@@ -271,8 +271,9 @@ export default function App({ account, userInitial, draftIdentity = "fixture" }:
   const activeChat = chat?.id === selected ? chat : chats.find(item => item.id === selected);
   const mandalaMain=activeChat?.purpose === "mandala-main";
   const showExecutionDetails = !mandalaMain || config.mandala?.showExecutionDetails === true;
-  const inlineQueued = (input: QueuedInput) => mandalaMain && isHumanInput(input) && !input.prestartFailure && !input.unrecorded && input.admission !== 'remote_unavailable'
-    && !(input.state === 'queued' && (input.waitingReason === 'context-window' || activeChat.status === 'interrupted'));
+  const inlineQueued = (input: QueuedInput & Pick<ChatMessage,'questionAnswers'>) => (mandalaMain && isHumanInput(input) || !!input.questionAnswers) &&
+    !input.prestartFailure && !input.unrecorded && input.admission !== 'remote_unavailable'
+    && !(input.state === 'queued' && (input.waitingReason === 'context-window' || activeChat?.status === 'interrupted'));
   const recordedInputs = useMemo(() => new Set(events.flatMap(event=>event.kind==='user' ? (event.data as {queuedInputId?:string}).queuedInputId ?? [] : [])), [events]);
   const [mainPreview, setMainPreview] = useState<ContentTarget | null>(null);
   const previewOpener = useRef<HTMLElement | null>(null);
@@ -1237,7 +1238,7 @@ export default function App({ account, userInitial, draftIdentity = "fixture" }:
   };
   const submitQuestion = async (id:string,answers:Record<string,{answers:string[]}>)=>{
     if(submittingApproval)return;
-    const conversationId=selected;setSubmittingApproval(id);
+    const conversationId=selected;setSubmittingApproval(id);setError('');
     try{await api('/conversations/'+conversationId+'/questions/'+id,'POST',{answers});}
     catch(error){if(selectedChat.current===conversationId)setError((error as Error).message);}
     finally{if(selectedChat.current===conversationId)setSubmittingApproval('');}
@@ -1774,6 +1775,8 @@ export default function App({ account, userInitial, draftIdentity = "fixture" }:
                     disabled={busy || pending || branchPending || navigationLocked || !composerDraft.loaded || existingComposerDraft}
                     onClick={() => void reuseRequest(message, message.key)}>{mandalaMain&&errors.some(error=>error.text==='CLI request timed out: thread/resume')?localize('取回到当前输入框','Restore to current draft'):localize('恢复到当前草稿', 'Restore draft here')}</Button> : null;
               const visibleReplies = mandalaMain ? [...run.progress,...run.answers].sort((a,b)=>a.key-b.key) : run.answers;
+              const questionReplies = turn.messages.filter(message=>message.inTurnQuestionReply);
+              const exchanges = questionReplies.length ? [...visibleReplies,...questionReplies].sort(chatMessageOrder) : visibleReplies;
               const canFork = !!checkpoint && !run.incomplete && !busy && !branchPending;
               const showReply = turn.messages.some(m=>m.kind!=="agent_message") && turn.events.some(event=>event.kind!=="user");
               const waiting = mandalaMain && turn === turns.at(-1) && run.status === 'running'
@@ -1784,8 +1787,7 @@ export default function App({ account, userInitial, draftIdentity = "fixture" }:
               if (threads.hiddenTurn(turn) && !(resultGroups.get(turn.key)?.length)) return null;
               const replySources = threads.sourcesOf(turn.key);
               const operationCards = <><AgentMessageCards messages={turn.messages.filter(message=>message.agentMessage?.direction!=='reply')} summaryOf={threads.summaryOf} config={config} onOpen={openWorkspacePath}/><MandalaCoordinationCards config={config} events={turn.events} allEvents={events} onOpen={openWorkspacePath}/><OperationResults taskState={operationTasks} events={turn.events} allEvents={events} onOpen={openWorkspacePath}/></>;
-              return <section className="chat-turn" key={turn.key} tabIndex={-1} data-run-id={chatTurnRunId(turn)} data-turn-key={turn.key}>
-            {turn.messages.filter(message => message.kind === "user").map(m => m.source?.kind==='coordination' ? <ExecutionResults onRefresh={executionResults.retry} renderCopy={mandalaMain ? messageCopy : undefined} key={m.key} items={executionResults.items.filter(item=>m.source?.kind==='coordination'&&m.source.receiptIds.includes(item.id))} config={config} tasks={operationTasks.tasks} onOpen={openWorkspacePath}/> : m.source && m.source.kind!=='telegram' ? <Disclosure key={m.key} className="handoff-input" title={<><Icon name="workflow" size={14}/>{localize('自动后台输入', 'Automatic background input')}</>}><div className="message-text">{m.text}</div></Disclosure> : m.task ? <Disclosure key={m.key} className="handoff-input" title={<> <Icon name="workflow" size={14} />{t(m.task.kind === "return" ? "帮手结果 · 结合原对话整合" : "接收的 Agent 任务")} </>}>
+              const renderUserMessage = (m:ChatMessage) => m.source?.kind==='coordination' ? <ExecutionResults onRefresh={executionResults.retry} renderCopy={mandalaMain ? messageCopy : undefined} key={m.key} items={executionResults.items.filter(item=>m.source?.kind==='coordination'&&m.source.receiptIds.includes(item.id))} config={config} tasks={operationTasks.tasks} onOpen={openWorkspacePath}/> : m.source && m.source.kind!=='telegram' ? <Disclosure key={m.key} className="handoff-input" title={<><Icon name="workflow" size={14}/>{localize('自动后台输入', 'Automatic background input')}</>}><div className="message-text">{m.text}</div></Disclosure> : m.task ? <Disclosure key={m.key} className="handoff-input" title={<> <Icon name="workflow" size={14} />{t(m.task.kind === "return" ? "帮手结果 · 结合原对话整合" : "接收的 Agent 任务")} </>}>
 
               <div className="message-text">{m.text}</div>
             </Disclosure> : <article key={m.key} className="message user" aria-label={localize('你的消息', 'Your message')} data-message-key={m.key}>
@@ -1796,7 +1798,7 @@ export default function App({ account, userInitial, draftIdentity = "fixture" }:
                 {m.text.trim() && <QuoteButton kind="message" text={m.text} disabled={quoteDisabled} onQuote={addQuote} />}
                 {messageCopy(m.key, m.text)}
                 <Button type="button" aria-label={t("在新对话中使用此请求")} title={t("在新对话中使用此请求")} disabled={pending || branchPending || navigationLocked} onClick={() => void reuseRequest(m)}><Icon name="message" size={14} /></Button>
-                {!mandalaMain && <Button type="button" aria-label={t("编辑消息")} disabled={busy || branchPending} title={t(busy ? "执行结束后可编辑消息" : "编辑消息")}
+                {!m.inTurnQuestionReply && <Button type="button" aria-label={t("编辑消息")} disabled={busy || branchPending} title={t(busy ? "执行结束后可编辑消息" : "编辑消息")}
                   onClick={() => setEditingMessage({ eventId: m.key, text: m.text })}><Icon name="edit" size={14} /></Button>}
               </span></div>}
                 {editingMessage?.eventId === m.key ? <form className="message-editor" onSubmit={e => { e.preventDefault(); void editMessage(); }}>
@@ -1805,7 +1807,7 @@ export default function App({ account, userInitial, draftIdentity = "fixture" }:
                   <p>{t("在当前对话重跑，替换此消息及之后的上下文；已执行的文件和工具操作不会撤销。")}</p>
                   <div><Button type="button" disabled={branchPending} onClick={() => setEditingMessage(null)}>{t("取消")}</Button>
                     <Button className="primary" type="submit" disabled={busy || branchPending || !editingMessage.text.trim()}><Icon name="send" size={15} />{t(branchPending ? "正在重新执行…" : "保存并重新执行")}</Button></div>
-                </form> : m.questionAnswers ? <QuestionAnswers pairs={m.questionAnswers}/> : <div className="message-text markdown-text"><LinkedMessageText text={m.text}/></div>}
+                </form> : m.questionAnswers ? <QuestionAnswers pairs={m.questionAnswers} unconfirmed={m.questionReplyUnconfirmed}/> : <div className="message-text markdown-text"><LinkedMessageText text={m.text}/></div>}
                 {!!m.referenceItems?.length && <div className="message-references" aria-label={t('已选引用')}>{m.referenceItems.map(item => <span className="composer-reference-tag" key={item.id} title={`${item.source} · ${item.detail}`}>
                   <Icon name={item.kind==='project'?'project':item.kind==='chat'||item.kind==='message'?'message':item.kind === 'agent' ? 'agent' : item.kind === 'skill' ? 'book' : item.kind === 'mcp' ? 'plug' : 'plan'} size={15} /><span>{item.name}</span>{item.kind==='message'&&<q className="composer-message-excerpt">{item.detail}</q>}<span className="composer-reference-source">{item.kind==='chat'?(item.intent==='inquiry'?localize('提问目标','Inquiry target'):localize('对话引用','Conversation reference')):item.source}</span>
                 </span>)}</div>}
@@ -1819,7 +1821,9 @@ export default function App({ account, userInitial, draftIdentity = "fixture" }:
                 {!mandalaMain && <Button type="button" aria-label={t("编辑消息")} disabled={busy || branchPending} title={t(busy ? "执行结束后可编辑消息" : "编辑消息")}
                   onClick={() => setEditingMessage({ eventId: m.key, text: m.text })}><Icon name="edit" size={14} /></Button>}
               </span></div>}
-            </article>)}
+            </article>;
+              return <section className="chat-turn" key={turn.key} tabIndex={-1} data-run-id={chatTurnRunId(turn)} data-turn-key={turn.key}>
+            {turn.messages.filter(message=>message.kind==='user'&&!message.inTurnQuestionReply).map(renderUserMessage)}
             <AgentMessageCards renderCopy={mandalaMain ? messageCopy : undefined} messages={turn.messages.filter(message=>message.agentMessage?.direction==='reply')} summaryOf={threads.summaryOf} config={config} onOpen={openWorkspacePath}/>
             {showReply || waiting ? <section className="agent-reply" aria-label={agent?.name ?? (runtimeName(cli))}>
               {!mandalaMain && <header className="agent-reply-header">
@@ -1830,7 +1834,9 @@ export default function App({ account, userInitial, draftIdentity = "fixture" }:
               {waitingForParent ? <p className="native-subagent-waiting" role="status">{localize('正在等待主代理回复…','Waiting for the parent agent to reply…')}</p>
                 : waiting && <MandalaTyping startedAt={run.startedAt}/>}
               {onlyChildOutput && run.status === 'idle' && <p className="native-subagent-waiting">{localize('主代理尚未提供回复。','The parent agent did not provide a reply.')}</p>}
-              {visibleReplies.filter(m => !mandalaMain || m.text.trim()).map(m => <article className={"message text"+(mandalaMain?" chat-reply-bubble":"")} key={m.key} data-message-key={m.key}>
+              {exchanges.filter(m => !mandalaMain || m.text.trim()).map(m => m.inTurnQuestionReply
+                ? <div key={m.key}>{renderUserMessage(m)}</div>
+                : <article className={"message text"+(mandalaMain?" chat-reply-bubble":"")} key={m.key} data-message-key={m.key}>
                 <div className="message-content"><MarkdownMessage text={m.text} streaming={run.status === 'running'} publishedFiles={publishedFilesByRun.get((turn.events.find(event=>event.id===m.key)?.data as {runId?:string})?.runId??'')} /></div>
                 {mandalaMain && <span className="message-actions bubble-copy"><QuoteButton kind="reply" text={m.text} disabled={quoteDisabled} onQuote={addQuote} />{messageCopy(m.key, m.text)}</span>}
               </article>)}

@@ -1,4 +1,5 @@
 import {displayedAsyncReply} from './async-questions';
+import {isInTurnQuestionReply} from '../shared/chat-turns';
 import { createFileMaintenance, type FileMaintenance } from './file-maintenance';
 import { workspacePrincipal } from './workspace-identity';
 import type { IncomingMessage, ServerResponse } from 'node:http';
@@ -147,6 +148,23 @@ export function createAssetHttp(home:string,store:Store,authorizeConversation:(i
   return true;
  };
  return Object.assign(handle,{history:(conversation:Conversation,events:DisplayEvent[])=>projectHistoricalOutputLinks(home,store,assets,principal,conversation,events).map(event=>{
+  if(isInTurnQuestionReply(event)){
+   const {nativeText,...data}=event.data as {nativeText?:string};
+   return {...event,data};
+  }
+  if(event.kind==='tool'){
+   type NativeItem={type?:string;content?:{type?:string;text?:string}[]};
+   const data=event.data as {params?:{item?:NativeItem;turn?:{items?:NativeItem[]}}};
+   const params=data.params;
+   const hideReply=(item:NativeItem|undefined)=>item?.type==='userMessage'&&Array.isArray(item.content)&&
+     item.content.some(part=>part?.type==='text'&&typeof part.text==='string'&&part.text.startsWith('<send_user_message_question_reply>'))
+     ? {...item,content:[]} : item;
+   const item=hideReply(params?.item);
+   const turn=params?.turn;
+   const items=Array.isArray(turn?.items)?turn.items.map(current=>hideReply(current)):undefined;
+   if(item!==params?.item||items?.some((current,index)=>current!==turn?.items?.[index]))
+    return {...event,data:{...data,params:{...params,item,...(items?{turn:{...turn,items}}:{})}}};
+  }
   if(event.kind!=='user')return event;
   const data=event.data as {queuedInputId?:string;text?:string;nativeText?:string};
   const display=displayedAsyncReply(store,conversation.id,data.queuedInputId,data.text);
