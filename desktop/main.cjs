@@ -6,9 +6,12 @@ const { fetchLoopback, resolveDesktopHome, desktopEnvironment, loginShellPath, p
 const { createUpdateController } = require('./updates.cjs');
 const { createLocalUpdate } = require('./local-update.cjs');
 const { createPublicMacUpdate } = require('./public-mac-update.cjs');
+const desktopSignInScheme = 'mandala-desktop';
+const desktopSignInReturn = desktopSignInScheme + '://sign-in/complete';
 let window, petWindow, petPosition, tray, service, confirming = false, stopping = false, finished = false, discardUnsaved = false;
 let homeError;
 let backgroundOnly = app.isPackaged && process.argv.includes(backgroundLaunchArgument);
+let browserSignInStarted = false;
 const home = resolveDesktopHome();
 // Chromium cookies/preferences are separate from platform data and survive installer replacement.
 try { prepareDesktopHome(home); app.setPath('userData', join(home, 'desktop-browser')); } catch (error) { homeError = error; }
@@ -17,8 +20,16 @@ if (!app.requestSingleInstanceLock()) app.quit();
 else {
   app.on('second-instance', (_event, args) => {
     if (args?.includes(backgroundLaunchArgument)) return;
+    const protocolUrl = args?.find(arg => /^mandala-desktop:/i.test(arg));
+    if (protocolUrl && (protocolUrl !== desktopSignInReturn || (window && !browserSignInStarted))) return;
     backgroundOnly = false;
-    window?.show(); window?.focus();
+    showMainWindow();
+  });
+  app.on('open-url', (event, url) => {
+    if (url !== desktopSignInReturn) return;
+    event.preventDefault();
+    backgroundOnly = false;
+    if (browserSignInStarted) showMainWindow();
   });
   app.on('activate', () => window?.show());
   app.on('window-all-closed', () => {});
@@ -38,6 +49,12 @@ else {
     }
     finished = true; app.quit();
   });
+}
+function showMainWindow() {
+  if (stopping || finished || !window || window.isDestroyed()) return;
+  if (window.isMinimized()) window.restore();
+  window.show();
+  window.focus();
 }
 function quit() {
   if (stopping) return;
@@ -173,7 +190,17 @@ async function start() {
     const headers = Object.fromEntries(Object.entries(details.responseHeaders ?? {}).filter(([key]) => key.toLowerCase() !== 'content-security-policy'));
     callback({ responseHeaders: { ...headers, 'Content-Security-Policy': ["default-src 'self'; script-src 'self'; style-src 'self' 'unsafe-inline'; img-src 'self' data: blob: https://lh1.googleusercontent.com https://lh2.googleusercontent.com https://lh3.googleusercontent.com https://lh4.googleusercontent.com https://lh5.googleusercontent.com https://lh6.googleusercontent.com https://avatars.githubusercontent.com https://clawhub.ai/api/v1/skill-icons/; font-src 'self' data:; connect-src 'self'; worker-src 'self' blob:; frame-src 'self' blob:; object-src 'none'; base-uri 'self'"] } });
   });
-  window = new BrowserWindow({ width: 1280, height: 860, minWidth: 720, minHeight: 500, title: 'Mandala', show: false, ...(process.platform === 'darwin' ? {titleBarStyle:'hiddenInset',trafficLightPosition:{x:16,y:16}} : {}), webPreferences: { partition, additionalArguments:['--mandala-account-partition='+bootstrap.partition], preload: join(__dirname, 'preload.cjs'), nodeIntegration: false, contextIsolation: true, sandbox: true, webSecurity: true } });
+  const signingIn = bootstrap.partition === 'signin';
+  // The renderer must keep polling for approval while the browser covers the sign-in window.
+  window = new BrowserWindow({ width: 1280, height: 860, minWidth: 720, minHeight: 500, title: 'Mandala', show: false, ...(process.platform === 'darwin' ? {titleBarStyle:'hiddenInset',trafficLightPosition:{x:16,y:16}} : {}), webPreferences: { partition, backgroundThrottling: !signingIn, additionalArguments:['--mandala-account-partition='+bootstrap.partition], preload: join(__dirname, 'preload.cjs'), nodeIntegration: false, contextIsolation: true, sandbox: true, webSecurity: true } });
+  if (signingIn) {
+    const pollUrl = service.origin + '/auth/desktop/poll';
+    browserSession.webRequest.onCompleted({ urls: [pollUrl] }, details => {
+      if (window.isDestroyed() || details.webContentsId !== window.webContents.id) return;
+      if (details.url !== pollUrl || details.method !== 'POST' || details.statusCode !== 200) return;
+      showMainWindow();
+    });
+  }
   let iconMode;
   try { iconMode = JSON.parse(readDesktopAppearance(profileHome) ?? 'null')?.mode; } catch { /* Use the system until a valid appearance is saved. */ }
   const updateAppIcon = () => {
@@ -316,7 +343,16 @@ async function start() {
     try {
       const url = new URL(value);
       if (!['http:', 'https:'].includes(url.protocol) || url.username || url.password) return;
-      if (url.origin !== service.origin) { await shell.openExternal(url.href); return; }
+      if (url.origin !== service.origin) {
+        if (signingIn && app.isPackaged && url.pathname === '/' && /^[A-F0-9]{16}$/.test(url.searchParams.get('device') ?? '') &&
+            url.origin === new URL(process.env.MANDALA_ACCOUNT_ORIGIN ?? 'https://account.mandala.pub').origin &&
+            app.setAsDefaultProtocolClient(desktopSignInScheme)) {
+          url.searchParams.set('returnToApp', '1');
+          browserSignInStarted = true;
+        }
+        await shell.openExternal(url.href);
+        return;
+      }
       if (!libraryViewPath.test(url.pathname)) return;
       if (!bootstrap.token) throw Error('No desktop account session');
       const response = await fetchLoopback(url.href, {

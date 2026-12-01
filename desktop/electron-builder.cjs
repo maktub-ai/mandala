@@ -1,6 +1,7 @@
 module.exports = {
   appId: 'com.maktubcn.mandala',
   productName: 'Mandala',
+  protocols: [{ name: 'Mandala desktop sign-in', schemes: ['mandala-desktop'] }],
   directories: { app: '.app', output: '../release/desktop' },
   files: ['main.cjs', 'updates.cjs', 'local-update.cjs', 'public-mac-update.cjs', 'preload.cjs', 'runtime.cjs', 'trayTemplate.png', 'trayTemplate@2x.png', 'tray-color.png', 'icon-light.png', 'icon-dark.png', 'package.json'],
   extraResources: [{ from: '.runtime', to: 'runtime' }, { from: '.runtime/node_modules', to: 'runtime/node_modules', filter: ['**/*'] }],

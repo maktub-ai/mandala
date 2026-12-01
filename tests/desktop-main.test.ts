@@ -6,7 +6,7 @@ import { EventEmitter } from 'node:events';
 const require = createRequire(import.meta.url);
 const source = readFileSync('desktop/main.cjs', 'utf8');
 const tick = () => new Promise<void>(r => setImmediate(r));
-async function fixture(pending = false, platform = 'darwin', dark = false, initialAppearance: string | null = null, packaged = false, localUpdate: unknown = null, startup: { background: boolean; paused: boolean; windowsRegistered?: boolean; publicUpdate?: any; idleStop?: string; dirty?: boolean; dirtyBeforeDrain?: boolean } = { background: false, paused: false }) {
+async function fixture(pending = false, platform = 'darwin', dark = false, initialAppearance: string | null = null, packaged = false, localUpdate: unknown = null, startup: { background: boolean; paused: boolean; windowsRegistered?: boolean; publicUpdate?: any; idleStop?: string; dirty?: boolean; dirtyBeforeDrain?: boolean; partition?: string } = { background: false, paused: false }) {
   const app: any = new EventEmitter(), child: any = new EventEmitter();
   child.exitCode = null; child.signalCode = null; child.pid = 99999999;
   const events = { quit: 0, exit: 0, idleStop: 0, relaunch: 0, input: [] as boolean[], errors: [] as unknown[], stop: 0, shown: 0, icons: [] as string[], reloads: 0, prompts: [] as unknown[] };
@@ -28,27 +28,32 @@ async function fixture(pending = false, platform = 'darwin', dark = false, initi
   app.setPath = app.setName = () => {}; app.requestSingleInstanceLock = () => true;
   app.whenReady = () => Promise.resolve(); app.getVersion = () => 'synthetic'; app.getPath = () => '/private/tmp/synthetic';
   app.quit = () => events.quit++; app.exit = () => events.exit++; app.relaunch = () => events.relaunch++;
+  app.setAsDefaultProtocolClient = vi.fn(() => true);
   const dialog = { showErrorBox: (...a: unknown[]) => events.errors.push(a), showMessageBox: (...args: unknown[]) => { events.prompts.push(args); return new Promise(r => resolveConfirm = r); } };
   class BrowserWindow extends EventEmitter {
     webContents: any = new EventEmitter();
-    constructor() { super(); browserWindow = this; this.webContents.mainFrame = { url: 'http://127.0.0.1:54321/' }; this.webContents.setWindowOpenHandler = () => {}; this.webContents.send = () => {}; this.webContents.executeJavaScript = async () => !startup.dirty && (++unloadChecks===1 || !startup.dirtyBeforeDrain); this.webContents.reload = () => events.reloads++;  }
-    loadURL() { return Promise.resolve(); } show() { events.shown++; } focus() {} hide() {}
+    minimized = false;
+    focused = false;
+    constructor(readonly options: {webPreferences: {backgroundThrottling?: boolean}}) { super(); browserWindow = this; this.webContents.id = 42; this.webContents.mainFrame = { url: 'http://127.0.0.1:54321/' }; this.webContents.setWindowOpenHandler = () => {}; this.webContents.send = () => {}; this.webContents.executeJavaScript = async () => !startup.dirty && (++unloadChecks===1 || !startup.dirtyBeforeDrain); this.webContents.reload = () => events.reloads++;  }
+    loadURL() { return Promise.resolve(); } show() { events.shown++; } focus() { this.focused = true; } hide() { this.focused = false; }
+    isMinimized() { return this.minimized; }
+    restore() { this.minimized = false; }
     isDestroyed() { return false; }
     setEnabled(enabled:boolean) {events.input.push(enabled);}
     setIcon(icon: string) { events.icons.push(icon); }
   }
   class Tray { setToolTip() {} setContextMenu() {} on() {} destroy() {} }
-  let headersHandler:Function,permissionRequest:Function,permissionCheck:Function;
+  let headersHandler:Function,permissionRequest:Function,permissionCheck:Function,requestCompleted:Function|undefined;
   const headersFor=(url:string,headers:Record<string,string[]>)=>{let result:any;headersHandler({url,responseHeaders:headers},(value:any)=>{result=value.responseHeaders;});return result;};
   const handlers=new Map<string,Function>();
   const ipcMain=Object.assign(new EventEmitter(),{handle:(channel:string,handler:Function)=>handlers.set(channel,handler)});
   const browserLinks = { issuedUrl: '', requests: [] as {url: string; options: RequestInit}[], opened: [] as string[] };
   const gatewayFetch = async (url: string, options: RequestInit) => {
-    if (url.endsWith('/auth/desktop/bootstrap')) return {ok:true, json:async()=>({partition:'test', home:'/private/tmp/synthetic', token:'synthetic-desktop'})};
+    if (url.endsWith('/auth/desktop/bootstrap')) return {ok:true, json:async()=>({partition:startup.partition ?? 'test', home:'/private/tmp/synthetic', token:startup.partition === 'signin' ? undefined : 'synthetic-desktop'})};
     browserLinks.requests.push({url, options});
     return {ok:!!browserLinks.issuedUrl, json:async()=>({url:browserLinks.issuedUrl})};
   };
-  const electron = { app, BrowserWindow, nativeTheme, Menu: { setApplicationMenu: (m: any) => menu = m, buildFromTemplate: (m: any) => m }, Tray, nativeImage: { createFromPath: () => ({ setTemplateImage() {} }) }, dialog, shell: {openExternal: (url: string) => browserLinks.opened.push(url)}, session: { defaultSession: { cookies: { set: () => Promise.resolve() }, setPermissionRequestHandler(handler:Function) {permissionRequest=handler;}, setPermissionCheckHandler(handler:Function) {permissionCheck=handler;}, webRequest: { onHeadersReceived(_filter:unknown,handler:Function) {headersHandler=handler;} } } }, ipcMain };
+  const electron = { app, BrowserWindow, nativeTheme, Menu: { setApplicationMenu: (m: any) => menu = m, buildFromTemplate: (m: any) => m }, Tray, nativeImage: { createFromPath: () => ({ setTemplateImage() {} }) }, dialog, shell: {openExternal: (url: string) => browserLinks.opened.push(url)}, session: { defaultSession: { cookies: { set: () => Promise.resolve() }, setPermissionRequestHandler(handler:Function) {permissionRequest=handler;}, setPermissionCheckHandler(handler:Function) {permissionCheck=handler;}, webRequest: { onHeadersReceived(_filter:unknown,handler:Function) {headersHandler=handler;}, onCompleted(_filter:unknown,handler:Function) {requestCompleted=handler;} } } }, ipcMain };
   (electron.session as any).fromPartition=()=>electron.session.defaultSession;
   const service = { home: '/private/tmp/synthetic-mandala-runtime', child, origin: 'http://127.0.0.1:54321' };
   const commandCalls:string[]=[];
@@ -64,8 +69,62 @@ async function fixture(pending = false, platform = 'darwin', dark = false, initi
   const updateRequest=(request:unknown,override={})=>handlers.get('mandala:updates')!({sender:browserWindow.webContents,senderFrame:browserWindow.webContents.mainFrame,...override},request);
   const directoryRequest=(path:unknown,override={})=>{const event={sender:browserWindow.webContents,senderFrame:browserWindow.webContents.mainFrame,returnValue:undefined,...override};electron.ipcMain.emit('mandala:directory-path',event,path);return event.returnValue;};
   const externalLink = (value: string, override = {}) => ipcMain.emit('mandala:open-external', {sender:browserWindow.webContents,senderFrame:browserWindow.webContents.mainFrame,...override},value);
-  return { browserLinks, externalLink, timers, loginRegistrations, runtimeStarts: () => runtimeStarts, startupPaused: () => loginStartupPaused, menu: () => menu, permission: (types:string[],main=true,url=browserWindow.webContents.mainFrame.url) => {let allowed=false;permissionRequest(browserWindow.webContents,'media',(value:boolean)=>allowed=value,{mediaTypes:types,isMainFrame:main,requestingUrl:url});return allowed;}, permissionCheck: (type:string,main=true,url=browserWindow.webContents.mainFrame.url) => permissionCheck(browserWindow.webContents,'media',url,{mediaType:type,isMainFrame:main,requestingUrl:url}), headersFor, crash: (reason='crashed',exitCode=139) => browserWindow.webContents.emit('render-process-gone', {}, {reason,exitCode}), directoryRequest, app, child, events, appearanceRequest, preferenceRequest, cliRequest, updateRequest, commandCalls, mainFrame: browserWindow?.webContents.mainFrame, unload: (preventDefault: () => void) => browserWindow.webContents.emit('will-prevent-unload', { preventDefault }), quit: () => menu[0].submenu.find((x: any) => x.label === 'Quit Mandala').click(), stop: () => menu[0].submenu.find((x: any) => x.label === 'Stop runtime and quit…').click(), confirm: (response: number) => resolveConfirm({ response }), ready: () => resolveStart(service) };
+  const completeRequest = (details = {}) => requestCompleted?.({ url: service.origin + '/auth/desktop/poll', method: 'POST', statusCode: 200, webContentsId: browserWindow.webContents.id, ...details });
+  return { browserWindow, completeRequest, browserLinks, externalLink, timers, loginRegistrations, runtimeStarts: () => runtimeStarts, startupPaused: () => loginStartupPaused, menu: () => menu, permission: (types:string[],main=true,url=browserWindow.webContents.mainFrame.url) => {let allowed=false;permissionRequest(browserWindow.webContents,'media',(value:boolean)=>allowed=value,{mediaTypes:types,isMainFrame:main,requestingUrl:url});return allowed;}, permissionCheck: (type:string,main=true,url=browserWindow.webContents.mainFrame.url) => permissionCheck(browserWindow.webContents,'media',url,{mediaType:type,isMainFrame:main,requestingUrl:url}), headersFor, crash: (reason='crashed',exitCode=139) => browserWindow.webContents.emit('render-process-gone', {}, {reason,exitCode}), directoryRequest, app, child, events, appearanceRequest, preferenceRequest, cliRequest, updateRequest, commandCalls, mainFrame: browserWindow?.webContents.mainFrame, unload: (preventDefault: () => void) => browserWindow.webContents.emit('will-prevent-unload', { preventDefault }), quit: () => menu[0].submenu.find((x: any) => x.label === 'Quit Mandala').click(), stop: () => menu[0].submenu.find((x: any) => x.label === 'Stop runtime and quit…').click(), confirm: (response: number) => resolveConfirm({ response }), ready: () => resolveStart(service) };
 }
+
+test('only the sign-in window keeps polling when hidden', async () => {
+  const signIn = await fixture(false, 'darwin', false, null, false, null, { background: false, paused: false, partition: 'signin' });
+  const workspace = await fixture();
+  expect(signIn.browserWindow.options.webPreferences.backgroundThrottling).toBe(false);
+  expect(workspace.browserWindow.options.webPreferences.backgroundThrottling ?? true).toBe(true);
+});
+
+test.each(['darwin', 'win32'])('brings the sign-in window forward only after approval on %s', async platform => {
+  const f = await fixture(false, platform, false, null, false, null, { background: false, paused: false, partition: 'signin' });
+  f.browserWindow.minimized = true;
+  const shown = f.events.shown;
+  for (const details of [{ statusCode: 202 }, { statusCode: 410 }, { webContentsId: 99 }, { method: 'GET' }, { url: 'http://127.0.0.1:54321/auth/desktop/start' }]) {
+    f.completeRequest(details);
+  }
+  expect(f.browserWindow.minimized).toBe(true);
+  expect(f.events.shown).toBe(shown);
+  f.completeRequest();
+  expect(f.browserWindow.minimized).toBe(false);
+  expect(f.events.shown).toBe(shown + 1);
+  expect(f.browserWindow.focused).toBe(true);
+});
+
+test('opts in to browser return for an installed sign-in window opening the account service', async () => {
+  const f = await fixture(false, 'darwin', false, null, true, null, { background: false, paused: false, partition: 'signin' });
+  const signInUrl = 'https://account.mandala.pub/?device=0123456789ABCDEF';
+  const externalUrl = 'https://example.com/?device=0123456789ABCDEF';
+  f.externalLink(externalUrl);
+  f.externalLink(signInUrl);
+  await tick();
+  expect(f.browserLinks.opened).toEqual([externalUrl, signInUrl + '&returnToApp=1']);
+  expect(f.app.setAsDefaultProtocolClient).toHaveBeenCalledExactlyOnceWith('mandala-desktop');
+});
+
+test.each(['darwin', 'win32'])('restores the window for a recognized browser return during sign-in on %s', async platform => {
+  const f = await fixture(false, platform, false, null, true, null, { background: false, paused: false, partition: 'signin' });
+  const receive = (url: string) => {
+    if (platform === 'darwin') f.app.emit('open-url', { preventDefault() {} }, url);
+    else f.app.emit('second-instance', {}, ['Mandala.exe', url]);
+  };
+  f.browserWindow.minimized = true;
+  receive('mandala-desktop://sign-in/complete');
+  expect(f.browserWindow.minimized).toBe(true);
+
+  f.externalLink('https://account.mandala.pub/?device=0123456789ABCDEF');
+  await tick();
+  receive('mandala-desktop://sign-in/complete?other=1');
+  expect(f.browserWindow.minimized).toBe(true);
+  receive('mandala-desktop://sign-in/complete');
+  expect(f.browserWindow.minimized).toBe(false);
+  expect(f.browserWindow.focused).toBe(true);
+});
+
 test.each([['darwin', false], ['darwin', true], ['win32', false], ['win32', true]])('app icon follows system appearance on %s (initial dark: %s)', async (platform, dark) => {
   const f = await fixture(false, platform as string, dark as boolean);
   const initial = dark ? 'dark' : 'light', next = dark ? 'light' : 'dark';
