@@ -100,6 +100,33 @@ it('proxy close detaches and business duplicates execute the local callback once
  const event:any={sequence:1,kind:'business',payload:{callId:'test',invocationId:'inv',data:{command:'memory search',args:{},commandKey:'key'}}};connection.onEvent(event);connection.onEvent(event);await vi.waitFor(()=>expect(invoke).toHaveBeenCalledTimes(1));
  const client=await execution.start('codex',{cwd:'/tmp',onEvent:vi.fn(),onApproval:vi.fn(),onExit:vi.fn()});await client.close();expect(connection.close).toHaveBeenCalledOnce();expect(connection.request.mock.calls.some((call:any)=>call[0]==='runtime.close')).toBe(false);await service.shutdown();
 });
+it('releases only the disposed invocation’s cached file replies and drops a late chunk',async()=>{
+ const replies:{callId:string;result:unknown}[]=[];
+ const connection:any={request:vi.fn(async(method:string,params:any)=>{
+  if(method==='business.reply')replies.push(params);
+  return {};
+ }),close(){}};
+ const execution=createSshExecution(connection,'conversation');
+ const emit=(invocationId:string,callId:string)=>connection.onEvent({sequence:1,kind:'business',payload:{invocationId,callId,data:{command:'assets read',args:{},commandKey:callId}}});
+ let resolveLate!:(value:unknown)=>void;
+ const first=await execution.prepareBusiness('first',async({commandKey})=>commandKey==='pending'?new Promise(resolve=>{resolveLate=resolve;}):{chunk:'old'});
+ const other=vi.fn(async()=>({chunk:'other'}));
+ await execution.prepareBusiness('other',other);
+ emit('first','replayed');emit('first','pending');emit('other','other-call');
+ await vi.waitFor(()=>expect(replies).toHaveLength(2));
+ first.dispose();
+ resolveLate({chunk:'retired'});
+ emit('other','other-call');
+ await vi.waitFor(()=>expect(replies.filter(reply=>reply.callId==='other-call')).toHaveLength(2));
+ expect(other).toHaveBeenCalledOnce();
+ expect(replies).not.toContainEqual({callId:'pending',result:{chunk:'retired'}});
+ const fresh=vi.fn(async()=>({chunk:'fresh'}));
+ await execution.prepareBusiness('first',fresh);
+ emit('first','replayed');emit('first','replayed');
+ await vi.waitFor(()=>expect(replies.filter(reply=>reply.callId==='replayed').map(reply=>reply.result)).toEqual([{chunk:'old'},{chunk:'fresh'},{chunk:'fresh'}]));
+ expect(fresh).toHaveBeenCalledOnce();
+ execution.close();
+});
 it('cannot replace a running runtime and refreshes idle runtime options',async()=>{
  let options:CodexOptions;const close=vi.fn();const factory=vi.fn(async(_:string,value:CodexOptions)=>{options=value;return {startTurn:async()=> 'turn',close};});const {service}=await fixture(factory);
  await request(service,'one','runtime.start',{runtimeId:'r',cli:'codex',options:{cwd:'/tmp',model:'one'}});

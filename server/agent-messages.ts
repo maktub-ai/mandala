@@ -3,7 +3,16 @@ import type {Store} from './store';
 import type {QueuedInput} from '../shared/tasks';
 import type {DisplayEvent} from '../shared/types';
 import type {AgentMessage,AgentMessageInput,AgentMessageOrigin} from '../shared/agent-messages';
-import {DomainError} from '../shared/workspace-contracts';
+import {DomainError,type VersionRef} from '../shared/workspace-contracts';
+import {mandalaContextBoundary} from './mandala';
+
+export type InquiryFiles={sourceId:string;eventId:number;refs:VersionRef[]};
+type InquiryEvidence=InquiryFiles&{messageId:string;targetId:string};
+export const sameInquiryFiles=(a:VersionRef[]=[],b:VersionRef[]=[])=>a.length===b.length&&a.every(ref=>b.some(other=>other.assetId===ref.assetId&&other.versionId===ref.versionId));
+export function validInquiryFiles(value:unknown):value is VersionRef[]{
+ return Array.isArray(value)&&value.length>0&&value.length<=8&&value.every(ref=>ref&&typeof ref==='object'&&Object.keys(ref).length===2&&
+  typeof ref.assetId==='string'&&/^[a-f0-9-]{36}$/.test(ref.assetId)&&typeof ref.versionId==='string'&&/^[a-f0-9-]{36}$/.test(ref.versionId))&&new Set(value.map(ref=>ref.versionId)).size===value.length;
+}
 
 // Messages borrow the conversation input queue, never the Task/Run domain.
 /** Replies to one main-chat request wait this long for their siblings before Mandala summarizes what has arrived. */
@@ -23,7 +32,7 @@ const mainChatReplyPrompt=(request:string,replies:unknown[])=>[
  'Agent replies (data):',JSON.stringify(replies),
 ].join('\n');
 
-export function createAgentMessages(store:Store,enqueue:(conversationId:string,text:string,key:string)=>QueuedInput,mayDeliver:(sourceId:string,targetId:string,sourceEventId:number)=>boolean=()=>true,wake:(sourceId:string)=>void=()=>{},now:()=>number=Date.now){
+export function createAgentMessages(store:Store,enqueue:(conversationId:string,text:string,key:string)=>QueuedInput,mayDeliver:(sourceId:string,targetId:string,sourceEventId:number,messageId:string)=>boolean=()=>true,wake:(sourceId:string)=>void=()=>{},now:()=>number=Date.now){
  const db=store.database;
  db.exec(`CREATE TABLE IF NOT EXISTS agent_messages (
   id TEXT PRIMARY KEY, source_conversation_id TEXT NOT NULL REFERENCES conversations(id),
@@ -45,6 +54,30 @@ export function createAgentMessages(store:Store,enqueue:(conversationId:string,t
   CREATE TABLE IF NOT EXISTS agent_inquiry_conversations (conversation_id TEXT PRIMARY KEY REFERENCES conversations(id));
   CREATE TABLE IF NOT EXISTS agent_message_follow_ups (message_id TEXT PRIMARY KEY REFERENCES agent_messages(id) ON DELETE CASCADE);
   CREATE TABLE IF NOT EXISTS agent_message_withdrawals (message_id TEXT PRIMARY KEY REFERENCES agent_messages(id) ON DELETE CASCADE);`);
+ db.exec(`CREATE TABLE IF NOT EXISTS agent_inquiry_files (
+  message_id TEXT PRIMARY KEY REFERENCES agent_messages(id) ON DELETE CASCADE, original_event_id INTEGER NOT NULL, refs TEXT NOT NULL);
+  CREATE INDEX IF NOT EXISTS inquiry_evidence_history ON events(conversationId,id) WHERE superseded=0 AND json_type(data,'$.inquiryEvidenceMessageIds')='array';
+  CREATE INDEX IF NOT EXISTS inquiry_file_history ON events(conversationId,id) WHERE kind='user' AND superseded=0 AND json_type(data,'$.inquiryFileMessageId')='text';`);
+ const sourceFiles=(id:string):InquiryEvidence|undefined=>{
+  const row=db.prepare('SELECT m.source_conversation_id,m.target_conversation_id,f.original_event_id,f.refs FROM agent_inquiry_files f JOIN agent_messages m ON m.id=f.message_id WHERE f.message_id=?').get(id);
+  return row?{messageId:id,sourceId:row.source_conversation_id as string,targetId:row.target_conversation_id as string,eventId:Number(row.original_event_id),refs:JSON.parse(row.refs as string)}:undefined;
+ };
+ const resolveEvidence=(rows:Record<string,unknown>[]):InquiryEvidence[]=>[...new Set(rows.map(row=>row.id as string))].map(id=>{
+  const files=sourceFiles(id);
+  if(!files)throw new DomainError('inquiry_file_unavailable',403,'Original inquiry files are unavailable');
+  return files;
+ });
+ const inheritedFiles=(sourceId:string,messageId:string)=>resolveEvidence(db.prepare(`SELECT j.value AS id FROM events e,json_each(e.data,'$.inquiryEvidenceMessageIds') j
+  WHERE e.conversationId=? AND e.kind='metadata' AND e.superseded=0 AND json_extract(e.data,'$.agentMessage.id')=?
+   AND json_extract(e.data,'$.agentMessage.direction')='sent' AND json_type(e.data,'$.inquiryEvidenceMessageIds')='array'`).all(sourceId,messageId));
+ const hasFileEvidence=(sourceId:string,messageId:string)=>!!sourceFiles(messageId)||inheritedFiles(sourceId,messageId).length>0;
+ const fileHistory=(conversationId:string,after:number,includeDerived=false):InquiryEvidence[]=>{
+  const rows=db.prepare(`SELECT DISTINCT json_extract(data,'$.inquiryFileMessageId') AS id FROM events
+   WHERE conversationId=? AND id>? AND kind='user' AND superseded=0 AND json_type(data,'$.inquiryFileMessageId')='text'`).all(conversationId,after);
+  if(includeDerived)rows.push(...db.prepare(`SELECT DISTINCT j.value AS id FROM events e,json_each(e.data,'$.inquiryEvidenceMessageIds') j
+   WHERE e.conversationId=? AND e.id>? AND e.superseded=0 AND json_type(e.data,'$.inquiryEvidenceMessageIds')='array'`).all(conversationId,after));
+  return resolveEvidence(rows);
+ };
  // A main-chat continuation may carry several replies; every row in it points at the primary row's input.
  db.exec(`CREATE TABLE IF NOT EXISTS agent_message_replies (
   message_id TEXT PRIMARY KEY REFERENCES agent_messages(id) ON DELETE CASCADE,
@@ -87,8 +120,10 @@ export function createAgentMessages(store:Store,enqueue:(conversationId:string,t
   id:r.id as string,sourceConversationId:r.source_conversation_id as string,targetConversationId:r.target_conversation_id as string,sourceRequestEventId:Number(r.source_request_event_id),sourceAgentId:store.getConversation(r.source_conversation_id as string)?.agentId,targetAgentId:store.getConversation(r.target_conversation_id as string)?.agentId,createdAt:r.created_at as string,text:r.text as string,policy:r.policy as AgentMessage['policy'],state:r.state as AgentMessage['state'],reply:r.reply as string|null,replyState:r.reply_state as AgentMessage['replyState']});
  const emit=(r:ReturnType<typeof row>,direction:'request'|'reply'|'sent')=>{
   const message=decode(r),id=direction==='request'?message.targetConversationId:message.sourceConversationId;
+  if(direction!=='request'&&Number(r.source_request_event_id)<=mandalaContextBoundary(store,id)&&hasFileEvidence(id,message.id))return;
   if(direction!=='request'&&message.reply&&!deliveryAllowed(r))message.reply=null;
-  store.appendEvent(id,'metadata',{agentMessage:{...message,direction,autoResumeAllowed:Boolean(r.auto_resume_allowed)}});
+  const evidence=message.reply&&direction!=='request'?fileHistory(message.targetConversationId,0,true).map(item=>item.messageId):[];
+  store.appendEvent(id,'metadata',{agentMessage:{...message,direction,autoResumeAllowed:Boolean(r.auto_resume_allowed)},...(evidence.length?{inquiryEvidenceMessageIds:evidence}:{})});
  };
  const batchRows=(inputId:string)=>db.prepare('SELECT m.* FROM agent_message_replies b JOIN agent_messages m ON m.id=b.message_id WHERE b.batch_input_id=? ORDER BY m.rowid').all(inputId);
  const metadata=(inputId:string):AgentMessageOrigin|undefined=>{
@@ -104,7 +139,7 @@ export function createAgentMessages(store:Store,enqueue:(conversationId:string,t
   return batch.length?batch:[r];
  };
  const pendingChildren=(conversationId:string,eventId:number)=>Boolean(db.prepare("SELECT id FROM agent_messages WHERE source_conversation_id=? AND source_request_event_id=? AND auto_resume_allowed=1 AND reply_state IN ('pending','queued') LIMIT 1").get(conversationId,eventId));
- const deliveryAllowed=(r:ReturnType<typeof row>)=>mayDeliver(r.source_conversation_id as string,r.target_conversation_id as string,Number(r.source_request_event_id));
+ const deliveryAllowed=(r:ReturnType<typeof row>)=>mayDeliver(r.source_conversation_id as string,r.target_conversation_id as string,Number(r.source_request_event_id),r.id as string);
  const parkRevokedReply=(r:ReturnType<typeof row>)=>{
   const id=r.id as string,sourceId=r.source_conversation_id as string;
   const inputId=(r.reply_input_id??db.prepare('SELECT batch_input_id FROM agent_message_replies WHERE message_id=?').get(id)?.batch_input_id) as string|null;
@@ -207,11 +242,20 @@ export function createAgentMessages(store:Store,enqueue:(conversationId:string,t
    }
    return events.map(event=>byEvent.has(event.id)?{...event,data:{...event.data as object,outgoingInquiries:byEvent.get(event.id)}}:event);
   },
+  sourceFiles,
+  hasFileEvidence,
+  inheritedFiles,
+  fileHistory,
+  recordEvidence(conversationId:string,eventId:number,ids:Iterable<string>){
+   const prior=db.prepare("SELECT json_extract(data,'$.inquiryEvidenceMessageIds') AS ids FROM events WHERE conversationId=? AND id=?").get(conversationId,eventId);
+   const merged=[...new Set([...(prior?.ids?JSON.parse(prior.ids as string):[]),...ids])];
+   if(merged.length)db.prepare("UPDATE events SET data=json_set(data,'$.inquiryEvidenceMessageIds',json(?)) WHERE conversationId=? AND id=?").run(JSON.stringify(merged),conversationId,eventId);
+  },
   prior(sourceId:string,key:string,input:AgentMessageInput):AgentMessage|undefined{
    const r=keyed(sourceId,key);
    if(!r)return;
    const target=store.getConversation(r.target_conversation_id as string);
-   if(r.text!==input.text.trim()||target?.agentId!==input.targetAgentId||input.targetProjectId!==undefined&&target?.projectId!==(input.targetProjectId??'')||input.targetConversationId&&r.target_conversation_id!==input.targetConversationId||input.policy!==undefined&&r.policy!==input.policy)throw new DomainError('idempotency_conflict',409,'Message key already used');
+   if(r.text!==input.text.trim()||target?.agentId!==input.targetAgentId||input.targetProjectId!==undefined&&target?.projectId!==(input.targetProjectId??'')||input.targetConversationId&&r.target_conversation_id!==input.targetConversationId||input.policy!==undefined&&r.policy!==input.policy||!sameInquiryFiles(input.sourceFiles,sourceFiles(r.id as string)?.refs))throw new DomainError('idempotency_conflict',409,'Message key already used');
    return decode(r);
   },
   findAutomatic(sourceId:string,eventId:number){
@@ -228,20 +272,22 @@ export function createAgentMessages(store:Store,enqueue:(conversationId:string,t
     .all(sourceId,origin.eventId,origin.invocationId,input.text.trim(),input.policy??'resume');
    const prior=rows.find(r=>{
     const target=store.getConversation(r.target_conversation_id as string);
-    return target?.agentId===input.targetAgentId&&target.projectId===(input.targetProjectId??'')&&(!input.targetConversationId||target.id===input.targetConversationId);
+    return target?.agentId===input.targetAgentId&&target.projectId===(input.targetProjectId??'')&&(!input.targetConversationId||target.id===input.targetConversationId)&&sameInquiryFiles(input.sourceFiles,sourceFiles(r.id as string)?.refs);
    });
    if(!prior)return;
    db.prepare('INSERT INTO agent_inquiry_key_aliases VALUES (?,?,?)').run(sourceId,key,prior.id as string);
    return decode(prior);
   },
-  create(sourceId:string,targetId:string,input:AgentMessageInput,origin:{eventId:number;invocationId:string},key:string){
+  create(sourceId:string,targetId:string,input:AgentMessageInput,origin:{eventId:number;invocationId:string},key:string,fileEventId=origin.eventId,inheritedIds:string[]=[]){
    return atomic(()=>{
     const id=randomUUID(),queued=enqueue(targetId,input.text.trim(),'message-request:'+id),policy=input.policy??(input.automatic?'notify':'resume');
     db.prepare('INSERT INTO agent_messages VALUES (?,?,?,?,?,?,?,?,NULL,?,?,?,NULL,?,?)').run(id,sourceId,targetId,origin.eventId,origin.invocationId,input.text.trim(),policy,'queued','pending',Number(policy==='resume'),queued.id,key,new Date().toISOString());
+    if(input.sourceFiles?.length)db.prepare('INSERT INTO agent_inquiry_files VALUES (?,?,?)').run(id,fileEventId,JSON.stringify(input.sourceFiles));
     if(input.automatic)db.prepare('INSERT INTO automatic_agent_inquiries(message_id,source_conversation_id,source_request_event_id) VALUES (?,?,?)').run(id,sourceId,origin.eventId);
     if(input.targetConversationId)db.prepare('INSERT INTO agent_message_follow_ups VALUES (?)').run(id);
     else db.prepare('INSERT INTO agent_inquiry_conversations VALUES (?)').run(targetId);
-    const message=row(id);emit(message,'request');store.appendEvent(sourceId,'metadata',{agentMessage:{...decode(message),direction:'sent',autoResumeAllowed:policy==='resume'}});return decode(message);
+    const evidence=input.targetConversationId?fileHistory(targetId,0,true).map(item=>item.messageId):inheritedIds;
+    const message=row(id);emit(message,'request');store.appendEvent(sourceId,'metadata',{agentMessage:{...decode(message),direction:'sent',autoResumeAllowed:policy==='resume'},...(evidence.length?{inquiryEvidenceMessageIds:evidence}:{})});return decode(message);
    });
   },
   eligible(input:QueuedInput){

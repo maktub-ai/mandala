@@ -120,21 +120,45 @@ export async function connectCodex(rpc: RpcClient, cwd?: string, fullAccess = tr
     if (!namedProfile && cwd && result.cwd && resolve(result.cwd) === resolve(cwd) &&
         sandbox?.type === 'workspaceWrite' && sandbox.writableRoots?.includes(mailboxPath)) return sandbox;
   };
-  const readPermissions = async (mailboxPath?: string) => {
-    const { config } = await rpc.request("config/read", { ...(cwd ? { cwd } : {}) });
+  const readPermissions = async (mailboxPath?: string, resolveImplicit = false, directory = cwd) => {
+    const { config } = await rpc.request("config/read", { ...(directory ? { cwd: directory } : {}) });
     if (!config) throw new Error("Cannot read native permissions");
     const signature=createHash('sha256').update(JSON.stringify({mode:config.sandbox_mode,profile:config.default_permissions,profiles:config.permissions,workspace:config.sandbox_workspace_write,approval:config.approval_policy,reviewer:config.approvals_reviewer,windows:config.windows})).digest('hex');
     const windowsSandbox = config.windows?.sandbox ?? (config.features?.experimental_windows_sandbox || config.features?.enable_experimental_windows_sandbox
       ? (config.features?.elevated_windows_sandbox ? 'elevated' : 'unelevated') : undefined);
     const needsMailboxPreparation = process.platform === 'win32' && windowsSandbox === 'unelevated';
     const named = typeof config.default_permissions === "string" ? config.default_permissions : undefined;
-    const base = named ?? (config.sandbox_mode === "read-only" ? ":read-only" : undefined);
-    if (mailboxPath && base) {
+    // An unset sandbox_mode can mean either :workspace or :read-only depending on native
+    // directory trust. Resolve the native policy without submitting a model turn.
+    // Resume needs the present default too, independently of the old thread's saved permissions.
+    let implicitProfile: string | undefined;
+    if (resolveImplicit && mailboxPath && !named && !config.sandbox_mode) {
+      const probe = await rpc.request("thread/start", { cwd: directory, ephemeral: true });
+      try {
+        implicitProfile = probe.activePermissionProfile?.id;
+        if (!implicitProfile) {
+          if (probe.sandbox?.type === "readOnly") implicitProfile = ":read-only";
+          else if (probe.sandbox?.type === "workspaceWrite") implicitProfile = ":workspace";
+          else throw new Error("Cannot verify the native mailbox permission profile");
+        }
+      } finally {
+        if (probe.thread?.id) await rpc.request("thread/unsubscribe", { threadId: probe.thread.id });
+      }
+    }
+    // Workspace-write already honors the per-invocation runtimeWorkspaceRoots.
+    const base = named ?? (config.sandbox_mode === "read-only" ? ":read-only" : implicitProfile);
+    if (mailboxPath && base && (named || base !== ":workspace")) {
       const name = "mandala-cli-" + createHash("sha256").update(mailboxPath).digest("hex").slice(0, 24);
       const profiles = omitPermissionNulls(config.permissions) as Record<string, unknown> | undefined;
-      return { selection: { permissions: name }, profiles: { ...profiles, [name]: { extends: base, filesystem: { [mailboxPath]: "write" } } }, signature, needsMailboxPreparation };
+      // Codex also sends the base sandbox mode to the model service as a workspace
+      // requirement. In an implicit read-only directory the raw config value is unset.
+      const profileConfig = {
+        permissions: { ...profiles, [name]: { extends: base, filesystem: { [mailboxPath]: "write" } } },
+        ...(implicitProfile === ":read-only" ? { sandbox_mode: "read-only" } : {}),
+      };
+      return { selection: { permissions: name }, profileConfig, signature, needsMailboxPreparation };
     }
-    return { selection: named !== undefined ? { permissions: named } : { sandbox: config.sandbox_mode ?? "workspace-write" }, profiles:undefined, signature, needsMailboxPreparation };
+    return { selection: named !== undefined ? { permissions: named } : { sandbox: config.sandbox_mode ?? "workspace-write" }, profileConfig: undefined, signature, needsMailboxPreparation };
   };
   const terminalThread = (thread: any, threadId: string, status: string) => thread?.id === threadId &&
     thread.status?.type === status && Array.isArray(thread.turns) &&
@@ -205,7 +229,7 @@ export async function connectCodex(rpc: RpcClient, cwd?: string, fullAccess = tr
     async requiresRuntimeReload(mailboxPath){
       if(fullAccess)return false;
       // Loaded native threads retain their original invocation roots even after resume.
-      try{const next=await readPermissions(mailboxPath);return mailboxPath!==loadedMailboxPath||loadedMailboxProfile||!!next.profiles||next.signature!==loadedPermissionsSignature;}
+      try{const next=await readPermissions(mailboxPath);return mailboxPath!==loadedMailboxPath||loadedMailboxProfile||!!next.profileConfig||next.signature!==loadedPermissionsSignature;}
       catch{throw new DomainError('native_background_check_failed',409,'Native permissions could not be checked. Retry later; the current conversation is preserved.');}
     },
     async assertReloadable(threadId,nativeTurnId){
@@ -288,26 +312,26 @@ export async function connectCodex(rpc: RpcClient, cwd?: string, fullAccess = tr
       return models;
     },
     async startThread({ cwd, instructions, model, mcp, ephemeral, safeSystem, runtimeWorkspaceRoots, runtimeMailboxPath }) {
-      const permissions = !fullAccess && !safeSystem && runtimeMailboxPath ? await readPermissions(runtimeMailboxPath) : undefined;
+      const permissions = !fullAccess && !safeSystem && runtimeMailboxPath ? await readPermissions(runtimeMailboxPath,true,cwd) : undefined;
       const result = await rpc.request("thread/start", {
           cwd,
           developerInstructions: instructions,
           ...(runtimeWorkspaceRoots?{runtimeWorkspaceRoots}:{}),
           ...(model ? { model } : {}),
-          config: { mcp_servers: { ...codexMcp(mcp ?? []), mandala_tasks: { command: process.execPath, args: ['--version'], enabled: false }, openmana_tasks: { command: process.execPath, args: ['--version'], enabled: false } }, ...(permissions?.profiles ? { permissions: permissions.profiles } : {}) },
+          config: { mcp_servers: { ...codexMcp(mcp ?? []), mandala_tasks: { command: process.execPath, args: ['--version'], enabled: false }, openmana_tasks: { command: process.execPath, args: ['--version'], enabled: false } }, ...permissions?.profileConfig },
           ephemeral: ephemeral ?? false,
           ...(fullAccess ? { sandbox: "danger-full-access" } : {}),
-          ...(permissions?.profiles ? permissions.selection : {}),
+          ...(permissions?.profileConfig ? permissions.selection : {}),
           ...(safeSystem ? { sandbox: "read-only", approvalPolicy: "never" } : {}),
         });
       if (permissions?.needsMailboxPreparation && runtimeMailboxPath)
-        await prepareMailbox?.(runtimeMailboxPath, authorizedWorkspaceSandbox(result, runtimeMailboxPath, !!permissions.profiles));
-      if(permissions){loadedPermissionsSignature=permissions.signature;loadedMailboxProfile=!!permissions.profiles;loadedMailboxPath=runtimeMailboxPath;}
+        await prepareMailbox?.(runtimeMailboxPath, authorizedWorkspaceSandbox(result, runtimeMailboxPath, !!permissions.profileConfig));
+      if(permissions){loadedPermissionsSignature=permissions.signature;loadedMailboxProfile=!!permissions.profileConfig;loadedMailboxPath=runtimeMailboxPath;}
       onUsageEvent({method:'mandala/usageBaseline',params:{threadId:result.thread.id,fresh:true,model:result.model??model}});
       return result.thread.id;
     },
     async resumeThread(threadId, mcp, instructions, model, runtimeWorkspaceRoots, runtimeMailboxPath) {
-      const permissions = fullAccess ? { selection: { sandbox: "danger-full-access" }, profiles: undefined, signature:undefined, needsMailboxPreparation: false } : await readPermissions(runtimeMailboxPath);
+      const permissions = fullAccess ? { selection: { sandbox: "danger-full-access" }, profileConfig: undefined, signature:undefined, needsMailboxPreparation: false } : await readPermissions(runtimeMailboxPath,true);
       // Restored tokenUsage notifications can arrive before the resume reply.
       onUsageEvent({method:'mandala/usageBaseline',params:{threadId,fresh:false,model}});
       let result: Awaited<ReturnType<RpcClient["request"]>>;
@@ -318,7 +342,7 @@ export async function connectCodex(rpc: RpcClient, cwd?: string, fullAccess = tr
           ...(runtimeWorkspaceRoots ? { runtimeWorkspaceRoots } : {}),
           ...(model ? { model } : {}),
           ...(instructions !== undefined ? { developerInstructions: instructions } : {}),
-          config: { mcp_servers: { ...codexMcp(mcp ?? []), mandala_tasks: { command: process.execPath, args: ['--version'], enabled: false }, openmana_tasks: { command: process.execPath, args: ['--version'], enabled: false } }, ...(permissions.profiles ? { permissions: permissions.profiles } : {}) },
+          config: { mcp_servers: { ...codexMcp(mcp ?? []), mandala_tasks: { command: process.execPath, args: ['--version'], enabled: false }, openmana_tasks: { command: process.execPath, args: ['--version'], enabled: false } }, ...permissions.profileConfig },
         });
       } catch (error) {
         if (error instanceof RpcResponseError && error.code === -32600 &&
@@ -327,10 +351,10 @@ export async function connectCodex(rpc: RpcClient, cwd?: string, fullAccess = tr
         throw error;
       }
       if (permissions.needsMailboxPreparation && runtimeMailboxPath)
-        await prepareMailbox?.(runtimeMailboxPath, authorizedWorkspaceSandbox(result, runtimeMailboxPath, !!permissions.profiles));
+        await prepareMailbox?.(runtimeMailboxPath, authorizedWorkspaceSandbox(result, runtimeMailboxPath, !!permissions.profileConfig));
       // Codex 0.160 accepts resume overrides but ignores them on loaded threads.
       if(instructions!==undefined)await rpc.request('thread/inject_items',{threadId,items:[{type:'message',role:'developer',content:[{type:'input_text',text:'Current Mandala runtime instructions replace earlier Mandala invocation instructions. Earlier CLI launchers have expired.\n\n'+instructions}]}]});
-      loadedPermissionsSignature=permissions.signature;loadedMailboxProfile=!!permissions.profiles;loadedMailboxPath=runtimeMailboxPath;
+      loadedPermissionsSignature=permissions.signature;loadedMailboxProfile=!!permissions.profileConfig;loadedMailboxPath=runtimeMailboxPath;
       if(result.model)onUsageEvent({method:'mandala/usageModel',params:{threadId,model:result.model}});
     },
     async nameEmptyThread(threadId, name) {

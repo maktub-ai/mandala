@@ -217,6 +217,8 @@ export function createAssets(store: Store, files: ReturnType<typeof createAssetF
    store.transaction(()=>{const a=load(id);authorize(p,a);if(a.owner.projectId&&ownerType==='project'&&ownerId===a.owner.projectId)fail('wiki_project_owner_fixed',422);if(p.agentId&&(ownerType!=='agent'||ownerId!==p.agentId))fail('forbidden',403);db.prepare('DELETE FROM asset_bindings WHERE owner_type=? AND owner_id=? AND asset_id=?').run(ownerType,ownerId,id);store.enqueueOutbox({type:'asset.binding_removed',aggregateId:id,aggregateRevision:a.revision,causationId:randomUUID(),payload:{assetId:id,ownerType,ownerId}});});
   },
   getAuthorizedVersion:(p:Principal,ref:VersionRef)=>read(p,ref),
+  // A verified dispatch route has a Project before its recipient has a Run identity.
+  getVersionForInquiry:(userId:string,agentId:string,projectId:string,ref:VersionRef)=>read({userId,agentId},ref,projectId),
   getAuthorizedAsset(p:Principal,id:string):Asset {const a=load(id);authorize(p,a);return a;},
   setFeatured(p:Principal,id:string,scope:string,featured:boolean):string|null {
    return store.transaction(()=>{

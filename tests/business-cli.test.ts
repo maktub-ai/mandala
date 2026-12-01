@@ -1,6 +1,7 @@
 import { afterEach, describe, expect, it } from 'vitest';
 import { createServer, type IncomingMessage, type ServerResponse } from 'node:http';
 import { execFile } from 'node:child_process';
+import { createHash } from 'node:crypto';
 import { watch } from 'node:fs';
 import { mkdir, mkdtemp, readFile, readdir, rm, symlink, writeFile } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
@@ -128,6 +129,27 @@ describe('business CLI', () => {
     const privateFile = join(await temporary(), 'private.json'), link = privateFile + '.link';
     await writeFile(privateFile, '{"baseUrl":"http://127.0.0.1:4332","token":"secret-123"}', { mode: 0o600 }); await symlink(privateFile, link);
     const linked = await run(['project', 'agents'], { OPEN_MANA_CONTEXT: link }); expect(JSON.parse(linked.stderr).error.code).toBe('invalid_context');
+  });
+  it('downloads an authorized input through the bound transport without printing bytes or overwriting files',async()=>{
+    const bytes=Buffer.from([80,75,3,4,0,255,254]),offsets:number[]=[];
+    let revoke=false;
+    const {baseUrl}=await fixture((req,res,body)=>{
+      expect(req.url).toBe('/api/cli/invoke');expect(req.headers.authorization).toBe('Bearer bound');
+      const offset=body.args.byteOffset;offsets.push(offset);
+      if(revoke&&offset>0){reply(res,{code:'inquiry_file_unavailable',message:'File access changed'},403);return;}
+      reply(res,{size:bytes.length,sha256:createHash('sha256').update(bytes).digest('hex'),chunk:bytes.subarray(offset,offset+4).toString('base64'),mediaType:'application/octet-stream'});
+    });
+    const dir=await temporary(),inputs=join(dir,'inputs'),context=join(dir,'context.json'),output=join(inputs,'input.xlsx');
+    await mkdir(inputs,{mode:0o700});
+    await writeFile(context,JSON.stringify({baseUrl,token:'bound'}),{mode:0o600});
+    const download=(path:string)=>run(['assets','read','workbook','version','0','--output',path],{OPEN_MANA_CONTEXT:context});
+    const first=await download(output);
+    expect(first.code).toBe(0);expect(offsets).toEqual([0,4]);expect(await readFile(output)).toEqual(bytes);
+    expect(first.stdout).not.toContain('chunk');
+    await writeFile(output,'existing');expect((await download(output)).code).toBe(1);expect(await readFile(output,'utf8')).toBe('existing');
+    expect((await download(join(dir,'outside.xlsx'))).code).toBe(1);expect(await readdir(dir)).not.toContain('outside.xlsx');
+    revoke=true;expect((await download(join(inputs,'denied.xlsx'))).code).toBe(1);
+    expect(await readdir(inputs)).not.toContain('denied.xlsx');
   });
   it('never follows redirects and excludes POST reads from mutation receipts', async () => {
     const requests: any[] = [];

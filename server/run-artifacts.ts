@@ -1,4 +1,5 @@
 import { createHash } from 'node:crypto';
+import { constants } from 'node:fs';
 import { open } from 'node:fs/promises';
 import type { FileMaintenance } from './file-maintenance';
 import type { Store } from './store';
@@ -7,15 +8,17 @@ import type { createAssetFiles } from './asset-files';
 import type { Asset, AssetVersion } from '../shared/assets';
 import { DomainError, type Principal, type VersionRef } from '../shared/workspace-contracts';
 
-type Options = {store:Store;files:ReturnType<typeof createAssetFiles>;assets:ReturnType<typeof createAssets>;principal:Principal;outputRoot:string;sourceVersions:VersionRef[];assertActive:()=>void|Promise<void>;maintenanceUpdate?:(args:Record<string,unknown>)=>ReturnType<FileMaintenance['updateGate']>};
+type Options = {store:Store;files:ReturnType<typeof createAssetFiles>;assets:ReturnType<typeof createAssets>;principal:Principal;outputRoot:string;sourceVersions:VersionRef[];downloadableInputs?:VersionRef[];assertActive:()=>void|Promise<void>;maintenanceUpdate?:(args:Record<string,unknown>)=>ReturnType<FileMaintenance['updateGate']>};
 const invalid=():never=>{throw new DomainError('invalid_artifact_tool',422,'Invalid artifact tool arguments');};
-export function createRunArtifacts({store,files,assets,principal:bound,outputRoot,sourceVersions,assertActive,maintenanceUpdate}:Options){
+export function createRunArtifacts({store,files,assets,principal:bound,outputRoot,sourceVersions,downloadableInputs=[],assertActive,maintenanceUpdate}:Options){
  const principal={...bound},sources=sourceVersions.map(ref=>({...ref}));
+ const publicationSources=new Map(sources.map(ref=>[ref.versionId,ref]));
  if(!principal.agentId||!principal.runId)throw new Error('Actual Agent Run required');
  store.database.exec('CREATE TABLE IF NOT EXISTS run_artifact_commands(run_id TEXT NOT NULL,command_key TEXT NOT NULL,input_hash TEXT NOT NULL,result TEXT NOT NULL,PRIMARY KEY(run_id,command_key))');
  store.database.exec('CREATE TABLE IF NOT EXISTS run_artifact_intents(run_id TEXT NOT NULL,command_key TEXT NOT NULL,input_hash TEXT NOT NULL,submission_id TEXT,PRIMARY KEY(run_id,command_key))');
- const authorize=async()=>{await assertActive();for(const ref of sources)assets.getAuthorizedVersion(principal,ref);};
+ const authorize=async()=>{await assertActive();for(const ref of publicationSources.values())assets.getAuthorizedVersion(principal,ref);};
  return {
+  pinSources(refs:VersionRef[]){for(const ref of refs)publicationSources.set(ref.versionId,{...ref});},
   async publish(args:Record<string,unknown>,commandKey:string):Promise<{asset:Asset;version:AssetVersion}>{
    await authorize();
    if(Object.keys(args).some(k=>!['title','files'].includes(k))||typeof args.title!=='string'||!args.title.trim()||!Array.isArray(args.files)||!args.files.length||!commandKey||commandKey.length>200)invalid();
@@ -49,7 +52,7 @@ export function createRunArtifacts({store,files,assets,principal:bound,outputRoo
    await authorize();
    const repeated=replay();if(repeated)return repeated;
    {
-    const result=assets.importAsset(principal,{kind:'file',title:args.title as string,agentId:principal.agentId,submissionId:staged.submissionId,sourceVersions:sources},commandKey);
+    const result=assets.importAsset(principal,{kind:'file',title:args.title as string,agentId:principal.agentId,submissionId:staged.submissionId,sourceVersions:[...publicationSources.values()]},commandKey);
     store.database.prepare('INSERT INTO run_artifact_commands VALUES (?,?,?,?)').run(principal.runId!,commandKey,hash,JSON.stringify(result));return result;
    }
   },
@@ -71,15 +74,30 @@ export function createRunArtifacts({store,files,assets,principal:bound,outputRoo
    const record=(version:AssetVersion)=>{const result={asset:assets.getAuthorizedAsset(principal,version.assetId),version};store.database.prepare('INSERT INTO run_artifact_commands VALUES (?,?,?,?)').run(principal.runId!,commandKey,hash,JSON.stringify(result));return result;};
    if(stage.files[0].blobHash===file.blobHash)return store.transaction(()=>{gate.assertCommit();return record(gate.version);});
    let result:{asset:Asset;version:AssetVersion}|undefined;
-   gate.assertCommit();assets.publishAssetVersion(principal,{assetId:gate.version.assetId,expectedHeadVersionId:gate.version.id,submissionId:stage.submissionId,files:stage.files,provenance:{runId:principal.runId,sourceVersions:[...new Map([{assetId:gate.version.assetId,versionId:gate.version.id},...sources].map(ref=>[ref.assetId+'@'+ref.versionId,ref])).values()]}},commandKey,undefined,undefined,version=>{result=record(version);});return result!;
+   gate.assertCommit();assets.publishAssetVersion(principal,{assetId:gate.version.assetId,expectedHeadVersionId:gate.version.id,submissionId:stage.submissionId,files:stage.files,provenance:{runId:principal.runId,sourceVersions:[...new Map([{assetId:gate.version.assetId,versionId:gate.version.id},...publicationSources.values()].map(ref=>[ref.assetId+'@'+ref.versionId,ref])).values()]}},commandKey,undefined,undefined,version=>{result=record(version);});return result!;
   },
   async read(args:Record<string,unknown>){
    await assertActive();
-   if(Object.keys(args).some(k=>!['assetId','versionId','fileId'].includes(k))||typeof args.assetId!=='string'||typeof args.versionId!=='string'||typeof args.fileId!=='string')invalid();
+   if(Object.keys(args).some(k=>!['assetId','versionId','fileId','byteOffset'].includes(k))||typeof args.assetId!=='string'||typeof args.versionId!=='string'||typeof args.fileId!=='string')invalid();
    const ref={assetId:args.assetId as string,versionId:args.versionId as string};
    const version=assets.getAuthorizedVersion(principal,ref);
    if(!sources.some(source=>source.assetId===ref.assetId&&source.versionId===ref.versionId)&&version.provenance.runId!==principal.runId)throw new DomainError('forbidden',403,'Read is limited to this Run input and output versions');
    const file=assets.readAssetFile(principal,{assetId:args.assetId as string,versionId:args.versionId as string},args.fileId as string);
+   if(args.byteOffset!==undefined){
+    const offset=args.byteOffset;
+    if(typeof offset!=='number'||!Number.isSafeInteger(offset)||offset<0||offset>=file.size)throw new DomainError('invalid_file_offset',422,'Invalid input offset');
+    if(!downloadableInputs.some(input=>input.assetId===ref.assetId&&input.versionId===ref.versionId))throw new DomainError('inquiry_file_unavailable',403,'Downloads require a file selected for this inquiry');
+    const handle=await open(file.blobPath,constants.O_RDONLY|constants.O_NOFOLLOW|constants.O_NONBLOCK);
+    try{
+     const buffer=Buffer.alloc(Math.min(file.size-offset,512*1024));
+     const {bytesRead}=await handle.read(buffer,0,buffer.length,offset);
+     if(!bytesRead)throw new DomainError('blob_missing',409,'Input file unavailable');
+     await assertActive();
+     assets.readAssetFile(principal,ref,args.fileId as string);
+     if(offset===0)assets.recordView(principal,ref);
+     return {size:file.size,sha256:version.files[Number(args.fileId)].blobHash,mediaType:file.mediaType,chunk:buffer.subarray(0,bytesRead).toString('base64')};
+    }finally{await handle.close();}
+   }
    if(!file.mediaType.startsWith('text/')&&file.mediaType!=='application/json'){assets.recordView(principal,ref);return {name:file.name,size:file.size,mediaType:file.mediaType,text:null};}
    const handle=await open(file.blobPath,'r');try{
     const buffer=Buffer.alloc(Math.min(file.size,65536));const {bytesRead}=await handle.read(buffer,0,buffer.length,0);

@@ -1,10 +1,11 @@
 import { afterEach, expect, test, vi } from 'vitest';
-import { chmodSync, lstatSync, mkdtempSync, mkdirSync, readFileSync, readdirSync, rmSync, writeFileSync } from 'node:fs';
-import { join, resolve, win32 } from 'node:path';
+import { chmodSync, lstatSync, mkdtempSync, mkdirSync, readFileSync, readdirSync, realpathSync, rmSync, writeFileSync } from 'node:fs';
+import { join, resolve, sep, win32 } from 'node:path';
 import { pathToFileURL } from 'node:url';
 import { homedir, tmpdir } from 'node:os';
 import { createServer } from 'node:http';
 import { createRequire } from 'node:module';
+import {createHash} from 'node:crypto';
 import vm from 'node:vm';
 import crossSpawn from 'cross-spawn';
 import { createBusinessCliRuntime } from '../server/business-cli-runtime';
@@ -28,6 +29,60 @@ vi.mock('../cli/private-path.mjs', async importOriginal => {
 const homes: string[] = [];
 if (process.platform !== 'win32') vi.stubEnv('SystemRoot', 'C:\\Windows');
 afterEach(() => { for (const h of homes.splice(0)) rmSync(h, { recursive: true, force: true }); });
+
+test('a Windows ACL that exposes an inquiry download rejects the empty temporary file before any bytes are written',async()=>{
+  const {main:businessCli}=await import(pathToFileURL(resolve('cli/mandala.mjs')).href);
+  const directory=mkdtempSync(join(tmpdir(),'mandala-win-download-'));homes.push(directory);
+  const inputs=join(directory,'inputs'),context=join(directory,'context.json'),output=join(inputs,'workbook.xlsx'),bytes=Buffer.from([0,250,255]);
+  mkdirSync(inputs,{mode:0o700});
+  writeFileSync(context,JSON.stringify({baseUrl:'http://127.0.0.1:1',token:'fixture'}),{mode:0o600});
+  const inspected:number[]=[];
+  const powershell=vi.mocked(execFileSync).mockImplementation((_command,_args,options:any)=>{
+    const path=options?.env?.MANDALA_ACL_PATH;
+    if(path?.includes('.mandala-input-')){inspected.push(lstatSync(path).size);throw new Error('Permission check failed');}
+    return Buffer.alloc(0);
+  });
+  const platform=Object.getOwnPropertyDescriptor(process,'platform')!;
+  Object.defineProperty(process,'platform',{...platform,value:'win32'});
+  const response={size:bytes.length,sha256:createHash('sha256').update(bytes).digest('hex'),chunk:bytes.toString('base64')};
+  vi.stubGlobal('fetch',async()=>new Response(JSON.stringify(response)));
+  const stderr=vi.spyOn(process.stderr,'write').mockImplementation(()=>true);
+  try{
+    const result=await businessCli(['assets','read','asset','version','0','--output',output],{MANDALA_CONTEXT:context});
+    expect(result).toBe(1);expect(stderr.mock.calls.flat().join('')).toContain('private_output_required');
+    expect(inspected).toEqual([0]);expect(readdirSync(inputs)).toEqual([]);
+  }finally{stderr.mockRestore();vi.unstubAllGlobals();Object.defineProperty(process,'platform',platform);powershell.mockRestore();}
+});
+
+test('the Windows download accepts the writable capability only for this invocation mailbox',async()=>{
+  const {main:businessCli}=await import(pathToFileURL(resolve('cli/mandala.mjs')).href);
+  const directory=mkdtempSync(join(tmpdir(),'mandala-win-workbook-'));homes.push(directory);
+  const capabilities=join(directory,'cap_sid'),sid='S-1-5-21-111-222-333-444';
+  const bytes=Buffer.from([1,255]),sha256=createHash('sha256').update(bytes).digest('hex');
+  const platform=Object.getOwnPropertyDescriptor(process,'platform')!;
+  Object.defineProperty(process,'platform',{...platform,value:'win32'});
+  let mailbox='';
+  const inputFileCapabilities:string[]=[];
+  const powershell=vi.mocked(execFileSync).mockImplementation((_command,_args,options:any)=>{
+    const {MANDALA_ACL_PATH:path,MANDALA_ACL_MAILBOX_SID:actual}=options?.env??{};
+    if(path?.includes('.mandala-input-'))inputFileCapabilities.push(actual);
+    if(mailbox&&(path===mailbox||path?.startsWith(mailbox+sep))&&actual!==sid)throw Error('Missing bound capability');
+    return Buffer.alloc(0);
+  });
+  const stdout=vi.spyOn(process.stdout,'write').mockImplementation(()=>true);
+  const stderr=vi.spyOn(process.stderr,'write').mockImplementation(()=>true);
+  let runtime:Awaited<ReturnType<typeof createBusinessCliRuntime>>|undefined;
+  try{
+    runtime=await createBusinessCliRuntime(directory,'current',{baseUrl:'http://127.0.0.1:1',token:'fixture'},async()=>({size:bytes.length,sha256,chunk:bytes.toString('base64')}),undefined,capabilities);
+    mailbox=runtime.mailboxPath!;
+    const mailboxKey=realpathSync(mailbox).replaceAll('\\','/').toLowerCase();
+    writeFileSync(capabilities,JSON.stringify({writable_root_by_path:{[mailboxKey]:sid}}),{mode:0o600});
+    const output=join(mailbox,'inputs','inquiry.xlsx');
+    expect(await businessCli(['assets','read','asset','version','0','--output',output],{MANDALA_CONTEXT:runtime.contextFile})).toBe(0);
+    expect(readFileSync(output)).toEqual(bytes);
+    expect(inputFileCapabilities).toEqual([sid]);
+  }finally{runtime?.dispose();stderr.mockRestore();stdout.mockRestore();Object.defineProperty(process,'platform',platform);powershell.mockRestore();}
+});
 
 test('Windows invocation emits a native PowerShell launcher and keeps credential bytes out of the executable command', async () => {
   const home = mkdtempSync(join(tmpdir(), "mandala-win-$path-'")); homes.push(home);

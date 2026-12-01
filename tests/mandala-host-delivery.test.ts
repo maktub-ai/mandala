@@ -37,7 +37,7 @@ it.each(['codex','omp','claude','gemini','opencode'] as const)('%s receives curr
  const chat=ensureMandalaConversation(store,(await readConfig(home)).config);
  const finish=()=>{const e=entries.at(-1)!;e.options.onEvent({method:'turn/completed',params:{threadId:e.native,turn:{id:'turn',status:'completed'}}});};
  await manager.send(chat.id,'你好');finish();
- const current=await readConfig(home);await writeConfig(home,{...current.config,agents:[...current.config.agents,{id:'research',name:'New researcher',instructions:'PRIVATE',defaultCli:cli,models:{},mcp:[],skills:[]}]},current.revision);
+ const current=await readConfig(home);await writeConfig(home,{...current.config,agents:[...current.config.agents,{id:'research',name:'New researcher',routingRemit:'Verifies settlement records',instructions:'PRIVATE',defaultCli:cli,models:{},mcp:[],skills:[]}]},current.revision);
  await manager.send(chat.id,'我的团队有哪些成员？');finish();
  store.updateConversation(chat.id,{nativeId:null,turnId:null,continuityPending:true});
  await manager.send(chat.id,'接着说');
@@ -46,6 +46,7 @@ it.each(['codex','omp','claude','gemini','opencode'] as const)('%s receives curr
   expect(text).toMatch(/follow-up[^.]*messages ask[^.]*targetConversationId/i);
   expect(text).not.toContain('this opens a fresh inquiry chat');
   const command=text.match(/^Mandala CLI command: (.+)$/m)![1];
+  expect(text).toContain(command+' messages ask --data');
   expect(text).toContain(command+' mandala planning-guide');expect(text).toContain(command+' mandala discover-work --data');
   expect(text).not.toContain('name: mandala-work-team-planning');
   expect(text).toContain('business module whose knowledge is reusable across tasks');
@@ -53,6 +54,13 @@ it.each(['codex','omp','claude','gemini','opencode'] as const)('%s receives curr
   expect(text).toContain('business scope, Project and working paths, business modules and knowledge boundaries, then Agents and capabilities');
  }
  expect(received[0]).not.toContain('New researcher');expect(received[1]).toContain('New researcher');expect(received[2]).toContain('New researcher');
+ expect(entries[0].prompt).not.toContain('Verifies settlement records');
+ for(const entry of entries.slice(1)){
+  const team=entry.prompt.match(/MANDALA_TEAM_JSON:\n([^\n]+)/);
+  expect(team).toBeTruthy();
+  expect(JSON.parse(team![1]).agents).toContainEqual(expect.objectContaining({id:'research',routingRemit:'Verifies settlement records',projects:[]}));
+  expect(entry.prompt).not.toContain('PRIVATE');
+ }
  expect(entries.at(-1)!.prompt).toContain('bounded visible-history excerpt');
 });
 

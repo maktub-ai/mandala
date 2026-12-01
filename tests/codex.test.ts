@@ -263,6 +263,36 @@ it.each([{sandbox_mode:'read-only'}, {default_permissions:'restricted-agent'}, {
  else expect(params.sandbox).toBe('sandbox_mode' in config?'read-only':'workspace-write');
 });
 
+it.each(['readOnly','workspaceWrite'] as const)('binds only the mailbox over the native implicit %s policy for new and resumed threads',async nativeType=>{
+ const calls:RpcMessage[]=[];
+ const rpc={request:async(method:string,params:any)=>{
+  calls.push({method,params});
+  if(method==='config/read')return {config:{sandbox_mode:null,default_permissions:null}};
+  if(method==='thread/start'&&params.ephemeral)return {thread:{id:'policy-probe'},activePermissionProfile:{id:nativeType==='readOnly'?':read-only':':workspace',extends:null},sandbox:{type:nativeType}};
+  return {thread:{id:'work'}};
+ },notify(){},reply(){},close(){}};
+ const client=await connectCodex(rpc,'/project',false);
+ await client.startThread({cwd:'/project',instructions:'Current brief',runtimeWorkspaceRoots:['/project','/m1'],runtimeMailboxPath:'/m1'});
+ await client.resumeThread('work',[],'Follow-up',undefined,['/project','/m2'],'/m2');
+ for(const op of ['thread/start','thread/resume']){
+  const request=calls.find(c=>c.method===op&&c.params.developerInstructions)!.params,mailbox=op==='thread/start'?'/m1':'/m2';
+  if(nativeType==='readOnly'){
+   expect(request.config.permissions?.[request.permissions]).toEqual({extends:':read-only',filesystem:{[mailbox]:'write'}});
+   expect(request.config.sandbox_mode).toBe('read-only');
+   expect(request).not.toHaveProperty('sandbox');
+  }else{
+   expect(request.config).not.toHaveProperty('permissions');
+   expect(request.config).not.toHaveProperty('sandbox_mode');
+   expect(request.runtimeWorkspaceRoots).toContain(mailbox);
+   if(op==='thread/resume')expect(request.sandbox).toBe('workspace-write');
+  }
+ }
+ const probes=calls.filter(c=>c.method==='thread/start'&&c.params.ephemeral);
+ expect(probes.map(c=>c.params.cwd)).toEqual(['/project','/project']);
+ expect(calls.filter(c=>c.method==='thread/unsubscribe')).toHaveLength(probes.length);
+ expect(calls.some(c=>c.method==='turn/start')).toBe(false);
+});
+
 it('refreshes constrained invocation roots on native resume without enabling network or full access',async()=>{
  const calls:RpcMessage[]=[];
  const config={sandbox_mode:'workspace-write',sandbox_workspace_write:{network_access:false}};

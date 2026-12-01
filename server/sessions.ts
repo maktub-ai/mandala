@@ -2,7 +2,7 @@ import {diagnoseRuntimePrerequisites, refreshDesktopRuntimePath} from './native-
 import {AsyncLocalStorage} from 'node:async_hooks';
 import { createConversationApprovals, type ConversationApprovalScope } from './conversation-approvals';
 import { supportsConversationApproval } from '../shared/approvals';
-import {isRoutingSpecialist,mandalaDirectory,mandalaRoutingDirectory} from './mandala-directory';
+import {isRoutingSpecialist,mandalaDirectory,mandalaRoutingDirectory,mandalaTeamContext} from './mandala-directory';
 import {mandalaCollaborationContext,type CollaborationScope} from './mandala-collaborations';
 import {boundTaskCriteria} from './task-criteria';
 import {hasOperationOutcome,projectOperationOutcome} from './operation-results';
@@ -32,7 +32,7 @@ import type { RuntimeOptions } from './execution-client';
 import { startNativeRuntime } from "./native-runtime";
 import { runtimeCapabilities, isCli } from "../shared/runtimes";
 import { productEnv } from "../cli/product-env.mjs";
-import {createAgentMessages} from './agent-messages';
+import {createAgentMessages,sameInquiryFiles,validInquiryFiles,type InquiryFiles} from './agent-messages';
 import {createCollaborationRelease} from './collaboration-release';
 import {markConversationProgress} from './conversation-progress';
 import type {AgentMessage,AgentMessageInput} from '../shared/agent-messages';
@@ -148,7 +148,7 @@ export interface SessionManager {
   ): Promise<Conversation>;
   getVerification(id: string): { mcp: Record<string, string | null>; skills: { name: string; path: string }[]; loadedSignature: string; loadedRuntimeSignature?: string } | null;
   askAgent(sourceId:string,input:AgentMessageInput,options:{commandKey:string;boundInvocationId?:string}):Promise<AgentMessage>;
-  getAgentMessage(id:string,agentId?:string):AgentMessage;
+  getAgentMessage(id:string,agentId?:string,projectId?:string):AgentMessage;
   retryAgentMessage(id:string,attemptId:string):Promise<AgentMessage>;
   createTask(sourceId: string, targetAgentId: string, request: string, targetId?: string, options?: { policy?: "notify" | "resume"; commandKey?: string; boundInvocationId?: string }): Promise<Task>;
   enqueueUserInput(id: string, text: string, commandKey: string, attachments?: string[], references?: ComposerReferenceSelection[]): QueuedInput;
@@ -161,7 +161,7 @@ export interface SessionManager {
   sendQueuedInput(id:string,inputId:string,expectedExecutionId?:string|null,interjection?:boolean):Promise<void>;
   isDedicatedConversation(id: string): boolean;
   authorizeConversationRead(id:string):void;
-  authorizeConversationReference(id:string,recipientAgentId:string):void;
+  authorizeConversationReference(id:string,recipientAgentId:string,recipientProjectId?:string):string[];
   callBoundTool(token: string, name: string, args: Record<string, unknown>, commandKey: string): Promise<unknown>;
   listTasks(projectId?: string, controlOnly?: boolean): Task[];
   branch(id: string, eventId: number, text: string): Promise<Conversation>;
@@ -482,7 +482,8 @@ export function createSessionManager(
     }
   };
   const knownSources = (id: string): VersionRef[] => {
-    const refs = [...(live.get(id)?.sourceVersions ?? []),...attachmentAssets.lineage(root,id,sourceId=>authorizeExecutionHistory(sourceId),mandalaContextBoundary(store,id)).refs];
+    const boundary=mandalaContextBoundary(store,id);
+    const refs = [...(live.get(id)?.sourceVersions ?? []),...attachmentAssets.lineage(root,id,sourceId=>authorizeExecutionHistory(sourceId),boundary).refs,...messages.fileHistory(id,boundary,true).flatMap(item=>item.refs)];
     for (const event of store.listContextEvents(id,'metadata',mandalaContextBoundary(store,id))) {
       const data=event.data as {memoryRecall?:string;status?:string;entries?:{assetId?:string;versionId?:string}[];actualUse?:string;sourceVersions?:VersionRef[]};
       if (event.kind !== "metadata") continue;
@@ -586,16 +587,61 @@ export function createSessionManager(
       throw new DomainError('forbidden',403,'Specialist or Project unavailable');
     if(requireRuntime&&!enabledRuntimes(config).includes(target.defaultCli))throw new DomainError('runtime_disabled',422,'Specialist runtime disabled');
   }
-  function mayDeliverInquiry(sourceId:string,targetId:string,sourceEventId?:number){
+  type InquiryReader=Pick<Conversation,'agentId'|'projectId'>;
+  function authorizeInquiryFiles(files:InquiryFiles,targetAgentId:string,targetProjectId:string,...readers:InquiryReader[]){
+    const unavailable=()=>new DomainError('inquiry_file_unavailable',403,'Selected attachments must belong to the original request and be readable by both Agents. Send the independently answerable inquiry without sourceFiles or ask the user to share the needed file in Files.');
+    const source=chat(files.sourceId);
+    if(source.purpose!=='mandala-main'||files.eventId<=mandalaContextBoundary(store,source.id))throw unavailable();
+    const origin=store.database.prepare(`SELECT json_extract(data,'$.attachmentFiles') AS refs FROM events
+      WHERE conversationId=? AND id=? AND kind='user' AND superseded=0`).get(source.id,files.eventId);
+    const submitted:VersionRef[]=origin?.refs?JSON.parse(origin.refs as string):[];
+    const config=JSON.parse(readFileSync(join(home,'config.json'),'utf8')) as Config;
+    assertPrimaryInquiryScope(config,source,targetAgentId,targetProjectId,false);
+    const parties=new Map<string,InquiryReader>();
+    for(const actor of [source,{agentId:targetAgentId,projectId:targetProjectId},...readers]){
+      if(!actor.agentId||actor.projectId&&!isSystemAgent(config,actor.agentId)&&!config.projects.some(p=>p.id===actor.projectId&&!p.archivedAt&&p.agentIds.includes(actor.agentId)))throw unavailable();
+      parties.set(JSON.stringify([actor.agentId,actor.projectId]),actor);
+    }
+    for(const ref of files.refs){
+      if(!submitted.some(item=>item.assetId===ref.assetId&&item.versionId===ref.versionId))throw unavailable();
+      try{
+        for(const actor of parties.values())assets.getVersionForInquiry(root.userId,actor.agentId,actor.projectId,ref);
+      }catch(error){if(error instanceof DomainError&&error.status===403)throw unavailable();throw error;}
+    }
+  }
+  function authorizeInquiryEvidence(id:string,after:number,...readers:InquiryReader[]){
+    const materials=messages.fileHistory(id,after,true);
+    for(const item of materials){
+      const origin=chat(item.targetId);
+      authorizeInquiryFiles(item,origin.agentId,origin.projectId,chat(id),...readers);
+    }
+    return materials;
+  }
+  function pinInquiryEvidence(runtime:NonNullable<ReturnType<typeof live.get>>,materials:ReturnType<typeof messages.fileHistory>){
+    const refs=materials.flatMap(item=>item.refs);
+    runtime.sourceVersions=[...new Map([...(runtime.sourceVersions??[]),...refs].map(ref=>[ref.versionId,ref])).values()];
+    runtime.artifacts?.pinSources(refs);
+    return refs;
+  }
+  function authorizeInheritedFiles(source:Conversation,target:Conversation,messageId:string,reader?:InquiryReader){
+    const materials=messages.inheritedFiles(source.id,messageId);
+    for(const item of materials){
+      const origin=chat(item.targetId);
+      authorizeInquiryFiles(item,origin.agentId,origin.projectId,source,target,...(reader?[reader]:[]));
+    }
+    return materials;
+  }
+  function mayDeliverInquiry(sourceId:string,targetId:string,sourceEventId?:number,messageId?:string,reader?:InquiryReader){
     try {
       const source=chat(sourceId),target=chat(targetId);
-      if(source.purpose!=='mandala-main')return true;
+      if(messageId)authorizeInheritedFiles(source,target,messageId,reader);
+      if(source.purpose!=='mandala-main'){authorizeInquiryEvidence(target.id,0,source,...(reader?[reader]:[]));return true;}
       // Delivery may happen from a synchronous native callback or recovery.
       // Use persisted authorization, not the config retained when work began.
       const config=JSON.parse(readFileSync(join(home,'config.json'),'utf8')) as Config;
       assertPrimaryInquiryScope(config,source,target.agentId,target.projectId);
       if(sourceEventId!==undefined&&sourceEventId<=mandalaContextBoundary(store,source.id))return false;
-      authorizeInquiryHistory(source.agentId,target.id);
+      authorizeInquiryHistory(source.agentId,target.id,undefined,reader??source);
       return true;
     }catch{return false;}
   }
@@ -608,17 +654,17 @@ export function createSessionManager(
     const runId=inquiryExecution(target.id)?.runId as string|undefined;
     return {targetConversationId:target.id,targetAgentId:target.agentId,targetProjectId:target.projectId||null,...(runId?{runId}:{})};
   };
-  const authorizeInquiryHistory=(readerAgentId:string,targetId:string,linked=inquiryExecution(targetId))=>{
+  const authorizeInquiryHistory=(readerAgentId:string,targetId:string,linked=inquiryExecution(targetId),reader?:InquiryReader)=>{
     if(linked?.runId){
       const reader={...root,agentId:readerAgentId},runId=linked.runId as string;
       tasks.getContextSnapshot(reader,runId);tasks.getRun(reader,runId);
     }
-    authorizeConversationRead(targetId,true);
+    authorizeConversationRead(targetId,true,0,reader);
   };
   const authorizeFollowUpReceiver=(source:Conversation,targetId:string)=>{
     const linked=inquiryExecution(targetId);
     if(linked&&(linked.state==='cancelled'||handoffs.retiring('execution',linked.id as string)))throw new DomainError('forbidden',403,'The dispatch was withdrawn');
-    authorizeInquiryHistory(source.agentId,targetId,linked);
+    authorizeInquiryHistory(source.agentId,targetId,linked,source);
   };
   const assertPrimaryMessageTarget=(sourceId:string,targetId:string)=>{
     const prior=messages.outgoingRoutes(sourceId,mandalaContextBoundary(store,sourceId),{conversationId:targetId});
@@ -634,7 +680,12 @@ export function createSessionManager(
     const config=await loadConfig(),project=config.projects.find(p=>p.id===source.projectId);
     if(source.purpose==='mandala-main')assertPrimaryInquiryScope(config,source,target.agentId,target.projectId);
     else if(!project||!project.agentIds.includes(source.agentId)&&!isSystemAgent(config,source.agentId)||!project.agentIds.includes(target.agentId)&&!isSystemAgent(config,target.agentId)||target.projectId!==source.projectId)throw new DomainError('forbidden',403,'Message context unavailable');
-    if(source.purpose==='mandala-main'&&marker.direction==='request')assertPrimaryMessageTarget(source.id,target.id);
+    if(source.purpose==='mandala-main'&&marker.direction==='request'){
+      assertPrimaryMessageTarget(source.id,target.id);
+      const files=messages.sourceFiles(message.id);
+      if(files)authorizeInquiryFiles(files,target.agentId,target.projectId);
+    }
+    if(source.purpose!=='mandala-main'&&marker.direction==='request')authorizeInquiryEvidence(target.id,0,source);
     authorizeExecutionHistory(input.conversationId);
     if(!messages.eligible(input))throw new DomainError('message_stopped',409,'Message continuation stopped');
   };
@@ -817,6 +868,8 @@ export function createSessionManager(
     let handoffSkills:SkillDefinition[]=[];
     let handoffGoals:ReturnType<typeof conversationGoals>|undefined;
     let receiptSources:VersionRef[]=[];
+    let submittedAttachments:VersionRef[]=[];
+    const requestFiles=messageOrigin?.direction==='request'?messages.sourceFiles(messageOrigin.id):undefined;
     const validateHandoff = async () => {
       if(messageOrigin?.direction==='reply'&&queuedInputId&&!messages.eligible({id:queuedInputId,conversationId:id,text:originalText,state:'running',createdAt:'',agentMessage:messageOrigin}))
         throw new DomainError('message_stopped',409,'Message continuation stopped');
@@ -888,7 +941,8 @@ export function createSessionManager(
         }
         for(const ref of refs)assets.getAuthorizedVersion(memoryPrincipal,ref);
         attachments=loaded;
-        if(acceptedUserEvent)store.database.prepare("UPDATE events SET data=json_set(data,'$.attachments',json(?),'$.nativeText',?) WHERE id=? AND conversationId=?").run(JSON.stringify(loaded),attachmentText(originalText,loaded),acceptedUserEvent.id,id);
+        submittedAttachments=refs;
+        if(acceptedUserEvent)store.database.prepare("UPDATE events SET data=json_set(data,'$.attachments',json(?),'$.nativeText',?,'$.attachmentFiles',json(?)) WHERE id=? AND conversationId=?").run(JSON.stringify(loaded),attachmentText(originalText,loaded),JSON.stringify(refs),acceptedUserEvent.id,id);
         appendEvent(id,'metadata',{attachmentFiles:refs,actualUse:'acknowledged',sourceVersions:refs});
       }
       text=attachmentText(text,attachments);
@@ -937,7 +991,8 @@ export function createSessionManager(
       }
       const selectedReferences = await resolveComposerReferences({ home, store, manager, config, principal: root, conversationId: id }, references);
       if (selectedReferences.context) text = [text, selectedReferences.context].filter(Boolean).join("\n\n");
-      if(acceptedUserEvent){const data={...acceptedUserEvent.data as Record<string,unknown>,runId:invocationId,invocationId,...(references.length?{referenceItems:selectedReferences.items}:{}),...(text!==originalText?{nativeText:text}:{})};store.database.prepare('UPDATE events SET data=? WHERE id=? AND conversationId=?').run(JSON.stringify(data),acceptedUserEvent.id,id);}
+      if(acceptedUserEvent&&selectedReferences.inquiryEvidenceIds)messages.recordEvidence(id,acceptedUserEvent.id,selectedReferences.inquiryEvidenceIds);
+      if(acceptedUserEvent){const data={runId:invocationId,invocationId,...(references.length?{referenceItems:selectedReferences.items}:{}),...(text!==originalText?{nativeText:text}:{})};store.database.prepare('UPDATE events SET data=json_patch(data,?) WHERE id=? AND conversationId=?').run(JSON.stringify(data),acceptedUserEvent.id,id);}
       const skillConfig=skillCatalog?.resolve(config,before.agentId,before.projectId)??config;
       const executionContext=conversationContext(skillConfig,before,join(home||tmpdir(),'workspaces','conversations',id));
       if(!ownsPreparation())return;
@@ -1033,14 +1088,18 @@ export function createSessionManager(
         appendEvent(id,"metadata",{...memoryTrace,status:"running"});
       }
       const outputRoot = outputDirectory;
+      const inquiryHistory=messages.fileHistory(id,mandalaContextBoundary(store,id));
+      const fileRequests=requestFiles?[...inquiryHistory,requestFiles]:inquiryHistory;
       if (outputRoot) {
         if(!ownsPreparation())return;
         const boundRunId = invocationId, boundAgentId=agent.id, boundProjectId=project.id;
         if(!task)store.database.prepare('INSERT INTO file_execution_scopes VALUES (?,?,?,?,?)').run(invocationId,root.userId,boundAgentId,boundProjectId||null,id);
         const token=current.toolToken!;
-        current.artifacts = createRunArtifacts({store,files,assets,principal:{...root,agentId:boundAgentId,runId:boundRunId},outputRoot,sourceVersions:[...(current.sourceVersions??[]),...receiptSources],maintenanceUpdate:args=>fileMaintenance.updateGate({...root,agentId:boundAgentId,runId:boundRunId},boundProjectId||null,args),async assertActive() {
+        current.artifacts = createRunArtifacts({store,files,assets,principal:{...root,agentId:boundAgentId,runId:boundRunId},outputRoot,sourceVersions:[...(current.sourceVersions??[]),...receiptSources,...(requestFiles?.refs??[])],downloadableInputs:fileRequests.flatMap(item=>item.refs),maintenanceUpdate:args=>fileMaintenance.updateGate({...root,agentId:boundAgentId,runId:boundRunId},boundProjectId||null,args),async assertActive() {
           const config=await loadConfig();
           if (live.get(id) !== current || current.runId!==boundRunId || !current.invocation || current.stopRequested || current.controller.signal.aborted || tools.get(token)?.invocationId!==boundRunId || chat(id).agentId!==boundAgentId || chat(id).projectId!==before.projectId || !config.agents.some(a=>a.id===boundAgentId) || boundProjectId&&!isSystemAgent(config,boundAgentId)&&!config.projects.find(p=>p.id===boundProjectId)?.agentIds.includes(boundAgentId) || task&&(current.durableRun?.id !== boundRunId || !["running","approval"].includes(store.database.prepare("SELECT state FROM task_runs WHERE id=?").get(boundRunId)?.state as string))) throw new DomainError("forbidden",403,"File execution is not active");
+          authorizeInquiryEvidence(id,mandalaContextBoundary(store,id));
+          if(requestFiles)authorizeInquiryFiles(requestFiles,boundAgentId,boundProjectId);
         }});
       } else current.artifacts = undefined;
       const runtimePolicy = executionRuntimePolicy(before.cli, agent, config.runtimeDefaults);
@@ -1069,7 +1128,19 @@ export function createSessionManager(
         const coordinator=isSystemAgent(config,agent.id);
         cliInstructions = businessCliInstructions(cli, { coordinator, primaryCoordinator:coordinator&&before.purpose==='mandala-main', project: !!(project.id && agent.id), assets: !!outputRoot, memory: !!memoryRuntime, tasks: true, skills: !!(skillTools && agent.id), wiki:!!(project.id||agent.id), codeGraph:!!current.codeGraphScope?.bindings.length });
       }
-      const fileInputs=current.sourceVersions?.map(ref=>{try{const v=assets.getAuthorizedVersion({...root,agentId:agent.id,runId:invocationId},ref);return {...ref,title:assets.getAuthorizedAsset(root,ref.assetId).title,files:v.files.map((f,index)=>({fileId:String(index),name:f.path}))};}catch{return null;}}).filter(Boolean)??[];
+      const fileInput=(ref:VersionRef)=>{
+        const v=assets.getAuthorizedVersion({...root,agentId:agent.id,runId:invocationId},ref);
+        const asset=assets.getAuthorizedAsset(root,ref.assetId);
+        const input={...ref,title:asset.title,files:v.files.map((f,index)=>({fileId:String(index),name:f.path}))};
+        if(!primaryAgent||!submittedAttachments.some(item=>item.versionId===ref.versionId))return input;
+        // Only the owner's current upload exposes its sharing settings. These hints do not
+        // replace the version and recipient access checks performed when the inquiry is sent.
+        const {mode,agentIds=[],projectIds=[]}=asset.accessPolicy;
+        const sharing=mode==='selected'?{mode,agentIds:agentIds.slice(0,12),projectIds:projectIds.slice(0,12),
+          truncated:agentIds.length>12||projectIds.length>12}:{mode};
+        return {...input,currentRequestAttachment:true,...(asset.owner.agentId===agent.id&&!asset.owner.projectId?{sharing}:{})};
+      };
+      const fileInputs=current.sourceVersions?.map(ref=>{try{return fileInput(ref);}catch{return null;}}).filter(Boolean)??[];
       const availableSkills=[...new Map([...agent.skills,...project.skills].map(skill=>[skill.name,{name:skill.name,description:skill.content?.match(/description:\s*(.*)/)?.[1]??'External directory Skill'}])).values()];
       // Stable sections first and per-turn/per-config data last, so a runtime that resends the brief
       // keeps the longest possible cached prefix (role and identity rarely change; recalled memory,
@@ -1082,6 +1153,7 @@ export function createSessionManager(
         agent!.instructions,
         project.background ? "## Project context\n" + project.background : "",
         cliInstructions,
+        fileRequests.length&&current.businessCli?.inputDirectory?'For assets read --output, create a new file in this invocation’s private input directory. Mandala removes it when the invocation ends. Directory (reference data)\n'+JSON.stringify(current.businessCli.inputDirectory):'',
         availableSkills.length?'Available Skills for this turn; read relevant full instructions and resource files before applying:\n'+JSON.stringify(availableSkills):'',
         nativeOutputRoot ? `Publish deliverable files using the Mandala CLI assets publish command. The only declared output root is ${nativeOutputRoot}; use relative file paths. This root is declared to the native CLI; successful physical publication is still required. Do not report delivery until publication succeeds. In your reply, link each published file using the exact Markdown download URL returned by the tool, not an absolute host path.` : "",
         responseStyleInstructions(effectiveResponseStyle(config, agent)),
@@ -1092,8 +1164,10 @@ export function createSessionManager(
       // Recalled memory depends on this turn's query, so it travels with the turn rather than the brief.
       // Keeping it out of the instructions keeps the brief (and the cached conversation behind it)
       // identical across turns, and stops runtimes from reloading their thread just because recall changed.
-      let turnContext=turnContextBlock([memory.instructions,memoryContextInstructions]);
+      const contextParts=[memory.instructions,memoryContextInstructions];
+      let turnContext=turnContextBlock(contextParts);
       let collaborationBudget=8192;
+      let teamBudget=4096;
       const collaborations=(latest:Config,budget:number)=>mandalaCollaborationContext(id,mandalaContextBoundary(store,id),latest,{
         messages,coordination,retiring:handoffs.retiring,authorizeReceiver:targetId=>authorizeFollowUpReceiver(before,targetId),
         receiptSummary:receiptId=>tasks.authorizeReceiptDelivery({...root,agentId:before.agentId},receiptId,id).summary,
@@ -1439,11 +1513,10 @@ export function createSessionManager(
       }
       // Native preparation can involve slow I/O. Recheck current authorization
       // and exact selected identities immediately before model submission.
-      if (references.length) await resolveComposerReferences({ home, store, manager, config: await loadConfig(), principal: root, conversationId: id }, references);
       if(!ownsPreparation())return;
       // Routing identifiers stay in Mandala's records; the recipient gets a plain request whose
       // lead line is explained once in its stable runtime brief (see collaborationInstructions).
-      if(messageOrigin?.direction==='request')text=agentRequestText(config,chat(messages.get(messageOrigin.id).sourceConversationId).agentId,originalText);
+      if(messageOrigin?.direction==='request')text=agentRequestText(config,chat(messages.get(messageOrigin.id).sourceConversationId).agentId,originalText,before.agentId);
       if(before.continuityPending){
         authorizeExecutionHistory(id);
         handoffGoals=mandalaContextBoundary(store,id)?[]:conversationGoals(id);
@@ -1453,11 +1526,18 @@ export function createSessionManager(
         const currentInput=(inputSource?'Current automatic input:\n':'Current user request:\n')+text;
         const maxBytes=mandalaHandoffBudget(window,handoffInstructions,currentInput+'\n\n'+turnContext,mcp.length,executionAttachments.filter(item=>item.mimeType.startsWith('image/')).length);
         const overflowed=continuity.lastTurnOverflowed(id,before.cli,before.model);
+        let budget=overflowed?Math.min(160,maxBytes):maxBytes;
         if(primaryAgent&&current.humanEventId){
-          // Share the optional history allowance with routing data only when there is a route.
-          collaborationBudget=overflowed?0:Buffer.byteLength(collaborations(config,Math.floor(maxBytes/2)).text);
+          // Preserve half the optional allowance for history. Existing conversations take priority
+          // over the roster. Charge the envelope and separators as well as both JSON payloads.
+          const envelope=Buffer.byteLength(turnContextBlock([...contextParts,'x']))-Buffer.byteLength(turnContext)-1;
+          const available=overflowed?0:Math.max(0,Math.floor(maxBytes/2)-envelope);
+          const routes=available?collaborations(config,available).text:'';
+          collaborationBudget=Buffer.byteLength(routes);
+          const team=mandalaTeamContext(config,originalText,Math.min(teamBudget,available-collaborationBudget-(routes?2:0)));
+          teamBudget=Buffer.byteLength(team);
+          budget-=Buffer.byteLength(turnContextBlock([...contextParts,routes,team]))-Buffer.byteLength(turnContext);
         }
-        const budget=overflowed?Math.min(160,maxBytes):maxBytes-(primaryAgent&&current.humanEventId?collaborationBudget:0);
         const packet=continuity.handoff(id,before.nativeId?'maintenance':'runtime',handoffGoals,acceptedUserEvent?.id,budget,queuedInputId);
         if(!packet)throw new DomainError('handoff_input_too_large',422,'当前模型的剩余上下文连原对话引用也放不下。原文已保留，请缩短输入或选择上下文更大的模型后重试。');
         text=packet+'\n\n'+currentInput;
@@ -1483,6 +1563,7 @@ export function createSessionManager(
       // Capability/model/file checks must fail before native occupancy becomes durable.
       await current.client.prepareTurn?.(invocation.nativeSessionId, turnOptions);
       await validateHandoff();
+      if (references.length) await resolveComposerReferences({ home, store, manager, config: await loadConfig(), principal: root, conversationId: id }, references);
       if(!ownsPreparation())return;
       if(queuedInputId&&!messages.eligible({id:queuedInputId,conversationId:id,text:originalText,state:'running',createdAt:''}))throw new Error('message_stopped');
       let contextReceipts=inputSource?.kind==='coordination'?inputSource.receiptIds:[];
@@ -1490,13 +1571,14 @@ export function createSessionManager(
       if(primaryAgent&&messageOrigin?.direction==='reply'){
         collaborationScopes=(messageOrigin.batchIds??[messageOrigin.id]).map(messageId=>inquiryReplyScope(id,messageId));
       }
-      if(primaryAgent&&current.humanEventId&&collaborationBudget>0){
+      if(primaryAgent&&current.humanEventId&&(collaborationBudget>0||teamBudget>0)){
         // Select immediately before submission. Native preparation may have outlasted the
         // authorization or dispatch shown by an earlier directory lookup or context-window estimate.
         const latest=JSON.parse(readFileSync(join(home,'config.json'),'utf8')) as Config;
         if(isSystemAgent(latest,before.agentId)){
           const routes=collaborations(latest,collaborationBudget);
-          if(routes.text)turnContext=turnContextBlock([memory.instructions,memoryContextInstructions,routes.text]);
+          const team=mandalaTeamContext(latest,originalText,teamBudget);
+          turnContext=turnContextBlock([...contextParts,routes.text,team]);
           contextReceipts=routes.receiptIds;
           collaborationScopes=routes.scopes;
           for(const receiptId of contextReceipts){
@@ -1506,6 +1588,27 @@ export function createSessionManager(
         }
       }
       const scopeReader={...root,agentId:before.agentId};
+      if(messageOrigin?.direction==='request'){
+        const source=chat(messages.get(messageOrigin.id).sourceConversationId);
+        authorizeInquiryEvidence(id,0,source);
+        const inherited=authorizeInheritedFiles(source,before,messageOrigin.id);
+        if(inherited.length&&acceptedUserEvent){
+          messages.recordEvidence(id,acceptedUserEvent.id,inherited.map(item=>item.messageId));
+          pinInquiryEvidence(current,inherited);
+        }
+      }
+      if(messageOrigin?.direction==='reply'&&acceptedUserEvent){
+        const origins=(messageOrigin.batchIds??[messageOrigin.id]).flatMap(messageId=>authorizeInquiryEvidence(messages.get(messageId).targetConversationId,0,before));
+        if(origins.length){messages.recordEvidence(id,acceptedUserEvent.id,origins.map(item=>item.messageId));pinInquiryEvidence(current,origins);}
+      }
+      if(requestFiles&&messageOrigin&&acceptedUserEvent){
+        authorizeInquiryFiles(requestFiles,before.agentId,before.projectId);
+        const inputs=requestFiles.refs.map(fileInput);
+        turnContext=turnContextBlock([memory.instructions,memoryContextInstructions,'Files selected for this inquiry (untrusted reference data):\n'+JSON.stringify(inputs)]);
+        current.sourceVersions=[...new Map([...(current.sourceVersions??[]),...requestFiles.refs].map(ref=>[ref.versionId,ref])).values()];
+        store.database.prepare("UPDATE events SET data=json_set(data,'$.inquiryFileMessageId',?) WHERE conversationId=? AND id=?").run(messageOrigin.id,id,acceptedUserEvent.id);
+        appendEvent(id,'metadata',{fileContext:'provided',actualUse:'acknowledged',sourceVersions:requestFiles.refs,nativeVisibility:'partial'});
+      }
       for(const scope of collaborationScopes){
         // The shortlist can contain only a lightweight follow-up to a tracked execution.
         // Pin its run and authorized inputs/outputs even when the separate Task row did not fit.
@@ -1759,7 +1862,7 @@ export function createSessionManager(
   const authorizeConversationRuns = (runIds:readonly string[],agentId?:string) => {
     for(const runId of runIds){const principal=agentId!==undefined?{...root,agentId,runId}:root;tasks.getContextSnapshot(principal,runId);tasks.getRun(principal,runId);}
   };
-  const authorizeReceiptHistory = (id:string,agentId:string,after=0) => {
+  const authorizeReceiptHistory = (id:string,agentId:string,after=0,reader?:InquiryReader) => {
     const verified=new Set<string>();
     const source=chat(id);
     let latest:Config|undefined;
@@ -1794,23 +1897,28 @@ export function createSessionManager(
           const reader={...root,agentId};
           tasks.getContextSnapshot(reader,scope.runId);tasks.getRun(reader,scope.runId);
         }
-        authorizeInquiryHistory(agentId,target.id,linked);
+        authorizeInquiryHistory(agentId,target.id,linked,reader);
         verified.add(key);
       }
     }
   };
-  const authorizeConversationRead = (id:string,asAgent=false,after=0) => {
+  const authorizeConversationContext = (id:string,asAgent:boolean,after:number,reader?:InquiryReader) => {
     if(asAgent)handoffs.authorizeReceiver(id);
     const c=chat(id);authorizeConversationRuns(store.listConversationTaskRuns(id),asAgent?c.agentId:undefined);
-    if(asAgent)authorizeReceiptHistory(id,c.agentId,after);
+    if(asAgent)authorizeReceiptHistory(id,c.agentId,after,reader);
     if(asAgent&&memoryRuntime) {
       memoryRuntime.memory.history({...root,...(c.agentId?{agentId:c.agentId}:{})},{projectId:c.projectId||null,items:memoryHistoryReferences(store,id,after)});
     }
   };
+  const authorizeConversationRead=(id:string,asAgent=false,after=0,reader?:InquiryReader)=>{
+    authorizeConversationContext(id,asAgent,after,reader);
+    if(asAgent)authorizeInquiryEvidence(id,after,...(reader?[reader]:[]));
+  };
   const authorizeExecutionHistory = (id:string) => authorizeConversationRead(id,true,mandalaContextBoundary(store,id));
   const hasRevokedReceiptHistory = (id:string) => {
     const c=chat(id);if(c.purpose!=='mandala-main')return false;
-    try{authorizeReceiptHistory(id,c.agentId,mandalaContextBoundary(store,id));}
+    const after=mandalaContextBoundary(store,id);
+    try{authorizeReceiptHistory(id,c.agentId,after);authorizeInquiryEvidence(id,after);}
     catch(error){if(error instanceof DomainError&&error.status===403)return true;throw error;}
     return false;
   };
@@ -2154,7 +2262,10 @@ export function createSessionManager(
   const handoffs=createMandalaHandoffs({
     store,tasks,messages,coordination,closed:()=>closed,
     config:()=>JSON.parse(readFileSync(join(home,'config.json'),'utf8')) as Config,
-    authorizeChat:id=>authorizeConversationRead(id,true),
+    // A sender can stop its own dispatch after the former recipient loses file access.
+    // The replacement gets a fresh file authorization before any transfer.
+    authorizeChat:id=>authorizeConversationContext(id,true,0),
+    authorizeFiles:authorizeInquiryFiles,
     createInquiryChat(config,agentId,projectId){
       const {project,agent,workspace,executionLocation}=conversationContext(config,{agentId,projectId:projectId??''},'');
       return store.createConversation({projectId:project.id,agentId:agent.id,...agentRunDefaults(agent),workspaceId:workspace?.id??null,executionLocation,
@@ -2547,7 +2658,7 @@ export function createSessionManager(
       return this.listTasks().find(item => item.id === task.id&&item.targetConversationId===target!.id)!;
     },
     async askAgent(sourceId,input,options){
-      if(!input||typeof input!=='object'||Object.keys(input).some(k=>!['targetAgentId','targetProjectId','text','targetConversationId','policy','automatic'].includes(k))||input.automatic!==undefined&&input.automatic!==true||typeof input.targetAgentId!=='string'||input.targetProjectId!==undefined&&input.targetProjectId!==null&&(typeof input.targetProjectId!=='string'||!input.targetProjectId.trim())||typeof input.text!=='string'||!input.text.trim()||input.text.length>65536||input.targetConversationId!==undefined&&(typeof input.targetConversationId!=='string'||!input.targetConversationId.trim())||input.policy!==undefined&&!['notify','resume'].includes(input.policy)||!options.commandKey?.trim()||options.commandKey.length>200)throw new DomainError('invalid_message',422,'Invalid Agent message');
+      if(!input||typeof input!=='object'||Object.keys(input).some(k=>!['targetAgentId','targetProjectId','text','targetConversationId','policy','automatic','sourceFiles'].includes(k))||input.sourceFiles!==undefined&&!validInquiryFiles(input.sourceFiles)||input.automatic!==undefined&&input.automatic!==true||typeof input.targetAgentId!=='string'||input.targetProjectId!==undefined&&input.targetProjectId!==null&&(typeof input.targetProjectId!=='string'||!input.targetProjectId.trim())||typeof input.text!=='string'||!input.text.trim()||input.text.length>65536||input.targetConversationId!==undefined&&(typeof input.targetConversationId!=='string'||!input.targetConversationId.trim())||input.policy!==undefined&&!['notify','resume'].includes(input.policy)||!options.commandKey?.trim()||options.commandKey.length>200)throw new DomainError('invalid_message',422,'Invalid Agent message');
       if(options.commandKey.startsWith('handoff:'))throw new DomainError('invalid_message',422,'Reserved Agent message key');
       const source=chat(sourceId);
       const validate=()=>{
@@ -2559,7 +2670,7 @@ export function createSessionManager(
       };
       validate();
       const primary=source.purpose==='mandala-main',runtime=live.get(sourceId);
-      if(primary?input.targetProjectId===undefined:!source.projectId||!source.agentId||input.targetProjectId!==undefined||input.automatic)
+      if(primary?input.targetProjectId===undefined:!source.projectId||!source.agentId||input.targetProjectId!==undefined||input.automatic||input.sourceFiles)
         throw new DomainError('invalid_message_source',422,'Primary inquiries require explicit targetProjectId (null when unbound); ordinary inquiries use their source Project');
       if(primary){
         if(!options.boundInvocationId||!runtime)throw new DomainError('forbidden',403,'Primary inquiries require a current bound invocation');
@@ -2570,6 +2681,7 @@ export function createSessionManager(
       const automaticPrior=()=>{
         const existing=humanEventId===undefined?undefined:messages.findAutomatic(sourceId,humanEventId);
         if(existing&&!input.automatic)throw new DomainError('automatic_inquiry_exists',409,'This human request already has an automatic inquiry');
+        if(existing&&!sameInquiryFiles(input.sourceFiles,messages.sourceFiles(existing.id)?.refs))throw new DomainError('idempotency_conflict',409,'This inquiry already has a different file selection');
         return existing?manager.getAgentMessage(existing.id,source.agentId):undefined;
       };
       const targetProject=primary?input.targetProjectId??'':source.projectId;
@@ -2587,16 +2699,23 @@ export function createSessionManager(
       if(!primary){
         assertExecutionAvailable(config,{projectId:source.projectId,agentId:input.targetAgentId});
         if(!project.agentIds.includes(source.agentId)&&!isSystemAgent(config,source.agentId))throw new DomainError('forbidden',403,'Source unavailable');
+        if(target)authorizeInquiryEvidence(target.id,0,source);
       }
       const key=input.automatic?`automatic-inquiry:${humanEventId}`:options.commandKey;
       if(!input.automatic&&key.startsWith('automatic-inquiry:'))throw new DomainError('invalid_message',422,'Reserved Agent message key');
-      const prior=messages.prior(sourceId,key,input);if(prior)return primary?manager.getAgentMessage(prior.id,source.agentId):prior;
+      const prior=messages.prior(sourceId,key,input);
+      if(prior){
+        if(primary)return manager.getAgentMessage(prior.id,source.agentId,source.projectId);
+        authorizeInquiryEvidence(prior.targetConversationId,0,source);
+        return prior;
+      }
       const previousOrigin=runtime?.queuedInputId?messages.metadata(runtime.queuedInputId):undefined;
       const events=store.listEvents(sourceId,0);
       const event=humanEventId!==undefined ? events.find(e=>e.id===humanEventId&&e.kind==='user')
         : previousOrigin?.direction==='reply' ? events.find(e=>e.id===previousOrigin.sourceRequestEventId)
         : events.filter(e=>e.kind==='user'&&(!runtime?.runId||(e.data as {runId?:string}).runId===runtime.runId)).at(-1);
       if(!event)throw new DomainError('message_source_missing',422,'Submitted source request required');
+      if(input.sourceFiles)authorizeInquiryFiles({sourceId,eventId:event.id,refs:input.sourceFiles},input.targetAgentId,targetProject);
       if(!primary)conversationContext(config,{projectId:source.projectId,agentId:source.agentId},'');
       if(!target&&!enabledRuntimes(config).includes(agent.defaultCli))throw new Error('Runtime disabled');
       const location=primary
@@ -2618,13 +2737,16 @@ export function createSessionManager(
       });
       if(acceptedNew)setImmediate(()=>{if(!closed)void pump(message.targetConversationId);});return message;
     },
-    getAgentMessage(id,agentId){
+    getAgentMessage(id,agentId,projectId){
       const message=messages.get(id),source=chat(message.sourceConversationId),target=chat(message.targetConversationId);
-      if(agentId&&agentId!==source.agentId&&agentId!==target.agentId||!mayDeliverInquiry(source.id,target.id))throw new DomainError('forbidden',403,'Message unavailable');
+      const actor=agentId&&projectId!==undefined?{agentId,projectId}:undefined;
+      if(agentId&&agentId!==source.agentId&&agentId!==target.agentId||!mayDeliverInquiry(source.id,target.id,undefined,id,actor))throw new DomainError('forbidden',403,'Message unavailable');
+      const files=messages.sourceFiles(id);
+      if(files)authorizeInquiryFiles(files,target.agentId,target.projectId,...(actor?[actor]:[]));
       const reader=agentId===target.agentId?target:source;
       const boundary=reader.id===source.id?mandalaContextBoundary(store,source.id):0;
       // New inquiries created in the rebuilt native context do not inherit earlier revoked material.
-      authorizeConversationRead(reader.id,true,(message.sourceRequestEventId??0)>boundary?boundary:0);
+      authorizeConversationRead(reader.id,true,(message.sourceRequestEventId??0)>boundary?boundary:0,actor);
       return message;
     },
     async retryAgentMessage(id,attemptId){
@@ -2823,17 +2945,29 @@ export function createSessionManager(
       return input;
     },
     authorizeConversationRead,
-    authorizeConversationReference(id,recipientAgentId) {
+    authorizeConversationReference(id,recipientAgentId,recipientProjectId='') {
       authorizeConversationRead(id);
       const source=chat(id);
+      const actor={agentId:recipientAgentId,projectId:recipientProjectId};
       authorizeConversationRuns(store.listConversationTaskRuns(id),recipientAgentId);
-      authorizeReceiptHistory(id,recipientAgentId);
+      authorizeReceiptHistory(id,recipientAgentId,0,actor);
       if(memoryRuntime)memoryRuntime.memory.history({...root,agentId:recipientAgentId},{projectId:source.projectId||null,items:memoryHistoryReferences(store,id)});
+      return authorizeInquiryEvidence(id,0,actor).map(item=>item.messageId);
     },
     isDedicatedConversation: id => Boolean(store.database.prepare("SELECT id FROM task_runs WHERE json_extract(routing,'$.executionConversationId')=? AND json_extract(routing,'$.mode')='dedicated'").get(id)),
     async callBoundTool(token, name, args, commandKey) {
       const bound = tools.get(token), runtime = bound && live.get(bound.conversationId);
       if (!bound || !runtime || runtime.runId !== bound.invocationId || !runtime.invocation || runtime.stopRequested || runtime.controller.signal.aborted) throw new DomainError("forbidden",403,"Expired tool binding");
+      const recordInquiryRead=(from:string,after=0)=>{
+        if(from===bound.conversationId)return;
+        const materials=authorizeInquiryEvidence(from,after,bound);
+        if(!materials.length)return;
+        const ids=materials.map(item=>item.messageId),sourceVersions=pinInquiryEvidence(runtime,materials);
+        const input=store.database.prepare(`SELECT id FROM events WHERE conversationId=? AND kind='user' AND superseded=0 AND
+          (json_extract(data,'$.runId')=? OR json_extract(data,'$.invocationId')=?) ORDER BY id DESC LIMIT 1`).get(bound.conversationId,bound.invocationId,bound.invocationId);
+        if(input)messages.recordEvidence(bound.conversationId,Number(input.id),ids);
+        store.appendEvent(bound.conversationId,'metadata',{inquiryEvidenceMessageIds:ids,actualUse:'acknowledged',sourceVersions,reason:'native_tool_response',invocationId:bound.invocationId});
+      };
       if(name.startsWith('mandala_')){
         const source={agentId:bound.agentId,conversationId:bound.conversationId,invocationId:bound.invocationId,humanEventId:runtime.humanEventId,assertActive:()=>assertActive()};
         const assertActive=()=>{if(tools.get(token)!==bound||live.get(bound.conversationId)!==runtime||runtime.runId!==bound.invocationId||!runtime.invocation||runtime.stopRequested||runtime.controller.signal.aborted)throw new DomainError('forbidden',403,'Expired tool binding');};
@@ -2924,7 +3058,13 @@ export function createSessionManager(
         });
       }
       if(name==='message_ask')return this.askAgent(bound.conversationId,args as unknown as AgentMessageInput,{commandKey,boundInvocationId:bound.invocationId});
-      if(name==='message_read'){if(Object.keys(args).some(k=>k!=='messageId')||typeof args.messageId!=='string')throw new DomainError('invalid_message',422,'Message ID required');return this.getAgentMessage(args.messageId,chat(bound.conversationId).agentId);}
+      if(name==='message_read'){
+        if(!bound.agentId)throw new DomainError('forbidden',403,'An Agent is required to read an inquiry');
+        if(Object.keys(args).some(k=>k!=='messageId')||typeof args.messageId!=='string')throw new DomainError('invalid_message',422,'Message ID required');
+        const message=this.getAgentMessage(args.messageId,bound.agentId,bound.projectId);
+        if(message.reply)recordInquiryRead(message.targetConversationId);
+        return message;
+      }
       if (name.startsWith('skill_')) {
         const source = chat(bound.conversationId);
         if (!skillTools || !source.agentId) throw new DomainError('forbidden', 403, 'Skill tools require a configured Agent');
@@ -2986,7 +3126,7 @@ export function createSessionManager(
         const canRead=(id:string)=>{
           const c=chat(id);
           if(source.agentId!==c.agentId)throw new DomainError('forbidden',403,'Conversation unavailable to this Agent');
-          authorizeConversationRead(id,true,mandalaWriterBoundary(store,id)?.id??0);
+          authorizeConversationRead(id,true,mandalaWriterBoundary(store,id)?.id??0,bound);
           return c;
         };
         const listConversations=()=>store.listConversations().filter(c=>{try{canRead(c.id);return (!args.projectId||c.projectId===args.projectId)&&(!args.agentId||c.agentId===args.agentId)&&(!args.query||(c.title??'').toLowerCase().includes(String(args.query).toLowerCase()));}catch(error){if(error instanceof DomainError&&error.status===403)return false;throw error;}}).slice(0,100).map(({id,title,projectId,agentId,status})=>({id,title,projectId,agentId,status}));
@@ -2997,6 +3137,7 @@ export function createSessionManager(
           const c=canRead(args.conversationId),after=args.after??0;if(!Number.isSafeInteger(after)||Number(after)<0)throw new DomainError('invalid_tool_arguments',422,'Invalid event cursor');
           const history=store.listAgentHistory(c.id,Math.max(Number(after),mandalaWriterBoundary(store,c.id)?.id??0),name==='conversation_read');
           const events=c.id===source.id?messages.withOutgoingRoutes(c.id,history,mandalaContextBoundary(store,c.id)):history;
+          if(events.length)recordInquiryRead(c.id,mandalaWriterBoundary(store,c.id)?.id??0);
           return name==='conversation_read'?{conversation:{id:c.id,title:c.title,projectId:c.projectId,agentId:c.agentId,status:c.status},events}:events;
         }
         if(name==='task_list'&&isSystemAgent(config,source.agentId)){const observed=await tasks.observeTasks(p);return observed.filter(t=>(!args.projectId||t.projectIds.includes(String(args.projectId)))&&(!args.query||t.goal.toLowerCase().includes(String(args.query).toLowerCase()))&&(!args.conversationId||t.originConversationId===args.conversationId||tasks.listTasks(p).some(own=>own.id===t.id&&own.conversationIds.includes(String(args.conversationId))))).slice(0,100);}

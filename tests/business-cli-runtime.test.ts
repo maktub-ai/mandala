@@ -47,6 +47,8 @@ test("keeps one-off results in the source chat and describes the bound collabora
   }
   expect(primary).toContain("targetProjectId (null for no Project)");
   expect(primary).toContain("messages ask defaults to resume");
+  const mailbox = businessCliInstructions({ ...runtime, mailboxPath: '/bound/mailbox' }, { ...base, primaryCoordinator: true });
+  expect(mailbox).toContain('Run the launcher in the current sandbox');
   expect(primary).not.toContain("tasks delegate");
   expect(project).toContain("messages ask and tasks delegate default to resume");
   expect(project).not.toContain("targetProjectId");

@@ -11,6 +11,16 @@ Use the **exact invocation launcher** followed by `mandala directory` to refresh
 
 It does **not** return raw configuration, runtime arguments/environment, credentials, MCP URLs/commands, private instructions/background, Skill source paths/content, resource contents, memory or messages. Project/Workspace paths are discovery metadata; filesystem and memory access still require authorized bindings or delegated execution. Full directory results are fetched on demand; they are not all injected into every prompt.
 
+## Choosing the first recipient
+
+The role and invocation launcher are supplied separately from the `<mandala-turn-context>` block appended to the user text. That block holds reference data for the current turn, which can include recalled memory, team entries and earlier collaboration addresses.
+
+On a human turn in the primary chat, Mandala receives a fresh `MANDALA_TEAM_JSON` roster alongside recent collaboration addresses. The host ranks available specialists using their public names, published remits, Project memberships and enabled Agent and Project Skill names. Each row ties an Agent to its actual Projects. In the roster and routing search, `matchedOn` identifies the public fields that overlap the request. A technical Skill alone establishes a capability. Project ownership also requires a connection to the business subject. The roster is bounded to 4 KiB and 12 candidates. A truncated roster can be expanded with `mandala directory`. If a search using a supplier or upstream system only finds its maintainer, Mandala can also look up the owners of the downstream report, contract or other evidence the user asked about.
+
+For a question that depends on project facts, Mandala sends the evidence owner the business question, scope and expected evidence before it starts its own investigation. A suitable existing conversation receives the follow-up. A new one-off inquiry uses `messages ask` and an explicit Project ID or null. When the answer is needed in the primary chat, `automatic:true` and `policy:"resume"` let the specialist return evidence for Mandala to summarize. The host records the accepted inquiry against the human message. General explanations, wording based on supplied facts and explicit requests for Mandala to do the work itself can be answered directly.
+
+The specialist receives its own identity, responsibilities, Project context and a concrete brief. For example, when only Mandala can read a workbook, it can ask the Project owner to verify the implemented fields in the repository, then compare the returned list with the workbook. Where both parties already have access, Mandala can select exact versions from the current request with `sourceFiles`. See the [bound business CLI](business-cli.md) for the file contract.
+
 ## On-demand native work discovery and planning
 
 For a current human request to discover work, organize Projects or design a team, the short system trigger loads a **host-owned Skill** with `mandala planning-guide`. It returns `{name, description, content}` with valid `SKILL.md` frontmatter. The full workflow is fetched only when needed, never installed into the mutable personal Skill library or injected into every greeting. No new UI or intent classifier is involved: the coordinator follows the guidance in normal chat.
@@ -72,7 +82,7 @@ The coordinator has no bound generic configuration read/write tool. Mandala iden
 
 ## Delivery and verification
 
-Codex receives developer instructions on start and explicit developer-message injection on resume. OMP receives a freshly generated system instruction file on each launched/resumed process. ACP adapters include current host context in each actual prompt. No additional adapter workaround was needed for this change.
+Codex receives developer instructions on start and explicit developer-message injection on resume. If a sandboxed Codex invocation has no explicit native permission profile or sandbox mode, Mandala queries the effective policy for its directory with a temporary native thread that never submits a model turn. A read-only profile gains write access to that invocation's mailbox. A workspace profile uses its existing workspace and invocation roots. OMP receives a freshly generated system instruction file on each launched/resumed process. ACP adapters include current host context in each actual prompt.
 
 `tests/mandala-host-delivery.test.ts` covers initial, resumed and continuity-reset turns for all five runtime IDs. Adapter tests cover actual Codex RPC injection, OMP process arguments/file content, and ACP prompt delivery. Bound-directory tests exercise live configuration updates, redaction and expired/forged invocation rejection; existing coordination tests cover current-human authorization.
 
@@ -83,6 +93,8 @@ CODEX_HOME=/absolute/temporary/native-home node --import tsx scripts/mandala-con
 ```
 
 The harness creates a separate temporary product home and synthetic team. Natural prompts are “你好” and “我的团队有哪些成员，分别在哪些项目？”. It verifies a coordinator greeting, an actual successful directory call, and current membership after a configuration update. Evidence remains in the temporary product home. It never submits real drafts or changes the real product home; native approvals are not auto-granted. Successful source and isolated runtime checks are distinct from installed-App acceptance.
+
+To check first-turn dispatch with a signed-in native Codex, run `node --import tsx scripts/primary-routing-live-smoke.ts`. The synthetic cases cover downstream data lineage, a supplier's actual integration versus a private workbook, conflicting acceptance dates, a shared cost export and a request to draft a reply about two subscriptions' Blob setup. A greeting and an explicit request for self-execution serve as direct-answer controls. Each case has an isolated Mandala home. The checks inspect accepted inquiries, their human source event, the specialist's reply and the answer in the original chat. The script prints the temporary evidence directory.
 
 ## Delegated task results
 

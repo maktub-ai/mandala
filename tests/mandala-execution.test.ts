@@ -7,6 +7,7 @@ import {openStore} from '../server/store';
 import {readConfig,writeConfig,validateConfig} from '../server/config';
 import {ensureMandalaConversation} from '../server/mandala';
 import {createSessionManager} from '../server/sessions';
+import {turnContextBlock} from '../server/conversation-context';
 import {createConversationProgress} from '../server/conversation-progress';
 import type {CodexClient,CodexOptions} from '../server/codex';
 import {DomainError} from '../shared/workspace-contracts';
@@ -15,6 +16,10 @@ import {createTaskScheduler} from '../server/task-scheduler';
 const cleanup:(()=>Promise<void>)[]=[];
 afterEach(async()=>{for(const c of cleanup.splice(0).reverse())await c();vi.unstubAllEnvs();});
 const criteria=[{id:'ok',text:'Deliver answer',checkRef:null}];
+// In this fixture a fresh human turn may carry only this public roster, including after revocation.
+const publicWorkerTurn=(request:string)=>request+turnContextBlock(['MANDALA_TEAM_JSON:\n'+JSON.stringify({
+ agents:[{id:'worker',name:'Worker',routingRemit:null,projects:[]}],eligibleCount:1,truncated:false,
+})]);
 it('replaces only the named delegated execution once and preserves the logical goal and sibling',async()=>{
  const {manager,chat,entries,finish,store,home}=await setup(1),owner={userId:store.ownerUserId};
  const current=await readConfig(home);
@@ -145,7 +150,7 @@ it('honors an explicit stop while a main chat correction waits for its predecess
  expect(await stop).toBe(true);
  await new Promise<void>(resolve=>setImmediate(resolve));
  expect(manager.listUserInputs(chat.id).find(i=>i.id===input.id)?.state).toBe('queued');
- expect(entries[0].input).toBe('First');
+ expect(entries[0].input).toBe(publicWorkerTurn('First'));
 });
 it('accepts a main chat correction immediately and continues once after the foreground turn settles',async()=>{
  const {manager,chat,entries,started,finish,store}=await setup();
@@ -460,7 +465,7 @@ it.each(['direct','queued'] as const)('revoked receipt history remains denied wh
  }
 
  expect(store.getConversation(chat.id)!.nativeId).not.toBe(oldNative);
- expect(entries.at(-1)!.input).toBe('Start fresh with a public question');
+ expect(entries.at(-1)!.input).toBe(publicWorkerTurn('Start fresh with a public question'));
  expect(entries.at(-1)!.instructions).not.toContain('private result');
  expect(entries.at(-1)!.instructions).not.toContain(published.asset.id);
  expect(store.listEvents(chat.id,0).length).toBeGreaterThan(oldEvents);
@@ -580,7 +585,7 @@ it('replayed receipt after an earlier revocation reset remains tracked for a sec
  await manager.send(chat.id,'A fresh public question');
  expect(store.getConversation(chat.id)!.nativeId).not.toBe(firstReplacement);
  expect(mandalaContextBoundary(store,chat.id)).toBeGreaterThan(firstBoundary);
- expect(entries.at(-1)!.input).toBe('A fresh public question');
+ expect(entries.at(-1)!.input).toBe(publicWorkerTurn('A fresh public question'));
  expect(entries.at(-1)!.instructions).not.toContain(assetIds[1]);
  await expect(manager.callBoundTool(entries.at(-1)!.token,'conversation_history',{conversationId:chat.id},'denied-old')).rejects.toMatchObject({status:403});
 });
@@ -688,7 +693,7 @@ it('versionless receipt revocation denies Skill evidence before and after safe m
  expect(()=>wiki.readPage(reader,base.id,'policy',wikiVersion)).toThrow();
  expect(()=>assertSkillEvidence(store,source,chat.agentId,reader,config)).toThrow();
  await manager.send(chat.id,'A public question');
- expect(entries.at(-1)!.input).toBe('A public question');expect(()=>assertSkillEvidence(store,source,chat.agentId,reader,config)).toThrow();
+ expect(entries.at(-1)!.input).toBe(publicWorkerTurn('A public question'));expect(()=>assertSkillEvidence(store,source,chat.agentId,reader,config)).toThrow();
  expect(()=>wiki.readPage(reader,base.id,'policy',wikiVersion)).toThrow();expect(wiki.search(reader,base.id,'PRIVATE_DERIVED')).toEqual([]);
  // Root readers still cannot launder an Agent-owned source through Skill evidence.
  expect(()=>assertSkillEvidence(store,source,chat.agentId,root,config)).toThrow();
@@ -808,6 +813,7 @@ it('returns an explicitly scoped one-off Agent reply to the primary chat without
  await writeConfig(home,{...cfg.config,projects:[{id:'p',name:'Project',cwd,agentIds:['worker'],resources:[],mcp:[],skills:[]}]},cfg.revision);
  await manager.send(chat.id,'请 Worker 帮忙看一下，把结果发回这里');
  const input={targetAgentId:'worker',targetProjectId:'p',text:'Check this figure'};
+ expect(entries[0].input).toContain('MANDALA_TEAM_JSON');
  expect(entries[0].instructions).toMatch(/Available commands:[^.]*messages ask/);
  const message=await manager.callBoundTool(entries[0].token,'message_ask',input,'ask') as import('../shared/agent-messages').AgentMessage;
  expect((await manager.callBoundTool(entries[0].token,'message_ask',input,'ask'))).toMatchObject({id:message.id});
@@ -824,12 +830,13 @@ it('returns an explicitly scoped one-off Agent reply to the primary chat without
  await expect(manager.callBoundTool(entries[0].token,'conversation_read',{conversationId:message.targetConversationId},'worker-history')).rejects.toMatchObject({status:403});
  finish();await expect.poll(()=>entries.find(entry=>entry.input.includes('Check this figure'))?.turn).toBe(1);
  const worker=entries.find(entry=>entry.input.includes('Check this figure'))!;
+ expect(worker.input).not.toContain('MANDALA_TEAM_JSON');
  expect(worker.cwd).toBe(cwd);expect(worker.input).not.toContain('请 Worker');
  await expect(manager.callBoundTool(worker.token,'conversation_read',{conversationId:chat.id},'primary-history')).rejects.toMatchObject({status:403});
  worker.options.onEvent({method:'item/completed',params:{threadId:worker.native,turnId:worker.native+'-turn-1',item:{type:'agentMessage',id:'answer',phase:'final_answer',text:'Figure confirmed'}}});
  finish(worker);
  await expect.poll(()=>entries.some(entry=>entry.input.includes('Figure confirmed'))).toBe(true);
- expect(entries.find(entry=>entry.input.includes('Figure confirmed'))!.input).not.toContain('MANDALA_COLLABORATIONS_JSON');
+ expect(entries.find(entry=>entry.input.includes('Figure confirmed'))!.input).not.toMatch(/MANDALA_(COLLABORATIONS|TEAM)_JSON/);
  expect(store.getConversation(chat.id)?.cwd).toBe(chat.cwd);
  expect(manager.taskService.listTasks({userId:store.ownerUserId})).toEqual([]);
  expect(store.listConversations()).toHaveLength(2);

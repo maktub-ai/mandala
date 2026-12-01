@@ -1,5 +1,5 @@
 import {expect,it} from 'vitest';
-import {mandalaDirectory,mandalaRoutingDirectory} from '../server/mandala-directory';
+import {mandalaDirectory,mandalaRoutingDirectory,mandalaTeamContext} from '../server/mandala-directory';
 import {mandalaInstructions} from '../server/mandala';
 import {validateConfig} from '../server/config';
 import {COMMANDS} from '../cli/commands.mjs';
@@ -41,6 +41,9 @@ it('provides a bounded, current coordinator introduction without granting direct
 it('routes primary-chat investigations to a suitable specialist before doing the work',()=>{
  const instructions=mandalaInstructions(config,{agentId:'main',purpose:'mandala-main'} as Conversation);
  expect(instructions).not.toContain('Complete one-off work in this chat, including hands-on investigation');
+ expect(instructions).toMatch(/inline.*<mandala-turn-context>.*MANDALA_COLLABORATIONS_JSON.*MANDALA_TEAM_JSON/);
+ expect(instructions).toContain('Match the business entity and the evidence');
+ expect(instructions).toContain('{"query":"<business subject and evidence>"}');
  expect(instructions).toMatch(/Before starting hands-on work[^.]*mandala directory[^.]*available Agent[^.]*Project/);
  expect(instructions).toMatch(/use messages ask[^.]*one-off[^.]*without creating a Task/i);
  expect(instructions).toMatch(/mandala delegate[^.]*separate execution needs tracking/);
@@ -126,4 +129,90 @@ it('distinguishes explicit unbound routing from an omitted Project filter',()=>{
  const discover=mandalaRoutingDirectory(model,{query:'Database'});
  expect(discover.scope).toBe('projects');
  expect(discover.candidates).toEqual([expect.objectContaining({id:'worker',projectIds:['p']})]);
+});
+
+it('shows the project that owns the requested evidence even with no published remit or exact Agent name',()=>{
+ const project=config.projects[0], worker=config.agents[1];
+ const candidates=Array.from({length:18},(_,index)=>({...worker,id:'filler-'+index,name:'Publications',skills:[],skillIds:[]}));
+ const owner={...worker,id:'specialist',name:'Operations'};
+ const scopes=Array.from({length:22},(_,index)=>({...project,id:'a-'+index,name:'Old quarterly files',agentIds:[owner.id]}));
+ const reports={...project,id:'z',name:'ERP结算报表',agentIds:[owner.id]};
+ const roster={...config,agents:[...candidates,owner],projects:[...scopes,reports,{...project,name:'Publications',agentIds:candidates.map(a=>a.id)}]};
+ const query='请从ERP结算报表核对这个字段的下游用法';
+ const search=mandalaRoutingDirectory(roster,{query});
+ expect(search.candidates[0]).toMatchObject({id:owner.id,evidence:'keyword_overlap'});
+ expect(search.candidates[0].projectIds).toContain(reports.id);
+ const block=mandalaTeamContext(roster,query,1250);
+ expect(Buffer.byteLength(block)).toBeLessThanOrEqual(1250);
+ const data=JSON.parse(block.split('\n')[1]);
+ expect(data.agents[0]).toMatchObject({id:owner.id,projects:expect.arrayContaining([{id:reports.id,name:reports.name}])});
+ expect(data.truncated).toBe(true);
+ expect(block).not.toMatch(/PRIVATE|SECRET|\/project/);
+ expect(mandalaTeamContext(roster,query,20)).toBe('');
+});
+
+it('shows which public fields matched the business subject in the roster and routing search',()=>{
+ const base={...config.agents[1],skills:[],skillIds:[],name:'Operations'};
+ const ledger={...base,id:'ledger',routingRemit:'负责供应商验收台账'};
+ const pipeline={...base,id:'pipeline',routingRemit:'维护夜间数据管道和仓表血缘'};
+ const project={...config.projects[0],name:'Operations',skills:[],skillIds:[],agentIds:['pipeline','ledger']};
+ const directory={...config,agents:[pipeline,ledger],projects:[project]};
+ const query='帮我核一下这个供应商目前接入和工作簿的差异';
+ const roster=JSON.parse(mandalaTeamContext(directory,query).split('\n')[1]);
+ for(const rows of [roster.agents,mandalaRoutingDirectory(directory,{query}).candidates]){
+  expect(rows[0]).toMatchObject({id:'ledger',matchedOn:['routingRemit']});
+  expect(rows[1]).not.toHaveProperty('matchedOn');
+ }
+});
+
+it('includes available unbound owners and their published remit in the live team without exposing private configuration',()=>{
+ const owner={...config.agents[1],id:'unbound',name:'Specialist',routingRemit:'Handles <invoice> reconciliation'};
+ const team={...config,agents:[config.agents[0],owner,{...owner,id:'retired',archivedAt:'yesterday'},{...owner,id:'temporary',temporary:true}]};
+ const block=mandalaTeamContext(team,'invoice',2000);
+ expect(block).not.toMatch(/<(?:invoice)>|PRIVATE|SECRET|retired|temporary/);
+ expect(JSON.parse(block.split('\n')[1]).agents).toEqual([expect.objectContaining({id:owner.id,routingRemit:owner.routingRemit,projects:[]})]);
+ expect(mandalaDirectory(team).agents.find(a=>a.id===owner.id)?.routingRemit).toBe(owner.routingRemit);
+});
+
+it('can discover an existing specialist by its enabled public Skill name',()=>{
+ const base={...config.agents[1],name:'Module',routingRemit:undefined};
+ const owner={...base,id:'z-owner'},other={...base,id:'a-other',disabledSkillIds:['s']};
+ const team={...config,agents:[other,owner],projects:[],skillLibrary:[{...config.skillLibrary![0],name:'Ledger settlement'}]};
+ const agents=JSON.parse(mandalaTeamContext(team,'ledger settlement',3200).split('\n')[1]).agents;
+ expect(agents[0]).toMatchObject({id:'z-owner',skills:['Ledger settlement']});
+ expect(agents[1].skills).toBeUndefined();
+ const many={...config.agents[1],skills:Array.from({length:5},(_,i)=>({name:'Form '+i,path:'/private'}))};
+ const bounded=JSON.parse(mandalaTeamContext({...config,agents:[many]},'Forms',3200).split('\n')[1]);
+ expect(bounded).toMatchObject({truncated:true,agents:[{moreSkills:true}]});
+});
+
+it('keeps an explicitly named existing owner and Project-only Skill matches above a truncated shortlist',()=>{
+ const base={...config.agents[1],name:'Writer',routingRemit:'Module owner',skills:[],skillIds:[]};
+ const filler=Array.from({length:14},(_,index)=>({...base,id:'filler-'+index}));
+ const named={...base,id:'z-owner',name:'North Team'};
+ const scope={...config.projects[0],id:'evidence',name:'Intake',agentIds:[named.id],skillIds:['s']};
+ const team={...config,agents:[...filler,named],projects:[scope,{...scope,id:'other',agentIds:filler.map(a=>a.id),disabledSkillIds:['s']}],
+   skillLibrary:[{...config.skillLibrary![0],name:'Settlement export'}]};
+ const skillQuery='Please check the settlement export';
+ expect(mandalaRoutingDirectory(team,{query:skillQuery}).candidates[0].matchedOn).toEqual(['projectSkill']);
+ expect(JSON.parse(mandalaTeamContext(team,skillQuery,1100).split('\n')[1]).agents[0].matchedOn).toEqual(['projectSkill']);
+ for(const query of ['Please ask North Team about this','Which agent can check the settlement export?']){
+  const candidates=mandalaRoutingDirectory(team,{query}).candidates;
+  expect(candidates[0].id).toBe(named.id);
+  const agents=JSON.parse(mandalaTeamContext(team,query,1500).split('\n')[1]).agents;
+  expect(agents[0]).toMatchObject({id:named.id,projects:[{id:scope.id,name:scope.name,skills:['Settlement export']}]});
+ }
+});
+
+it('preserves the best route in a tight budget and treats short Latin names as whole words',()=>{
+ const worker=config.agents[1],owner={...worker,id:'owner',name:'资料中心',routingRemit:'audit evidence'};
+ const misleading={...worker,id:'it',name:'IT',routingRemit:'Laptop setup'};
+ const skill={name:'档'.repeat(90),path:'/PRIVATE_PATH'};
+ const scopes=Array.from({length:4},(_,i)=>({...config.projects[0],id:'project-'+i,name:'项'.repeat(100),agentIds:['owner'],skills:[skill]}));
+ const team={...config,agents:[misleading,owner],projects:scopes};
+ const result=JSON.parse(mandalaTeamContext(team,'please audit evidence',500).split('\n')[1]);
+ expect(result.agents[0]).toMatchObject({id:'owner',routingRemit:owner.routingRemit,moreProjects:true});
+ expect(result.truncated).toBe(true);
+ expect(mandalaRoutingDirectory(team,{query:'please audit evidence',projectId:null}).candidates[0].id).toBe('owner');
+ expect(mandalaRoutingDirectory(team,{query:'ask IT',projectId:null}).candidates[0].id).toBe('it');
 });

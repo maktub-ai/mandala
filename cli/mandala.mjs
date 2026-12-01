@@ -1,8 +1,8 @@
 #!/usr/bin/env node
 import { constants } from 'node:fs';
-import { lstat, open, readFile, rename, unlink, writeFile } from 'node:fs/promises';
-import { randomUUID } from 'node:crypto';
-import { dirname, isAbsolute, join, resolve } from 'node:path';
+import { link, lstat, open, readFile, realpath, rename, unlink, writeFile } from 'node:fs/promises';
+import { createHash, randomUUID } from 'node:crypto';
+import { basename, dirname, isAbsolute, join, relative, resolve } from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { humanOutput, renderHelp, renderResult } from './presentation.mjs';
 import { productEnv, productHome } from './product-env.mjs';
@@ -60,7 +60,8 @@ async function invocationContext(path) {
       mailboxSid = await codexMailboxSid(codexCapabilitiesFile, mailboxPath);
       await mailboxDirectory(mailboxPath, mailboxSid);
     }
-    return { baseUrl: loopbackBase(context.baseUrl), token: context.token, mailboxPath, mailboxSid };
+    const inputDirectory = join(mailboxPath ?? dirname(resolve(path)), 'inputs');
+    return { baseUrl: loopbackBase(context.baseUrl), token: context.token, mailboxPath, mailboxSid, inputDirectory };
   } catch { fail('invalid_context', 'MANDALA_CONTEXT (or OPEN_MANA_CONTEXT) must be a private, owned regular JSON file containing baseUrl and token'); }
   finally { await handle?.close(); }
 }
@@ -220,7 +221,7 @@ function inputHelp(entry) {
   };
   return { ...(['task_create','task_update','mandala_create','mandala_takeover','mandala_delegate'].includes(entry.boundTool)?{criteriaShape:{id:'unique string',text:'non-empty string',checkRef:'null or check reference'},criteriaShorthand:'Bound Agent commands also accept one text or an array of texts; the host assigns stable criterion IDs.'}:{}), ...(entry.boundTool==='task_create'?{acceptanceValues:['delivery','checks','human']}:{}), ...(dataExample ? { dataExample } : {}), ...(queryExamples[entry.name] ? { queryExample: queryExamples[entry.name] } : {}), ...(entry.boundTool ? { agentDataExample: agentExamples[entry.boundTool] } : {}), ...(entry.name === 'tasks get' ? { resultShape: { user: 'Task detail with runs and receipts', agent: 'Task; verified system Agent receives a readOnly task summary without private execution context' } } : {}), ...(['tasks list','tasks runs'].includes(entry.name) ? { note:'Verified system Agent reads return readOnly summaries. Run summaries omit native IDs, context snapshots, file references and raw events; delivery text is redacted when source/output access is unavailable. Observation never grants mutation or takeover authority.' } : {}), ...(['mandala reassign','mandala withdraw'].includes(entry.name)?{note:'Use exactly one messageId or executionId from this primary conversation. Reassign includes the original brief with your correction, preserving the Task when applicable. Use the returned phase to report progress. An unconfirmed stop keeps the new recipient waiting.'}:{}), ...(entry.name === 'messages ask' ? {
     primaryFollowUpExample:{targetAgentId:'agent-id',targetProjectId:null,targetConversationId:'original-conversation-id',automatic:true,text:'The missing left margin is 3 cm.'},
-    note:'Primary chat requires targetProjectId (null for no Project). For a follow-up, pass the targetConversationId from the original inquiry or the delegated run’s followUp address. Omit it for an independent inquiry. Project Agent chats use their current Project and omit targetProjectId. Only the explicit inquiry and reply are exchanged.'} : {}), ...(entry.name === 'tasks create' ? { note: 'Project is optional; Agents must explicitly supply projectId (null allowed). Use tasks context for the current projectId. Bound creation defaults to the current Chat as the origin and reuses it for execution when eligible. Explicit originConversationId:null creates an independent Task. Add other execution Chats with tasks execution-add. Saving never starts execution. Users and authorized Agents may explicitly mark a Task completed. A successful Run alone does not complete the goal.' } : {}), ...(entry.name === 'tasks mark-completed' ? {note:'Explicitly mark completed. Other active or uncertain Runs block this action. For the current executor Run, completionRequested:true records intent applied only after successful settled delivery. Records the accepting user or Agent and disables old continuations.'} : {}), ...(entry.name === 'tasks accept' ? {note:'Accept a reviewed Task. Available to users and authorized Agents.'} : {}), ...(entry.name === 'tasks review' || entry.name === 'tasks complete' ? { note: 'Request review; this does not accept or complete the Task.' } : {}), ...(entry.name.startsWith('system-tasks ') ? { kindValues: ['title', 'memory'] } : {}) };
+    note:'Primary chat requires targetProjectId (null for no Project). For a follow-up, pass the targetConversationId from the original inquiry or the delegated run’s followUp address. Omit it for an independent inquiry. Project Agent chats use their current Project and omit targetProjectId. For a primary inquiry, optional sourceFiles selects immutable {assetId,versionId} pairs marked currentRequestAttachment in this turn. Both Agents need existing read access. Omit sourceFiles for an independently answerable question.'} : {}), ...(entry.name === 'assets read' ? {note:'In Agent mode, --output saves a file explicitly selected for an inquiry to a new file in the private input directory supplied for this invocation. Reads without --output return a text preview or file metadata.'} : {}), ...(entry.name === 'tasks create' ? { note: 'Project is optional; Agents must explicitly supply projectId (null allowed). Use tasks context for the current projectId. Bound creation defaults to the current Chat as the origin and reuses it for execution when eligible. Explicit originConversationId:null creates an independent Task. Add other execution Chats with tasks execution-add. Saving never starts execution. Users and authorized Agents may explicitly mark a Task completed. A successful Run alone does not complete the goal.' } : {}), ...(entry.name === 'tasks mark-completed' ? {note:'Explicitly mark completed. Other active or uncertain Runs block this action. For the current executor Run, completionRequested:true records intent applied only after successful settled delivery. Records the accepting user or Agent and disables old continuations.'} : {}), ...(entry.name === 'tasks accept' ? {note:'Accept a reviewed Task. Available to users and authorized Agents.'} : {}), ...(entry.name === 'tasks review' || entry.name === 'tasks complete' ? { note: 'Request review; this does not accept or complete the Task.' } : {}), ...(entry.name.startsWith('system-tasks ') ? { kindValues: ['title', 'memory'] } : {}) };
 }
 async function request(baseUrl, method, path, { data, key, journal, token, upload, range, ifRange, localKey } = {}) {
   const headers = { Accept: 'application/json' };
@@ -244,6 +245,42 @@ async function request(baseUrl, method, path, { data, key, journal, token, uploa
 }
 async function responseJson(response) {
   try { return await response.json(); } catch { fail('invalid_response', 'Service returned invalid JSON'); }
+}
+// Materialize in the calling Agent's filesystem. The host receives only immutable
+// IDs and byte offsets, including when the Agent runs on another machine.
+async function downloadInquiryFile(invoke,args,output,context){
+  const path=resolve(output),name=basename(path),sid=context.mailboxSid;
+  const unavailable=()=>fail('private_output_required','Choose a new file in the private input directory supplied for this invocation');
+  const directory=await lstat(context.inputDirectory).catch(()=>null);
+  if(!directory?.isDirectory()||!ownedPrivatePath(context.inputDirectory,directory,Infinity,sid))unavailable();
+  const parent=await realpath(context.inputDirectory),requested=await realpath(dirname(path)).catch(()=>null);
+  if(!requested||relative(parent,requested)!==''||(process.platform==='win32'&&(/[:. ]$/.test(name)||name.includes(':'))))unavailable();
+  let bytes,sha256,offset=0;
+  do {
+    const part=await invoke({...args,byteOffset:offset});
+    if(!Number.isSafeInteger(part?.size)||part.size<=0||part.size>20*1024*1024||
+       typeof part.sha256!=='string'||!/^[a-f0-9]{64}$/.test(part.sha256)||typeof part.chunk!=='string'||part.chunk.length>1024*1024)
+      fail('invalid_response','Invalid inquiry file response');
+    bytes??=Buffer.alloc(part.size);
+    sha256??=part.sha256;
+    const chunk=Buffer.from(part.chunk,'base64');
+    if(part.size!==bytes.length||part.sha256!==sha256||!chunk.length||offset+chunk.length>bytes.length)
+      fail('invalid_response','Invalid inquiry file chunk');
+    offset+=chunk.copy(bytes,offset);
+  } while(offset<bytes.length);
+  if(createHash('sha256').update(bytes).digest('hex')!==sha256)fail('invalid_response','Inquiry file integrity check failed');
+  const current=await lstat(parent).catch(()=>null);
+  if(!current?.isDirectory()||current.ino!==directory.ino||current.dev!==directory.dev||!ownedPrivatePath(parent,current,Infinity,sid))unavailable();
+  const temporary=join(parent,'.mandala-input-'+randomUUID());
+  const handle=await open(temporary,'wx',0o600);
+  try {
+    try {
+      if(!ownedPrivatePath(temporary,await handle.stat(),0,sid))unavailable();
+      await handle.writeFile(bytes);
+    } finally { await handle.close(); }
+    await link(temporary,join(parent,name));
+  } finally { await unlink(temporary); }
+  return {output:path,bytes:bytes.length};
 }
 async function configCommand(entry, resolved, baseUrl, key, localKey) {
   const data = resolved.data;
@@ -315,7 +352,7 @@ export async function main(argv = process.argv.slice(2), env = process.env) {
     if (productEnv('CONTEXT', env)) {
       context = await invocationContext(productEnv('CONTEXT', env)); token = context.token;
       if (!entry.boundTool) fail('forbidden_command', 'Command is unavailable to Agents');
-      if (['base-url', 'input', 'output', 'range', 'if-range', 'query'].some(option => values[option] !== undefined)) fail('invalid_arguments', 'Agent context determines destination and permitted arguments');
+      if (['base-url', 'input', 'range', 'if-range', 'query'].some(option => values[option] !== undefined)||values.output&&name!=='assets read') fail('invalid_arguments', 'Agent context determines destination and permitted arguments');
     }
     if (entry.invocationOnly && !context) fail('forbidden_command', 'This command requires an active Agent invocation');
     const mutation = !['GET', 'HEAD'].includes(entry.method) && !entry.readOnly && entry.transport !== 'upload';
@@ -324,8 +361,11 @@ export async function main(argv = process.argv.slice(2), env = process.env) {
     const baseUrl = context?.baseUrl ?? loopbackBase(values['base-url'] ?? productEnv('BASE_URL', env) ?? 'http://127.0.0.1:4332');
     if (context) {
       const args = boundArguments(entry, ids, data);
-      const invocation = { command: name, args, commandKey: key };
-      success(context.mailboxPath ? await invokeMailbox(context.mailboxPath, invocation, undefined, context.mailboxSid) : await responseJson(await request(baseUrl, 'POST', '/api/cli/invoke', { token, data: invocation }))); return 0;
+      const invoke=async input=>{
+        const invocation={command:name,args:input,commandKey:key};
+        return context.mailboxPath ? invokeMailbox(context.mailboxPath,invocation,undefined,context.mailboxSid) : responseJson(await request(baseUrl,'POST','/api/cli/invoke',{token,data:invocation}));
+      };
+      success(values.output?await downloadInquiryFile(invoke,args,values.output,context):await invoke(args));return 0;
     }
     let localKey;
     const localKeyPath = join(productHome('workspace', env), 'local-access.key');

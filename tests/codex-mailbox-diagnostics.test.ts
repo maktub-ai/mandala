@@ -85,9 +85,11 @@ it.each([["exit",1,"helper_nonzero_exit"],["signal",null,undefined],["spawn",nul
       queueMicrotask(()=>{child.stderr.end("PRIVATE_HELPER_DIAGNOSTIC");child.emit("close",exitCode,phase==="signal"?"SIGTERM":null);});
       return child;
     });
-    const request=vi.fn(async(method:string)=>{
+    const request=vi.fn(async(method:string,params?:{ephemeral?:boolean})=>{
       if(method==="initialize")return {userAgent:"codex/0.167.0"};
       if(method==="config/read")return {config:{windows:{sandbox:"unelevated"}}};
+      if(method==="thread/start"&&params?.ephemeral)return {thread:{id:"permission-probe"},sandbox:{type:"readOnly"}};
+      if(method==="thread/unsubscribe")return {status:"unsubscribed"};
       if(method==="thread/resume")return {thread:{id:"synthetic-original-thread"},sandbox:{type:"readOnly"},cwd:root};
       throw new Error("Unexpected synthetic RPC: "+method);
     });
@@ -100,7 +102,7 @@ it.each([["exit",1,"helper_nonzero_exit"],["signal",null,undefined],["spawn",nul
       expect(JSON.stringify(error)).not.toMatch(/PRIVATE_HELPER_DIAGNOSTIC|synthetic-original-thread/);
       expect((error as Error).message).not.toContain(root);
       expect(helper).toHaveBeenCalledTimes(1);
-      expect(request.mock.calls.map(([method])=>method)).toEqual(["initialize","config/read","thread/resume"]);
+      expect(request.mock.calls.map(([method])=>method)).toEqual(["initialize","config/read","thread/start","thread/unsubscribe","thread/resume"]);
     }finally{await client.close();}
   }finally{
     Object.defineProperty(process,"platform",platform);

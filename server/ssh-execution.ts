@@ -14,6 +14,7 @@ import {installSshService,runSsh,shellQuote,spawnSsh} from './ssh-transport';
 import {isRemoteAbsolutePath} from '../shared/execution-machines';
 
 type Invoke=(data:{command:string;args:Record<string,unknown>;commandKey:string})=>Promise<unknown>;
+type BusinessReply={result?:unknown;error?:{message:string;code?:string;status?:number}};
 export interface SshExecution{
  request<T=any>(method:string,params:any):Promise<T>;
  start(cli:Cli,options:RuntimeOptions|OmpOptions,runtimePolicy?:RuntimeConfig,attachOnly?:boolean):Promise<ExecutionClient>;
@@ -76,14 +77,20 @@ export class SshRpcConnection implements SshConnection{
 }
 
 export function createSshExecution(connection:SshConnection,conversationId:string):SshExecution{
- const listeners=new Map<string,RuntimeOptions>();const invokes=new Map<string,Invoke>();const businessResults=new Map<string,Promise<{result?:unknown;error?:{message:string;code?:string;status?:number}}>>();
+ const listeners=new Map<string,RuntimeOptions>();
+ const invocations=new Map<string,{invoke:Invoke;results:Map<string,Promise<BusinessReply>>}>();
  const unboundBusiness:SshEvent[]=[];const unboundRuntime:SshEvent[]=[];
  const handleBusiness=(event:SshEvent)=>{
-  const {callId,invocationId,data}=event.payload;const invoke=invokes.get(invocationId);
-  if(!invoke){unboundBusiness.push(event);return;}
-  let result=businessResults.get(callId);
-  if(!result){result=Promise.resolve().then(()=>invoke(data)).then(result=>({result}),error=>({error:{message:error.message,code:error.code,status:error.status}}));businessResults.set(callId,result);}
-  void result.then(value=>connection.request('business.reply',{callId,...value})).catch(()=>{});
+  const {callId,invocationId,data}=event.payload,scope=invocations.get(invocationId);
+  if(!scope){unboundBusiness.push(event);return;}
+  let result=scope.results.get(callId);
+  if(!result){
+   result=Promise.resolve().then(()=>scope.invoke(data)).then(result=>({result}),error=>({error:{message:error.message,code:error.code,status:error.status}}));
+   scope.results.set(callId,result);
+  }
+  void result.then(value=>{
+   if(invocations.get(invocationId)===scope)return connection.request('business.reply',{callId,...value});
+  }).catch(()=>{});
  };
  const handleEvent=(event:SshEvent)=>{if(event.kind==='business'){handleBusiness(event);return;}const listener=event.runtimeId?listeners.get(event.runtimeId):undefined;if(!listener){unboundRuntime.push(event);return;}if(event.kind==='event')listener.onEvent(event.payload);else if(event.kind==='approval')listener.onApproval(event.payload);else listener.onExit(event.payload);};
  connection.onEvent=handleEvent;connection.onDisconnect=reason=>{for(const listener of listeners.values())listener.onExit(reason);};
@@ -101,9 +108,18 @@ export function createSshExecution(connection:SshConnection,conversationId:strin
    return client as ExecutionClient;
   },
   async prepareBusiness(invocationId,onInvoke){
-   safeSshId(invocationId);invokes.set(invocationId,onInvoke);const runtime=await connection.request<Omit<BusinessCliRuntime,'dispose'> & {outputRoot:string}>('business.prepare',{invocationId,runtimeId:conversationId});
-   for(let i=unboundBusiness.length-1;i>=0;i--)if(unboundBusiness[i].payload.invocationId===invocationId)handleBusiness(unboundBusiness.splice(i,1)[0]);
-   return {...runtime,dispose(){invokes.delete(invocationId);void connection.request('business.dispose',{invocationId}).catch(()=>{});}};
+   safeSshId(invocationId);
+   const existing=invocations.get(invocationId),scope=existing??{invoke:onInvoke,results:new Map<string,Promise<BusinessReply>>()};
+   scope.invoke=onInvoke;invocations.set(invocationId,scope);
+   const release=()=>{
+    if(invocations.get(invocationId)!==scope)return false;
+    scope.results.clear();invocations.delete(invocationId);return true;
+   };
+   try{
+    const runtime=await connection.request<Omit<BusinessCliRuntime,'dispose'> & {outputRoot:string}>('business.prepare',{invocationId,runtimeId:conversationId});
+    for(let i=unboundBusiness.length-1;i>=0;i--)if(unboundBusiness[i].payload.invocationId===invocationId)handleBusiness(unboundBusiness.splice(i,1)[0]);
+    return {...runtime,dispose(){if(release())void connection.request('business.dispose',{invocationId}).catch(()=>{});}};
+   }catch(error){if(!existing)release();throw error;}
   },
   async prepareCapabilities(id,mcp,skills,instructions){
    const serialized:SshSkill[]=[];let total=Buffer.byteLength(instructions);
