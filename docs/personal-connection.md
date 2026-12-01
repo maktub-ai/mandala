@@ -4,7 +4,7 @@ Mandala runs on your computer. Packaged desktop builds require a Mandala account
 
 Optional remote access uses a separate account/connection service. It keeps account, session, computer and browser authorization metadata in private `accounts.json`. The browser and host encrypt business requests and responses end to end using TweetNaCl's established NaCl authenticated box construction. The relay sees ciphertext and account/device/access metadata and forwards it in bounded transient streams; it has no business database, offline mailbox or automatic business-write replay. The computer must be running and online.
 
-Official connection is the default remote choice, but it is unavailable until a real official origin is configured. No official public service is deployed by this checkout. Self-hosting uses the same service/protocol with its own configured identity providers. New verified identities create accounts automatically. Provider credentials and Resend configuration are described in [the deployment guide](account-service-deployment.md). Mobile access uses the browser application.
+Official connection is the default remote option and uses the [Mandala-hosted service](https://account.mandala.pub/). This desktop repository does not deploy the hosted service. Self-hosting uses the same service/protocol with its own configured identity providers. New verified identities create accounts automatically. Provider credentials and Resend configuration are described in [the deployment guide](account-service-deployment.md). Mobile access uses the browser application.
 
 ## Account service and desktop setup
 

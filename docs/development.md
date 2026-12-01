@@ -7,7 +7,7 @@ Mandala 是一个以对话为入口的个人 AI 工作平台。你可以给 Agen
 
 当前交付包含 **本地 Node.js 服务 + Web UI**，以及 macOS / Windows 桌面预览包构建流程。桌面应用内置 Node.js，关闭窗口或普通退出后保留后台服务。已安装的 App 在系统登录时自动启动后台，主动停止后需手动打开 App 才会恢复。预览包尚未签名/公证；下载以 GitHub Releases 实际附件为准，原生 CLI 认证和模型费用仍由执行端管理。
 
-桌面构建与数据兼容见 [桌面说明](desktop.md)，自托管连接服务见 [部署说明](account-service-deployment.md)。官方连接是远程访问的默认选择，但尚无真实官方地址或已部署服务；部署前须配置并验证 HTTPS 账号服务。打包桌面端必须登录 Google、GitHub 或邮箱账号；有效期内可离线使用，不同账号使用独立本地工作区。
+桌面构建与数据兼容见 [桌面说明](desktop.md)，自托管连接服务见 [部署说明](account-service-deployment.md)。官方连接是远程访问的默认选择，使用已上线的 [Mandala 官方账号与连接服务](https://account.mandala.pub/)。本桌面端仓库不部署官方服务；自托管时须配置并验证自己的 HTTPS 账号服务。打包桌面端必须登录 Google、GitHub 或邮箱账号；有效期内可离线使用，不同账号使用独立本地工作区。
 
 源码 `package.json` 的 `0.1.0` 是开发基线；预览构建由 `MANDALA_VERSION` 固定实际发布版本，安装文件名、App 版本、`runtime/build.json` 与服务包 `release.json` 应一致，并记录实际源码 SHA。CLI 当前不支持产品 `--version`，`service status` 中的 Node 版本表示运行时，不表示 Mandala 版本。
 

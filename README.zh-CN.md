@@ -14,7 +14,7 @@
 
 [![License](https://img.shields.io/badge/license-source--available-7c86ff?style=flat-square)](LICENSE)
 [![Platforms](https://img.shields.io/badge/macOS%20%C2%B7%20Windows%20%C2%B7%20Web-1f2126?style=flat-square)](#快速开始)
-[![Release](https://img.shields.io/badge/release-v1.0.0-4ccb85?style=flat-square)](https://github.com/maktub-ai/mandala-releases/releases)
+[![Release](https://img.shields.io/github/v/release/maktub-ai/mandala-releases?style=flat-square&color=4ccb85)](https://github.com/maktub-ai/mandala-releases/releases/latest)
 [![GitHub stars](https://img.shields.io/github/stars/maktub-ai/mandala?style=flat-square&color=7c86ff)](https://github.com/maktub-ai/mandala/stargazers)
 
 [官网](https://mandala.pub) · [下载](https://mandala.pub) · [快速开始](#快速开始) · [文档](#文档) · [讨论区](https://github.com/maktub-ai/mandala/discussions)
