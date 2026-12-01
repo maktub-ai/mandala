@@ -5,7 +5,47 @@ import {ensureMandalaConfig,writeConfig} from '../../server/config';
 import {ensureMandalaConversation} from '../../server/mandala';
 import {projectOperationOutcome} from '../../server/operation-results';
 export async function operationCardsFixture(req:IncomingMessage,res:ServerResponse,home:string,store:Store,manager:SessionManager){
- if(req.method!=='POST'||!['/__test__/delegation-failures','/__test__/task-operation-cards','/__test__/operation-cards','/__test__/operation-cards-partial','/__test__/operation-card-reply','/__test__/operation-outcomes','/__test__/operation-outcomes-only','/__test__/reply-summary'].includes(req.url??''))return false;
+ if(req.method!=='POST'||!['/__test__/existing-chat-follow-up','/__test__/collaboration-handoff','/__test__/delegation-failures','/__test__/task-operation-cards','/__test__/operation-cards','/__test__/operation-cards-partial','/__test__/operation-card-reply','/__test__/operation-outcomes','/__test__/operation-outcomes-only','/__test__/reply-summary'].includes(req.url??''))return false;
+ if(req.url==='/__test__/existing-chat-follow-up'){
+  let body='';for await(const chunk of req)body+=chunk;
+  const input=JSON.parse(body||'{}') as {id?:string;conversationId?:string;sourceEventId?:number;state?:string};
+  const {config,revision}=await ensureMandalaConfig(home),main=ensureMandalaConversation(store,config);
+  const id=input.id??crypto.randomUUID(),agentId=id+'-client';
+  const originalText='昨日记录：订单详情页偶尔会发出两次退款请求。',newText='补充一下，只在 iOS 6.4 的订单详情页能复现。';
+  if(!input.id)await writeConfig(home,{...config,agents:[...config.agents,{id:agentId,name:'客户端工程',instructions:'Test client',icon:'smartphone',defaultCli:'codex',models:{},mcp:[],skills:[]}]},revision);
+  const target=input.conversationId??store.createConversation({projectId:'',agentId,cli:'codex',model:null}).id;
+  if(!input.id){store.renameConversation(target,'iOS 退款复现');store.appendEvent(target,'user',{text:originalText});}
+  const sourceEventId=input.sourceEventId??store.appendEvent(main.id,'user',{runId:id,text:newText}).id;
+  const message={id,followUp:true,sourceConversationId:main.id,sourceRequestEventId:sourceEventId,sourceAgentId:main.agentId,targetAgentId:agentId,targetConversationId:target,
+   text:newText,state:input.state??'queued',reply:null,policy:'resume',replyState:'pending'};
+  store.appendEvent(main.id,'metadata',{agentMessage:{...message,direction:'sent'}});
+  store.appendEvent(target,'metadata',{agentMessage:{...message,direction:'request'}});
+  res.writeHead(200,{'Content-Type':'application/json'});res.end(JSON.stringify({id,sourceEventId,conversationId:target}));return true;
+ }
+ if(req.url==='/__test__/collaboration-handoff'){
+  let body='';for await(const chunk of req)body+=chunk;
+  const input=JSON.parse(body||'{}') as {id?:string;sourceEventId?:number;oldChatId?:string;newChatId?:string;phase?:string;action?:string;previousWithdrawn?:boolean;previousCompleted?:boolean;errorCode?:string;includeInquiries?:boolean};
+  const {config,revision}=await ensureMandalaConfig(home),chat=ensureMandalaConversation(store,config);
+  const id=input.id??crypto.randomUUID(),phase=input.phase??'stopping',action=input.action??'reassign';
+  const agents=[{id:id+'-old',name:'数据分析',icon:'chartColumn' as const},{id:id+'-new',name:'支付网关',icon:'wallet' as const}]
+   .map(identity=>({...identity,instructions:'Collaboration receipt fixture',defaultCli:'codex' as const,models:{},mcp:[],skills:[]}));
+  if(!input.id)await writeConfig(home,{...config,agents:[...config.agents,...agents]},revision);
+  const makeChat=(title:string,agentId:string)=>{
+   const target=store.createConversation({projectId:'',agentId,cli:'codex',model:null});
+   store.renameConversation(target.id,title);return target.id;
+  };
+  const oldChatId=input.oldChatId??makeChat('重复退款数据核对',agents[0].id),newChatId=input.newChatId??makeChat('退款回调重试记录',agents[1].id);
+  const originEventId=input.includeInquiries?store.appendEvent(chat.id,'user',{runId:id+'-original',text:'请数据分析核对重复退款。'}).id:undefined;
+  if(originEventId)store.appendEvent(chat.id,'metadata',{agentMessage:{id:id+'-a',direction:'sent',sourceRequestEventId:originEventId,targetAgentId:agents[0].id,targetConversationId:oldChatId,state:'failed',text:'重复退款数据核对'}});
+  const sourceEventId=input.sourceEventId??store.appendEvent(chat.id,'user',{runId:id,text:action==='withdraw'?'先撤回数据分析的分派。':'这条分错了，交给支付网关查退款回调重试。'}).id;
+  if(input.includeInquiries)store.appendEvent(chat.id,'metadata',{agentMessage:{id:id+'-b',direction:'sent',sourceRequestEventId:sourceEventId,targetAgentId:agents[1].id,targetConversationId:newChatId,state:'queued',text:'退款回调重试记录'}});
+  const handoff={id,action,phase,taskTitle:'重复退款数据核对',from:{messageId:id+'-a',agentId:agents[0].id,agentName:'数据分析',conversationId:oldChatId},
+   ...(action==='reassign'?{to:{agentId:agents[1].id,agentName:'支付网关',...(phase==='transferred'?{conversationId:newChatId,messageId:id+'-b'}:{})}}:{}),
+   previousWithdrawn:input.previousWithdrawn,previousCompleted:input.previousCompleted,errorCode:input.errorCode};
+  store.appendEvent(chat.id,'metadata',{sourceEventId,runId:id,collaborationHandoff:handoff});
+  if(!input.id)store.appendEvent(chat.id,'user',{runId:crypto.randomUUID(),text:'同时保留之前的调查记录。'});
+  res.writeHead(200,{'Content-Type':'application/json'});res.end(JSON.stringify({id,sourceEventId,oldChatId,newChatId,originEventId}));return true;
+ }
  if(req.url==='/__test__/delegation-failures'){
   const {config}=await ensureMandalaConfig(home),chat=ensureMandalaConversation(store,config),invocationId=crypto.randomUUID();
   const source=store.appendEvent(chat.id,'user',{text:'请分派测试工作。',invocationId});
@@ -14,6 +54,9 @@ export async function operationCardsFixture(req:IncomingMessage,res:ServerRespon
    {id:'ask',command:'message_ask',state:'failed',errorCode:'specialist_unavailable'},
    {id:'assign',command:'mandala_delegate',state:'failed',errorCode:'executor_unavailable'},
    {id:'assign',command:'mandala_delegate',state:'failed',errorCode:'executor_unavailable'},
+   {id:'reassign',command:'mandala_reassign',state:'failed',errorCode:'collaboration_unavailable'},
+   {id:'withdraw',command:'mandala_withdraw',state:'failed',errorCode:'goal_not_active'},
+   {id:'accepted',command:'mandala_reassign',state:'succeeded'},
   ];
   for(const attempt of attempts)store.appendEvent(chat.id,'metadata',{runId:invocationId,operationResult:{kind:'task',name:'PRIVATE_OUTPUT_TEST',path:'/tasks/hidden-fixture',facts:{},...attempt,id:invocationId+'-'+attempt.id,sourceEventId:source.id,invocationId,createdAt:source.createdAt}});
   store.appendEvent(chat.id,'text',{text:'操作已返回。',phase:'final_answer',runId:invocationId});

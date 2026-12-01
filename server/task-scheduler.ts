@@ -268,10 +268,10 @@ export function createTaskScheduler(store: Store, tasks: ReturnType<typeof creat
     return loadInput(input.id);
    });
   },
-  recoverReceiptInput(id:string,invocationId:string):boolean {
+  recoverReceiptInput(id:string,invocationId?:string):boolean {
    root();return store.transaction(()=>{
     const input=loadInput(id);
-    if(input.state!=='running'||input.source?.kind!=='coordination')return false;
+    if(input.state!==(invocationId?'running':'queued')||input.source?.kind!=='coordination')return false;
     const identity=db.prepare('SELECT * FROM task_input_invocations WHERE input_id=?').get(id);
     if(identity&&(identity.native_turn_id||identity.invocation_id!==invocationId)||
        db.prepare("SELECT name FROM sqlite_master WHERE name='task_directory_claims'").get()&&db.prepare("SELECT owner_id FROM task_directory_claims WHERE kind='input' AND owner_id=? AND submitted=1").get(id)||

@@ -1,4 +1,5 @@
 import {expect,test} from '@playwright/test';
+import {setExecutionDetails} from '../e2e/helpers/mandala-settings';
 test('each task appears as one live row; later operations update it in place and execution chats stay on the task',async({page,request})=>{
  const fixture=await(await request.post('/__test__/task-operation-cards')).json();await page.goto('/mandala');
  const card=page.locator('.turn-change[data-task-id="'+fixture.goalId+'"]');
@@ -28,6 +29,8 @@ for(const mode of ['light','dark'] as const)for(const width of [1440,390])test(`
 for(const mode of ['light','dark'] as const)for(const width of [1440,390])test(`only actual changes appear below the Agent answer and survive refresh ${mode} ${width}`,async({page,request},info)=>{
  await page.addInitScript(mode=>localStorage.setItem('mana-theme',mode),mode);await page.setViewportSize({width,height:1000});
  const fixture=await(await request.post('/__test__/operation-outcomes')).json();await page.goto('/mandala');
+ const detailsWereEnabled=await setExecutionDetails(page,true);
+ try{
  await expect(page.locator('html')).toHaveAttribute('data-theme',mode);
  const turn=page.locator(`.chat-turn[data-run-id="${fixture.invocationId}"]`),cards=turn.locator('.turn-change');
  const rule=cards.filter({hasText:'账单检查'});await expect(rule).toContainText('未启用');await expect(rule).toContainText('09:00');await expect(rule).toContainText('Asia/Singapore');
@@ -51,6 +54,7 @@ for(const mode of ['light','dark'] as const)for(const width of [1440,390])test(`
  await checkOrder();
  expect(await page.evaluate(()=>document.documentElement.scrollWidth<=innerWidth)).toBe(true);
  await turn.scrollIntoViewIfNeeded();await page.screenshot({path:info.outputPath(`change-summary-${mode}-${width}.png`),fullPage:true,animations:'disabled'});
+ }finally{if(!detailsWereEnabled)await setExecutionDetails(page,false);}
 });
 test('configuration summaries contain applied changes without failed or unchanged writes after refresh',async({page,request})=>{
  const fixture=await(await request.post('/__test__/operation-cards-partial')).json();await page.setViewportSize({width:390,height:1000});await page.goto('/mandala');
@@ -86,10 +90,13 @@ test('shows sanitized delegate rejection and unknown in the original turn withou
  const feedback=turn.getByRole('region',{name:'委派状态',exact:true});
  const check=async()=>{
   await expect(feedback).toBeVisible();
-  await expect(feedback.getByRole('listitem')).toHaveCount(3);
+  await expect(feedback.getByRole('listitem')).toHaveCount(5);
   await expect(feedback.getByRole('listitem').filter({hasText:'询问专员'})).toContainText('所选专员未能接受自动询问');
   await expect(feedback.getByRole('listitem').filter({hasText:'创建目标'})).toContainText('结果待确认');
   await expect(feedback.getByRole('listitem').filter({hasText:'分派任务'})).toContainText('未接受');
+  await expect(feedback.getByRole('listitem').filter({hasText:'改派任务'})).toContainText('原委派当前无法变更');
+  await expect(feedback.getByRole('listitem').filter({hasText:'撤回分派'})).toContainText('这个目标当前无法继续分派');
+  await expect(turn.getByRole('region',{name:'本轮改动',exact:true})).toHaveCount(0);
   await expect(feedback).not.toContainText('PRIVATE_OUTPUT_TEST');
   await expect(feedback).not.toContainText('storage_failure');
   await expect(feedback.getByRole('link')).toHaveCount(0);

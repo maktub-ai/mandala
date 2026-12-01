@@ -25,8 +25,9 @@ export function canReleaseNativeOccupancy(store:Store,id:string,confirmedInput?:
 }
 // History can prove terminal, but cannot prove a live subscription. Adapters without
 // reattachment support must return unknown rather than historical inProgress.
-export function createTaskRecovery({store,tasks,scheduler,inspect,wake,onInputReconciled}: {
+export function createTaskRecovery({store,tasks,scheduler,inspect,wake,onInputReconciled,recoverStoppedPreparation}: {
  store:Store;tasks:ReturnType<typeof createTasks>;scheduler:ReturnType<typeof createTaskScheduler>;
+ recoverStoppedPreparation?:(kind:'input'|'run',id:string,conversationId:string)=>boolean;
  onInputReconciled?:(inputId:string,outcome:Inspection,invocationId:string)=>void;
  inspect:(identity:RunIdentity,conversationId:string)=>Promise<Inspection>;wake:(id:string)=>void|Promise<void>;
 }) {
@@ -38,6 +39,7 @@ export function createTaskRecovery({store,tasks,scheduler,inspect,wake,onInputRe
    if(!route)continue;
    const id=route.executionConversationId as string;conversations.add(id);
    if(row.state==='queued'){report.queued++;continue;}
+   if(recoverStoppedPreparation?.('run',row.id as string,id)){report.terminal++;continue;}
    const identity={runId:row.id as string,hostId,nativeSessionId:row.native_session_id as string,nativeTurnId:row.native_turn_id as string};
    let status:Inspection='unknown';
    if(identity.nativeSessionId&&identity.nativeTurnId)try{status=await inspect(identity,id);}catch{}
@@ -64,6 +66,7 @@ export function createTaskRecovery({store,tasks,scheduler,inspect,wake,onInputRe
    // Human inputs bind their native invocation before startTurn. A shutdown in preparation
    // can leave an uncertainty marker even though this input never reached the executor.
    const current=store.getConversation(input.conversation_id as string);
+   if(recoverStoppedPreparation?.('input',input.id as string,input.conversation_id as string)){conversations.add(input.conversation_id as string);continue;}
    if(hostId==='local'&&current?.purpose==='mandala-main'&&!current.executionLocation&&!input.source&&input.state==='unknown'&&!input.invocation_id){
     const stopped=db.prepare(`SELECT json_extract(u.data,'$.runId') AS runId FROM events u
       WHERE u.conversationId=? AND u.kind='user' AND json_extract(u.data,'$.queuedInputId')=?

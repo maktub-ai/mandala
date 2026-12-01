@@ -63,6 +63,26 @@ import * as ompAdapter from '../server/omp';
 import * as nativeAdapter from '../server/native-runtime';
 import {startSshRuntime} from '../server/ssh-service';
 
+it.each([true,false])('negotiates targeted background release with the remote runtime (supported=%s)',async supported=>{
+ const release=vi.fn(async()=>{}),probe=vi.fn(async()=>{});
+ const {service}=await fixture(async()=>({startThread:async()=>'thread-a',assertReloadable:probe,...(supported?{releaseTurnBackground:release}:{}),close(){}}));
+ let sequence=0;
+ const connection:any={request:(method:string,params:any)=>request(service,String(++sequence),method,params),close(){}};
+ const execution=createSshExecution(connection,'remote-worker');
+ const client=await execution.start('codex',{cwd:'/tmp',onEvent(){},onApproval(){},onExit(){}});
+ try{
+  await client.startThread({cwd:'/tmp',instructions:''});
+  if(supported){
+   await expect(client.releaseTurnBackground!('unrelated-thread','turn-a')).rejects.toThrow();
+   await client.releaseTurnBackground!('thread-a','turn-a');expect(release.mock.calls).toEqual([['thread-a','turn-a']]);
+  }
+  else{
+   expect(client.releaseTurnBackground).toBeUndefined();
+   await client.assertReloadable!('thread-a','turn-a');expect(probe).toHaveBeenCalledWith('thread-a','turn-a');
+  }
+ }finally{await client.close();await service.shutdown();}
+});
+
 it('routes actual adapter factory across every runtime',async()=>{
  const fake={} as any;const codex=vi.spyOn(codexAdapter,'startCodex').mockResolvedValue(fake),omp=vi.spyOn(ompAdapter,'startOmp').mockResolvedValue(fake),native=vi.spyOn(nativeAdapter,'startNativeRuntime').mockResolvedValue(fake);
  try{for(const id of runtimeIds)await startSshRuntime(id,{} as any);expect(codex).toHaveBeenCalledTimes(1);expect(omp).toHaveBeenCalledTimes(1);expect(native.mock.calls.map(call=>call[0])).toEqual(runtimeIds.filter(id=>id!=='codex'&&id!=='omp'));}finally{codex.mockRestore();omp.mockRestore();native.mockRestore();}

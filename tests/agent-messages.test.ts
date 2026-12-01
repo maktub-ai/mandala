@@ -12,6 +12,47 @@ import {execFile} from 'node:child_process';
 import {businessCliContext} from './business-cli-context';
 import {createConversationProgress} from '../server/conversation-progress';
 
+test('withdrawing a queued inquiry leaves the recipient turn and the other inquiry intact',async()=>{
+ const recipient=await manager.create('p','b',undefined,undefined,{workspaceId:null});
+ await manager.send(recipient.id,'Unrelated current work');
+ const originalTurn=store.getConversation(recipient.id)!.turnId,origin=await source();
+ const ask=(text:string)=>manager.askAgent(origin.id,{targetConversationId:recipient.id,targetAgentId:'b',text},{commandKey:text});
+ const withdrawn=await ask('Withdraw this question'),sibling=await ask('Keep this question');
+ expect(await manager.releaseCollaboration('message',withdrawn.id)).toBe('released');
+ expect(store.getConversation(recipient.id)).toMatchObject({turnId:originalTurn,status:'running'});
+ expect(manager.getAgentMessage(withdrawn.id)).toMatchObject({state:'failed',replyState:'parked'});
+ expect(manager.getAgentMessage(sibling.id).state).toBe('queued');
+ finish(origin.id);finish(recipient.id);
+ await expect.poll(()=>manager.getAgentMessage(sibling.id).state).toBe('running');
+ expect(turns.filter(turn=>turn.text.includes('Withdraw this question'))).toHaveLength(0);
+});
+
+test('a disconnected withdrawn inquiry waits for its exact terminal proof and keeps its late answer parked',async()=>{
+ const origin=await source(),message=await manager.askAgent(origin.id,{targetAgentId:'b',text:'Verify the report'},{commandKey:'late-withdraw'});
+ finish(origin.id);await running(message.targetConversationId);
+ const recipient=store.getConversation(message.targetConversationId)!;
+ native.get(recipient.nativeId!)!.onEvent({method:'item/completed',params:{threadId:recipient.nativeId,turnId:recipient.turnId,item:{id:'late',type:'agentMessage',phase:'final_answer',text:'The saved answer'}}});
+ native.get(recipient.nativeId!)!.onExit('disconnected');
+ expect(await manager.releaseCollaboration('message',message.id)).toBe('waiting');
+ expect(manager.getAgentMessage(message.id)).toMatchObject({state:'unknown',replyState:'parked'});
+ inspection='succeeded';
+ expect(await manager.releaseCollaboration('message',message.id)).toBe('released');
+ expect(manager.getAgentMessage(message.id)).toMatchObject({state:'succeeded',reply:'The saved answer',replyState:'parked'});
+ expect(manager.listUserInputs(origin.id).filter(input=>input.agentMessage?.direction==='reply')).toEqual([]);
+});
+
+test('a confirmed targeted interrupt allows the next independent input on the same recipient',async()=>{
+ const origin=await source(),message=await manager.askAgent(origin.id,{targetAgentId:'b',text:'Interrupt only this question'},{commandKey:'interrupt-one'});
+ finish(origin.id);await running(message.targetConversationId);
+ const active=store.getConversation(message.targetConversationId)!;
+ native.get(active.nativeId!)!.onEvent({method:'turn/started',params:{threadId:active.nativeId,turn:{id:active.turnId}}});
+ const next=manager.enqueueUserInput(message.targetConversationId,'Independent queued work','other-input');
+ expect(await manager.releaseCollaboration('message',message.id)).toBe('released');
+ expect(manager.getAgentMessage(message.id)).toMatchObject({state:'failed',replyState:'parked'});
+ await expect.poll(()=>manager.listUserInputs(message.targetConversationId).find(input=>input.id===next.id)?.state).toBe('running');
+ await expect.poll(()=>turns.at(-1)?.text).toContain('Independent queued work');
+});
+
 let home:string,store:Store,manager:SessionManager,config:Config;
 const native=new Map<string,CodexOptions>(),turns:{session:string;text:string;turn:string}[]=[];
 let number=0,instructions='',gate:(()=>Promise<void>)|undefined,inspection:'succeeded'|'unknown'='unknown';
@@ -19,7 +60,7 @@ const factory=async(o:CodexOptions):Promise<CodexClient>=>{
  const session='session-'+(++number);native.set(session,o);
  return {getStatus:async()=>({status:'ready',version:'fixture'}),listModels:async()=>[],startThread:async(p)=>{instructions=p.instructions;await gate?.();return session;},resumeThread:async(id,_mcp,prompt)=>{instructions=prompt??'';native.set(id,o);await gate?.();},
   startTurn:async(id,text)=>{const turn='turn-'+(turns.length+1);turns.push({session:id,text,turn});return turn;},
-  inspectInvocation:async()=>inspection,
+  inspectInvocation:async()=>inspection,assertReloadable:async()=>{},
   interrupt:async(id,turn)=>native.get(id)!.onEvent({method:'turn/completed',params:{threadId:id,turn:{id:turn,status:'interrupted'}}}),replyApproval(){},close(){}};
 };
 function finish(id:string,text='Done'){
@@ -291,6 +332,23 @@ test('a nested inquiry waits for its child before replying upstream and settling
  await vi.waitFor(()=>{expect(manager.getAgentMessage(message.id)).toMatchObject({state:'succeeded',reply:'The final checked answer'});expect(store.getConversation(a.id)?.status).toBe('running');});
  expect(turns.filter(turn=>turn.text.includes('Agent reply (data)')&&turn.text.includes('Waiting for the dependency'))).toHaveLength(0);
  expect(progress.list().find(row=>row.id===message.targetConversationId)?.state).toBe('completed');
+});
+test('withdrawing a parent waits for the recipient’s submitted continuation after its nested inquiry',async()=>{
+ config.projects[0].agentIds.push('c');config.agents.push({...structuredClone(config.agents[1]),id:'c',name:'c'});
+ const origin=await source(),parent=await manager.askAgent(origin.id,{targetAgentId:'b',text:'Check the report'},{commandKey:'parent'});
+ finish(origin.id);await running(parent.targetConversationId);
+ const child=await manager.askAgent(parent.targetConversationId,{targetAgentId:'c',text:'Verify a dependency'},{commandKey:'dependency'});
+ finish(parent.targetConversationId,'Waiting for the dependency');await running(child.targetConversationId);
+ finish(child.targetConversationId,'Dependency confirmed');await running(parent.targetConversationId);
+ const resumed=store.getConversation(parent.targetConversationId)!;
+ expect(turns.at(-1)?.text).toContain('Dependency confirmed');
+ native.get(resumed.nativeId!)!.onExit('disconnected');
+ expect(await manager.releaseCollaboration('message',parent.id)).toBe('waiting');
+ expect(manager.getAgentMessage(child.id).reply).toBe('Dependency confirmed');
+ inspection='succeeded';
+ expect(await manager.releaseCollaboration('message',parent.id)).toBe('released');
+ expect(manager.getAgentMessage(parent.id).replyState).toBe('parked');
+ expect(manager.listUserInputs(origin.id).filter(input=>input.agentMessage?.direction==='reply')).toEqual([]);
 });
 
 test('successful inquiries in an existing human conversation do not mark it completed',async()=>{

@@ -139,18 +139,60 @@ export async function connectCodex(rpc: RpcClient, cwd?: string, fullAccess = tr
   const terminalThread = (thread: any, threadId: string, status: string) => thread?.id === threadId &&
     thread.status?.type === status && Array.isArray(thread.turns) &&
     thread.turns.every((turn: any) => ['completed', 'failed', 'interrupted'].includes(turn.status));
-  const backgroundTerminals = async (threadId: string) => {
-    try { return await rpc.request('thread/backgroundTerminals/list', { threadId }); }
+  const backgroundTerminals = async (threadId: string, cursor?:string) => {
+    try { return await rpc.request('thread/backgroundTerminals/list', { threadId,...(cursor?{cursor}:{}) }); }
     catch (error) {
       // After a process restart this endpoint only knows loaded threads, even
       // when thread/read can still retrieve the completed history from disk.
-      if (!(error instanceof Error) || error.message !== `thread not found: ${threadId}`) throw error;
+      if (cursor || !(error instanceof Error) || error.message !== `thread not found: ${threadId}`) throw error;
       const { thread } = await rpc.request('thread/read', { threadId, includeTurns: true });
       if (!terminalThread(thread, threadId, 'notLoaded')) throw error;
       const { thread: resumed } = await rpc.request('thread/resume', { threadId });
       if (!terminalThread(resumed, threadId, 'idle')) throw error;
       return await rpc.request('thread/backgroundTerminals/list', { threadId });
     }
+  };
+  const backgroundActive=()=>new DomainError('native_background_active',409,'Background commands are still running. Let them finish, then retry; the current conversation is preserved.');
+  const backgroundUnknown=()=>new DomainError('native_background_check_failed',409,'Background command status could not be checked. Retry later; the current conversation is preserved.');
+  type BackgroundTerminal={itemId?:string;processId?:string};
+  const turnBackground=async(threadId:string,turnId:string)=>{
+    const terminals:BackgroundTerminal[]=[],cursors=new Set<string>();
+    let cursor:string|undefined;
+    for(;;){
+      const page=await backgroundTerminals(threadId,cursor);
+      if(!Array.isArray(page?.data))throw backgroundUnknown();
+      terminals.push(...page.data);
+      if(page.nextCursor==null)break;
+      if(typeof page.nextCursor!=='string'||!page.nextCursor||cursors.has(page.nextCursor))throw backgroundUnknown();
+      cursor=page.nextCursor;cursors.add(page.nextCursor);
+    }
+    const owned:string[]=[];
+    if(!terminals.length)return {busy:false,owned};
+    const {thread}=await rpc.request('thread/read',{threadId,includeTurns:true});
+    if(thread?.id!==threadId||!Array.isArray(thread.turns))throw backgroundUnknown();
+    const target=thread.turns.filter((turn:{id:string})=>turn?.id===turnId);
+    if(target.length!==1)throw backgroundUnknown();
+    const canTerminate=['interrupted','failed','completed'].includes(target[0].status);
+    const commands:{turnId:string;itemId:string;processId?:string}[]=[];
+    for(const turn of thread.turns){
+      if(typeof turn?.id!=='string'||!Array.isArray(turn.items))throw backgroundUnknown();
+      for(const item of turn.items)if(item?.type==='commandExecution'&&typeof item.id==='string')
+        commands.push({turnId:turn.id,itemId:item.id,processId:item.processId});
+    }
+    // Native lists identify processes by command item. Read all pages first so a
+    // shared process, an uncertain owner, or an ambiguous item can never be killed.
+    let busy=false;
+    const completeProcessIds=terminals.every(t=>typeof t?.processId==='string'&&t.processId.length>0);
+    for(const terminal of terminals){
+      const itemId=terminal?.itemId,processId=terminal?.processId;
+      const items=commands.filter(c=>c.itemId===itemId),process=processId?commands.filter(c=>c.processId===processId):[];
+      if(items.length&&items.every(c=>c.turnId!==turnId)&&process.every(c=>c.turnId!==turnId))continue;
+      busy=true;
+      if(canTerminate&&completeProcessIds&&processId&&items.length===1&&items[0].turnId===turnId&&
+        (!items[0].processId||items[0].processId===processId)&&process.every(c=>c.turnId===turnId)&&
+        terminals.filter(t=>t?.itemId===itemId||t?.processId===processId).length===1)owned.push(processId);
+    }
+    return {busy,owned};
   };
   return {
     async inspectContext(threadId){
@@ -166,11 +208,35 @@ export async function connectCodex(rpc: RpcClient, cwd?: string, fullAccess = tr
       try{const next=await readPermissions(mailboxPath);return mailboxPath!==loadedMailboxPath||loadedMailboxProfile||!!next.profiles||next.signature!==loadedPermissionsSignature;}
       catch{throw new DomainError('native_background_check_failed',409,'Native permissions could not be checked. Retry later; the current conversation is preserved.');}
     },
-    async assertReloadable(threadId){
-      let terminals:any;
-      try{terminals=await backgroundTerminals(threadId);if(!Array.isArray(terminals?.data))throw Error('Invalid background state');}
-      catch{throw new DomainError('native_background_check_failed',409,'Background command status could not be checked. Retry later; the current conversation is preserved.');}
-      if(terminals.data.length||terminals.nextCursor)throw new DomainError('native_background_active',409,'Background commands are still running. Let them finish, then retry; the current conversation is preserved.');
+    async assertReloadable(threadId,nativeTurnId){
+      let busy:boolean;
+      try{
+        if(nativeTurnId)busy=(await turnBackground(threadId,nativeTurnId)).busy;
+        else{
+          const terminals=await backgroundTerminals(threadId);
+          if(!Array.isArray(terminals?.data))throw backgroundUnknown();
+          busy=terminals.data.length>0||Boolean(terminals.nextCursor);
+        }
+      }catch{throw backgroundUnknown();}
+      if(busy)throw backgroundActive();
+    },
+    async releaseTurnBackground(threadId,turnId){
+      let state;
+      try{
+        state=await turnBackground(threadId,turnId);
+        // Re-read after every acknowledged termination. A different turn may
+        // have acquired a command since the previous native response.
+        const attempted=new Set<string>();
+        for(;;){
+          const processId=state.owned.find(id=>!attempted.has(id));
+          if(!processId)break;
+          attempted.add(processId);
+          const result=await rpc.request('thread/backgroundTerminals/terminate',{threadId,processId});
+          if(result?.terminated!==true)throw backgroundUnknown();
+          state=await turnBackground(threadId,turnId);
+        }
+      }catch{throw backgroundUnknown();}
+      if(state.busy)throw backgroundActive();
     },
     async inspectInvocation(identity) {
       try {

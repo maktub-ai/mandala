@@ -32,6 +32,8 @@ const parse = <T>(value: unknown): T => JSON.parse(value as string) as T;
 export function createTasks(store: Store, options: TaskOptions = {}) {
  const db = store.database;
  initializeTaskSchema(store);
+ db.exec('CREATE TABLE IF NOT EXISTS task_execution_withdrawals(execution_id TEXT PRIMARY KEY REFERENCES task_executions(id) ON DELETE CASCADE)');
+ const executionWithdrawn=(id:string)=>Boolean(db.prepare('SELECT 1 FROM task_execution_withdrawals WHERE execution_id=?').get(id));
  const taskRow = (row:Record<string,unknown>):Task => {
   const executions=executionRows(row.id as string);
   return projectTaskExecutions({
@@ -97,8 +99,8 @@ export function createTasks(store: Store, options: TaskOptions = {}) {
   capturedEpoch: r.captured_epoch === null ? null : Number(r.captured_epoch), policy: r.policy as Receipt['policy'], deliveryState: r.delivery_state as Receipt['deliveryState'],
   claimError: r.claim_error as string | null, claimEpoch: r.claim_epoch == null ? null : Number(r.claim_epoch), claimedByRunId: r.claimed_by_run_id as string | null, summary: r.summary as string, artifactVersions: parse(r.artifact_versions), legacyId: r.legacy_id as string | null, createdAt: r.created_at as string,
  });
- const insertReceipt = (r: Receipt) => db.prepare('INSERT INTO task_receipts(id,task_id,source_run_id,destination_conversation_id,execution_id,captured_epoch,policy,delivery_state,claimed_by_run_id,summary,artifact_versions,legacy_id,created_at) VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?)').run(
-  r.id, r.taskId, r.sourceRunId, r.destinationConversationId, r.executionId, r.capturedEpoch, r.policy, r.deliveryState, r.claimedByRunId, r.summary, JSON.stringify(r.artifactVersions), r.legacyId, r.createdAt,
+ const insertReceipt = (r: Receipt) => db.prepare('INSERT INTO task_receipts(id,task_id,source_run_id,destination_conversation_id,execution_id,captured_epoch,policy,delivery_state,claimed_by_run_id,summary,artifact_versions,legacy_id,created_at,claim_error) VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?)').run(
+  r.id, r.taskId, r.sourceRunId, r.destinationConversationId, r.executionId, r.capturedEpoch, r.policy, r.deliveryState, r.claimedByRunId, r.summary, JSON.stringify(r.artifactVersions), r.legacyId, r.createdAt, r.claimError,
  );
  const replay = (p: Principal, key: string, body: unknown, legacyBody?:unknown) => {
   if (!nonempty(p.userId)) fail('forbidden', 403);
@@ -210,7 +212,7 @@ export function createTasks(store: Store, options: TaskOptions = {}) {
      const conversationId=routing?.executionConversationId??store.createConversation({agentId:selected.agentId,projectId:selected.projectId??'',cli:'codex',model:null}).id;
      target=writeExecution(p,taskId,{conversationId,agentId:selected.agentId,projectId:selected.projectId,request:executionTask.goal,criteria:executionTask.criteria,createdByAgentId:inquiry?.createdByAgentId},commandKey);
     }
-    if(target.supersededByExecutionId)fail('execution_superseded',409);
+    if(target.supersededByExecutionId||executionWithdrawn(target.id))fail('execution_superseded',409);
     if(routing&&routing.executionConversationId!==target.conversationId||target.agentId!==selected.agentId||target.projectId!==selected.projectId)fail('invalid_route',422);
     if(db.prepare("SELECT id FROM task_runs WHERE execution_id=? AND state IN ('queued','starting','running','approval','unknown')").get(target.id))fail('task_not_startable',409);
     if(inquiry?.supersedesExecutionId&&inquiry.supersedesExecutionId!==target.id){
@@ -284,6 +286,7 @@ export function createTasks(store: Store, options: TaskOptions = {}) {
  };
  const finishRun = (run: Run, event: Pick<TerminalRunEvent, 'outcome' | 'summary' | 'artifactVersions' | 'eventKey'>, parkReason: 'native_history_changed'|'native_background_active'|'native_background_check_failed'|null = null, available = true, integrity: 'passed'|'failed'|null = null) => {
     const task = loadTask(run.taskId), snapshot = context(run.id), now = new Date().toISOString();
+    const withdrawn=executionWithdrawn(run.executionId);
     const outputs: VersionRef[] = [];
     let invalidOutput = false;
     for (const ref of event.artifactVersions) {
@@ -295,17 +298,17 @@ export function createTasks(store: Store, options: TaskOptions = {}) {
     const actor={userId:task.ownerUserId,agentId:loadExecution(run.executionId).agentId,runId:run.id};
     try{authorizeVersions(actor,snapshot?.sourceVersions??[]);authorizeVersions(actor,outputs);}
     catch(error){if(!(error instanceof DomainError)||error.code!=='forbidden')throw error;available=false;}
-    const delivered = available && Boolean(event.summary.trim() || outputs.length) && !invalidOutput && (snapshot?.requiredOutputAssetIds ?? []).every(id => outputs.some(v => v.assetId === id));
+    const delivered = !withdrawn && available && Boolean(event.summary.trim() || outputs.length) && !invalidOutput && (snapshot?.requiredOutputAssetIds ?? []).every(id => outputs.some(v => v.assetId === id));
     const terminal=['completed','cancelled'].includes(task.state);
     const checkedRun = delivered && integrity==='passed' && event.outcome==='succeeded';
     const currentGoal = matchesTaskGoal(task,run.snapshot);
     const intent=db.prepare('SELECT * FROM task_completion_intents WHERE run_id=?').get(run.id);
     const pendingInquiries=Boolean(run.routing&&db.prepare("SELECT name FROM sqlite_master WHERE name='agent_messages'").get()&&db.prepare("SELECT id FROM agent_messages WHERE source_conversation_id=? AND auto_resume_allowed=1 AND reply_state IN ('pending','queued') LIMIT 1").get(run.routing.executionConversationId));
-    const deferredInquiry=!terminal&&pendingInquiries&&event.outcome==='succeeded'&&available&&!invalidOutput&&integrity!=='failed';
+    const deferredInquiry=!withdrawn&&!terminal&&pendingInquiries&&event.outcome==='succeeded'&&available&&!invalidOutput&&integrity!=='failed';
     const actorAgent=loadExecution(run.executionId).agentId;
     const agentAccepted=!terminal&&!pendingInquiries&&delivered&&integrity!=='failed'&&currentGoal&&event.outcome==='succeeded'&&['running','approval','unknown'].includes(run.state)&&intent?.task_revision===task.revision&&intent.agent_id===actorAgent;
     const completion:Task['completion'] = agentAccepted?{completedBy:'agent',completedByAgentId:actorAgent,sourceRunId:run.id,artifactVersions:outputs,acceptedAt:now}:null;
-    const runReason=event.outcome==='failed'?'run_failed':event.outcome==='interrupted'?parkReason?.startsWith('native_background_')?'input':'interrupted':deferredInquiry?'input':!delivered?'delivery_missing':integrity==='failed'?'check_failed':null;
+    const runReason=withdrawn?'interrupted':event.outcome==='failed'?'run_failed':event.outcome==='interrupted'?parkReason?.startsWith('native_background_')?'input':'interrupted':deferredInquiry?'input':!delivered?'delivery_missing':integrity==='failed'?'check_failed':null;
     if(checkedRun)db.prepare('UPDATE task_runs SET completion=? WHERE id=?').run(JSON.stringify({completedBy:'checks',sourceRunId:run.id,artifactVersions:outputs,acceptedAt:now,checks:[{checkRef:'artifact:integrity',identity:{runId:run.id,hostId:run.hostId,nativeSessionId:run.nativeSessionId,nativeTurnId:run.nativeTurnId},artifactVersions:outputs}]}),run.id);
     if(agentAccepted)db.prepare('UPDATE task_runs SET completion=? WHERE id=?').run(JSON.stringify(completion),run.id);
     db.prepare('DELETE FROM task_completion_intents WHERE run_id=?').run(run.id);
@@ -324,10 +327,9 @@ export function createTasks(store: Store, options: TaskOptions = {}) {
     const parked = parent && (parent.continuationEpoch !== continuation!.epoch || terminal || parent.state==='cancelled' || continuation!.policy === 'resume' && !parent.futureAutoResume);
     const receipt: Receipt = { id: randomUUID(), taskId: task.id, sourceRunId: run.id, destinationConversationId: task.originConversationId ?? run.routing?.destinationConversationId ?? null,
      executionId: run.executionId, capturedEpoch: continuation?.epoch ?? task.continuationEpoch, policy: state==='completed'&&!terminal?'notify':continuation?.policy ?? 'notify',
-     deliveryState: parked || parkReason==='native_history_changed' ? 'parked' : 'pending', claimError: parkReason, claimEpoch: null, claimedByRunId: null, summary: event.summary, artifactVersions: outputs, legacyId: null, createdAt: now };
+     deliveryState: withdrawn || parked || parkReason==='native_history_changed' ? 'parked' : 'pending', claimError: withdrawn?'collaboration_withdrawn':parkReason, claimEpoch: null, claimedByRunId: null, summary: event.summary, artifactVersions: outputs, legacyId: null, createdAt: now };
     const selfReport=run.routing?.executionConversationId===task.originConversationId&&!run.continuation;
     if(!deferredInquiry&&!selfReport)insertReceipt(receipt);
-    if (parkReason) db.prepare("UPDATE task_receipts SET claim_error=? WHERE id=?").run(parkReason, receipt.id);
     store.enqueueOutbox({ type: 'task.run_terminal', aggregateId: task.id, aggregateRevision: task.revision + 1, causationId: event.eventKey,
      payload: { taskId: task.id, runId: run.id, receiptId: deferredInquiry||selfReport?null:receipt.id, state, deliveryState: deferredInquiry||selfReport?null:receipt.deliveryState } });
     db.prepare("UPDATE task_receipts SET delivery_state=CASE WHEN ?='succeeded' THEN 'consumed' ELSE delivery_state END,claim_error=? WHERE claimed_by_run_id=?").run(event.outcome, event.outcome === 'succeeded' ? null : event.outcome, run.id);
@@ -427,7 +429,8 @@ export function createTasks(store: Store, options: TaskOptions = {}) {
  const writeInquiryDecision=(task:Task,run:Run,summary:string)=>{
   if(db.prepare('SELECT id FROM task_receipts WHERE source_run_id=?').get(run.id))return;
   const continuation=run.continuation,parent=continuation?loadTask(continuation.taskId):null,parked=parent&&(parent.continuationEpoch!==continuation!.epoch||['completed','cancelled'].includes(parent.state)||continuation!.policy==='resume'&&!parent.futureAutoResume);
-  const receipt:Receipt={id:randomUUID(),taskId:task.id,sourceRunId:run.id,destinationConversationId:task.originConversationId??run.routing?.destinationConversationId??null,executionId:run.executionId,capturedEpoch:continuation?.epoch??task.continuationEpoch,policy:continuation?.policy??'notify',deliveryState:parked?'parked':'pending',claimedByRunId:null,claimError:null,claimEpoch:null,summary,artifactVersions:run.artifactVersions,legacyId:null,createdAt:new Date().toISOString()};
+  const withdrawn=executionWithdrawn(run.executionId);
+  const receipt:Receipt={id:randomUUID(),taskId:task.id,sourceRunId:run.id,destinationConversationId:task.originConversationId??run.routing?.destinationConversationId??null,executionId:run.executionId,capturedEpoch:continuation?.epoch??task.continuationEpoch,policy:continuation?.policy??'notify',deliveryState:withdrawn||parked?'parked':'pending',claimedByRunId:null,claimError:withdrawn?'collaboration_withdrawn':null,claimEpoch:null,summary,artifactVersions:run.artifactVersions,legacyId:null,createdAt:new Date().toISOString()};
   insertReceipt(receipt);store.enqueueOutbox({type:'task.decision_receipt',aggregateId:task.id,aggregateRevision:loadTask(task.id).revision,causationId:receipt.id,payload:{taskId:task.id,runId:run.id,receiptId:receipt.id}});
  };
 function commitUserCommand(p:Principal,id:string,revision:number,action:'complete'|'accept'|'reopen'|'request_changes'|'assign',value:string|null=null,expectedOutput?:ExpectedOutput,commandKey?:string,expectedRunId?:string|null):Task {
@@ -746,6 +749,7 @@ function commitUserCommand(p:Principal,id:string,revision:number,action:'complet
   authorizeReceiptDelivery(p: Principal, id: string, conversationId: string): Receipt {
    const receipt=loadReceipt(id);
    if(receipt.destinationConversationId!==conversationId)fail('receipt_scope_changed',409);
+   if(receipt.executionId&&executionWithdrawn(receipt.executionId))fail('collaboration_withdrawn',409);
    if(receipt.taskId){
     const parent=getTask(p,receipt.taskId);
     const finalNotify=parent.state==='completed'&&receipt.policy==='notify'&&(parent.completion?.completedBy==='agent'&&parent.completion.sourceRunId===receipt.sourceRunId||parent.completion?.completedBy==='checks'&&Boolean(db.prepare("SELECT r.id FROM task_runs r JOIN task_executions e ON e.id=r.execution_id WHERE r.id=? AND e.superseded_by_execution_id IS NULL AND r.id=(SELECT id FROM task_runs WHERE execution_id=e.id ORDER BY attempt DESC LIMIT 1) AND json_extract(r.completion,'$.completedBy')='checks'").get(receipt.sourceRunId)));
@@ -784,6 +788,25 @@ function commitUserCommand(p:Principal,id:string,revision:number,action:'complet
    if (unsubmitted && (run.nativeSessionId || run.nativeTurnId)) fail('run_already_submitted', 409);
    finishRun(run, { outcome: 'interrupted', summary:backgroundBlocked?'Task was not submitted: background commands are running or could not be checked. Wait and retry explicitly.':changedHistory?'Native session context changed; explicit re-preparation is required':'Input access revoked', artifactVersions: [], eventKey: `${changedHistory ? 'context' : 'access'}:${run.id}` }, reason==='forbidden'?null:reason);
    db.prepare("UPDATE task_receipts SET delivery_state='parked',claim_error=? WHERE claimed_by_run_id=?").run(reason, run.id);
+  },
+  withdrawExecution(p:Principal,id:string){
+   requireRoot(p);const withdraw=()=>{
+    const execution=loadExecution(id);getTask(p,execution.taskId);
+    db.prepare('INSERT OR IGNORE INTO task_execution_withdrawals VALUES (?)').run(id);
+    db.prepare("UPDATE task_receipts SET delivery_state='parked',claim_error='collaboration_withdrawn' WHERE execution_id=? AND delivery_state<>'consumed'").run(id);
+    return execution;
+   };
+   return db.isTransaction?withdraw():store.transaction(withdraw);
+  },
+  interruptUnsubmittedRun(p:Principal,runId:string,preparing=false){
+   requireRoot(p);const interrupt=()=>{
+    const run=loadRun(runId);getTask(p,run.taskId);
+    if(!executionWithdrawn(run.executionId)||run.nativeSessionId||run.nativeTurnId||run.state!=='queued'&&!(preparing&&['starting','unknown'].includes(run.state))||
+     db.prepare("SELECT 1 FROM task_native_uncertainty WHERE kind='run' AND claim_id=?").get(runId))return false;
+    finishRun(run,{outcome:'interrupted',summary:'Execution withdrawn before submission',artifactVersions:[],eventKey:'withdraw:'+run.id});
+    return true;
+   };
+   return db.isTransaction?interrupt():store.transaction(interrupt);
   },
   stopTask(p: Principal, taskId: string, expectedRevision: number, cancel = false): { status: 'stopped' | 'cancelled' | 'already_finished'; run: Run | null; runs?: Run[] } {
    requireRoot(p);

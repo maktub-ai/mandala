@@ -430,3 +430,53 @@ it.each(['background','active','unfinished','wrong-id','missing-turns','writer-c
  await expect(cli.assertReloadable!('persisted')).rejects.toMatchObject({code:mode==='background'?'native_background_active':'native_background_check_failed'});
  expect(resumes).toBe(['background','writer-conflict','resumed-active'].includes(mode)?1:0);expect(closed).toBe(0);
 });
+
+it.each(['owned','sibling','unattributed','duplicate','missing-target','next-page'] as const)('checks which turn owns live background terminals: %s',async mode=>{
+ const command=(id:string)=>({type:'commandExecution',id}),target='old',sibling='other',calls:string[]=[];
+ const rpc={async request(method:string,params?:{cursor?:string}){
+  calls.push(method);
+  if(method==='initialize')return {};
+  if(method==='thread/read')return {thread:{id:'session',turns:[
+   ...(mode==='missing-target'?[]:[{id:target,items:[command('own')]}]),
+   {id:sibling,items:[command('other'),...(mode==='duplicate'?[command('own')]:[])]},
+  ]}};
+  if(method==='thread/backgroundTerminals/list')return {data:[{itemId:mode==='unattributed'?'unknown':mode==='sibling'||mode==='missing-target'||mode==='next-page'&&!params?.cursor?'other':'own'}],
+   nextCursor:mode==='next-page'&&!params?.cursor?'page2':null};
+  throw Error('Unexpected RPC call');
+ },notify(){},reply(){},close(){}};
+ const client=await connectCodex(rpc);
+ const check=client.assertReloadable!('session',target);
+ if(mode==='sibling')await expect(check).resolves.toBeUndefined();else await expect(check).rejects.toMatchObject({status:409});
+ expect(calls.every(method=>['initialize','thread/backgroundTerminals/list','thread/read'].includes(method))).toBe(true);
+ await client.close();
+});
+
+it.each(['own','sibling','unattributed','shared-process','shared-history','ambiguous-item','missing-pid','no-ack','still-live','unfinished'] as const)(
+ 'terminates only a withdrawn turn’s uniquely owned process and confirms disappearance: %s',async mode=>{
+ const calls:{method:string;params:any}[]=[],own={itemId:'owned',processId:'pid-a'},other={itemId:'sibling',processId:'pid-b'};
+ const command=(id:string,processId?:string)=>({type:'commandExecution',id,processId});
+ let ownLive=mode!=='sibling';
+ const rpc={async request(method:string,params?:any){
+  calls.push({method,params});if(method==='initialize')return {};
+  if(method==='thread/read')return {thread:{id:'thread',turns:[
+   {id:'old',status:mode==='unfinished'?'inProgress':'interrupted',items:[command('owned','pid-a')]},
+   {id:'other',status:'inProgress',items:[command('sibling',mode==='shared-history'?'pid-a':'pid-b'),...(mode==='ambiguous-item'?[command('owned')]:[])]},
+  ]}};
+  if(method==='thread/backgroundTerminals/list'){
+   if(params.cursor==='other-page')return {data:[mode==='shared-process'?{...other,processId:'pid-a'}:other],nextCursor:null};
+   const item=mode==='unattributed'?{...own,itemId:'unknown'}:mode==='missing-pid'?{itemId:'owned'}:own;
+   return {data:ownLive?[item]:[],nextCursor:'other-page'};
+  }
+  if(method==='thread/backgroundTerminals/terminate'){if(mode!=='still-live')ownLive=false;return {terminated:mode!=='no-ack'};}
+  throw Error('Unexpected RPC call');
+ },notify(){},reply(){},close(){}};
+ const client=await connectCodex(rpc),check=client.releaseTurnBackground!('thread','old');
+ if(mode==='own'||mode==='sibling')await expect(check).resolves.toBeUndefined();else await expect(check).rejects.toMatchObject({status:409});
+ const killed=calls.filter(c=>c.method==='thread/backgroundTerminals/terminate');
+ expect(killed.map(c=>c.params)).toEqual(['own','no-ack','still-live'].includes(mode)?[{threadId:'thread',processId:'pid-a'}]:[]);
+ if(killed.length){
+  expect(calls.slice(0,calls.indexOf(killed[0])).some(c=>c.params?.cursor==='other-page')).toBe(true);
+  if(mode!=='no-ack')expect(calls.slice(calls.indexOf(killed[0])+1).some(c=>c.method==='thread/backgroundTerminals/list')).toBe(true);
+ }
+ await client.close();
+});

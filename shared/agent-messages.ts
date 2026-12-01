@@ -2,7 +2,7 @@ export type AgentMessageInput = {
  targetAgentId:string; text:string; automatic?:true; targetProjectId?:string|null; targetConversationId?:string; policy?:'notify'|'resume';
 };
 export type AgentMessage = {
- sourceRequestEventId?:number;sourceAgentId?:string;targetAgentId?:string;createdAt?:string;
+ sourceRequestEventId?:number;sourceAgentId?:string;targetAgentId?:string;createdAt?:string;followUp?:true;
  id:string; sourceConversationId:string; targetConversationId:string; text:string; policy:'notify'|'resume';
  state:'queued'|'running'|'succeeded'|'failed'|'unknown'; reply:string|null;
  submissionState?:'not_submitted'|'submitted'|'unknown'; retryAttemptId?:string;

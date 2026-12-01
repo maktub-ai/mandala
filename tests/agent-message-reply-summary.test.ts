@@ -12,7 +12,7 @@ afterEach(()=>{store?.close();rmSync(home,{recursive:true,force:true});});
 
 function fixture(purpose?:'mandala-main'){
  home=mkdtempSync(join(tmpdir(),'mana-reply-summary-'));store=openStore(home);createTasks(store);
- store.database.exec('CREATE TABLE IF NOT EXISTS task_user_inputs(id TEXT PRIMARY KEY,state TEXT);CREATE TABLE IF NOT EXISTS task_directory_claims(kind TEXT,owner_id TEXT,submitted INTEGER)');
+ store.database.exec('CREATE TABLE IF NOT EXISTS task_user_inputs(id TEXT PRIMARY KEY,state TEXT);CREATE TABLE IF NOT EXISTS task_directory_claims(kind TEXT,owner_id TEXT,submitted INTEGER);CREATE TABLE IF NOT EXISTS task_input_invocations(input_id TEXT,native_turn_id TEXT)');
  const chat=(p?:'mandala-main')=>store.createConversation({projectId:'',agentId:'agent',cli:'codex',model:null,...(p?{purpose:p}:{})});
  const source=chat(purpose),first=chat(),second=chat(),queued:QueuedInput[]=[],woken:string[]=[];
  let clock=Date.parse('2026-11-25T00:00:00Z');
@@ -56,6 +56,33 @@ test('cancelling a batched continuation parks every reply it carried',()=>{
  messages.finish(queued[0].id,'succeeded','One');messages.finish(queued[1].id,'succeeded','Two');messages.queueReplies(source.id);
  messages.cancel(queued[2].id);
  expect([messages.get(a.id).replyState,messages.get(b.id).replyState]).toEqual(['parked','parked']);
+});
+
+test.each(['primary','sibling'])('withdrawing just the %s answer from a queued summary preserves the other reply',which=>{
+ const {source,queued,messages,a,b}=fixture('mandala-main');
+ messages.finish(queued[0].id,'succeeded','First report');messages.finish(queued[1].id,'succeeded','Second report');messages.queueReplies(source.id);
+ const old=queued[2];
+ store.database.prepare("INSERT INTO task_user_inputs(id,state) VALUES (?,'queued')").run(old.id);
+ const [withdrawn,kept]=which==='primary'?[a,b]:[b,a];
+ messages.withdraw(withdrawn.id);messages.queueReplies(source.id);
+ expect(messages.get(withdrawn.id)).toMatchObject({state:'succeeded',reply:which==='primary'?'First report':'Second report',replyState:'parked'});
+ expect(messages.eligible(old)).toBe(false);
+ expect(queued).toHaveLength(4);
+ expect(queued[3].text).toContain(which==='primary'?'Second report':'First report');
+ expect(queued[3].text).not.toContain(which==='primary'?'First report':'Second report');
+ messages.finish(queued[3].id,'succeeded','Summary');
+ expect(messages.get(kept.id).replyState).toBe('consumed');
+});
+
+test('keeps a submitted summary and its surviving answer when a legacy input only has a native turn binding',()=>{
+ const {source,queued,messages,a,b}=fixture('mandala-main');
+ messages.finish(queued[0].id,'succeeded','First report');messages.finish(queued[1].id,'succeeded','Second report');messages.queueReplies(source.id);
+ const input=queued[2];
+ store.database.prepare("INSERT INTO task_user_inputs(id,state) VALUES (?,'running')").run(input.id);
+ store.database.prepare("INSERT INTO task_input_invocations VALUES (?,'accepted-turn')").run(input.id);
+ messages.withdraw(a.id);messages.finish(input.id,'succeeded','Summary');
+ expect(store.database.prepare('SELECT state FROM task_user_inputs WHERE id=?').get(input.id)?.state).toBe('running');
+ expect(messages.get(a.id).replyState).toBe('parked');expect(messages.get(b.id).replyState).toBe('consumed');
 });
 
 test('task and side chats keep one continuation per reply with the original wording',()=>{

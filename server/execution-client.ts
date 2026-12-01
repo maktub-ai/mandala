@@ -24,7 +24,8 @@ export interface ExecutionClient {
   compactThread?(nativeId:string):Promise<'started'|'completed'|'noop'|'unsupported'>;
   getStatus(explain?:boolean): Promise<CliStatus & {nativeAccountPresent?:boolean;nativeVersion?:string;capabilityIssue?:NonNullable<CliStatus['diagnostics']>['capabilityIssue']}>;
   requiresRuntimeReload?(runtimeMailboxPath?:string):Promise<boolean>;
-  assertReloadable?(nativeId:string):Promise<void>;
+  assertReloadable?(nativeId:string,nativeTurnId?:string):Promise<void>;
+  releaseTurnBackground?(nativeId:string,nativeTurnId:string):Promise<void>;
   inspectInvocation?(identity: RunIdentity): Promise<"running" | "succeeded" | "failed" | "unknown">;
   getContextWindow?(model?: string): Promise<number | undefined>;
   /** A model hint allows adapters with active-model-only capabilities to inspect that model. */

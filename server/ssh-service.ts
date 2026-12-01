@@ -24,7 +24,7 @@ export const startSshRuntime:RemoteFactory=(cli,options)=>{
  const bound={...options,[bindLocalCatalogLauncher]:true as const};
  return cli==='codex'?startCodex(bound):cli==='omp'?startOmp(bound):startNativeRuntime(cli,bound);
 };
-const allowedMethods=new Set(['getContextWindow','inspectContext','compactThread','getStatus','requiresRuntimeReload','assertReloadable','inspectInvocation','listModels','startThread','resumeThread','forkThread','setSkillRoots','listMcpStatus','listSkills','prepareTurn','startTurn','steerTurn','interrupt','replyApproval']);
+const allowedMethods=new Set(['getContextWindow','inspectContext','compactThread','getStatus','requiresRuntimeReload','assertReloadable','releaseTurnBackground','inspectInvocation','listModels','startThread','resumeThread','forkThread','setSkillRoots','listMcpStatus','listSkills','prepareTurn','startTurn','steerTurn','interrupt','replyApproval']);
 export function safeSshId(value:unknown):string{if(typeof value!=='string'||!/^[A-Za-z0-9_-]{1,160}$/.test(value))throw new Error('Invalid remote identifier');return value;}
 export function safeRelativePath(value:unknown):string{if(typeof value!=='string'||!value||value.length>4096||isAbsolute(value)||/[\\\x00-\x1f]/.test(value)||value.split('/').some(p=>!p||p==='.'||p==='..'))throw new Error('Invalid relative path');return value;}
 export async function readBoundedFile(root:string,path:string,limit=SSH_TRANSFER_LIMIT):Promise<Buffer>{
@@ -73,6 +73,8 @@ export class SshService extends EventEmitter{
     if(!allowedMethods.has(p.method))throw new Error('Unsupported runtime method');const client=await this.clients.get(safeSshId(p.runtimeId));
     if(!client||typeof (client as any)[p.method]!=='function')throw new Error('Runtime method unavailable');
     const state=this.runtimeStates.get(p.runtimeId);if(state?.retired)throw new Error('Remote runtime is being released');if(state)state.lastActivity=Date.now();if(p.method==='startTurn'&&state){if(state.busy)throw new Error('Remote runtime already has an active turn');state.busy=true;}
+    if(p.method==='releaseTurnBackground'&&(!state?.nativeId||p.args?.[0]!==state.nativeId||typeof p.args?.[1]!=='string'||!p.args[1]))
+     throw new DomainError('native_background_check_failed',409,'The requested native thread does not belong to this remote runtime.');
     let result:any;try{result=await (client as any)[p.method](...(p.args??[]));}catch(error){/* A rejected start can be uncertain; keep the active marker until a terminal event. */throw error;}
     if(state){if(p.method==='startThread')state.nativeId=result;if(p.method==='resumeThread')state.nativeId=p.args[0];}
     if(p.method==='replyApproval')this.approvals.delete(p.runtimeId+':'+p.args[0]);return result??null;

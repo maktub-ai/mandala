@@ -104,7 +104,8 @@ export function groupChatTurns(events: DisplayEvent[], presentReply=questionRepl
   }
   for (const event of events) {
     const data = event.data as { runId?: string; sourceEventId?: number };
-    const owner = data.runId ? owners.get(data.runId) : data.sourceEventId ? eventOwners.get(data.sourceEventId) : undefined;
+    const owner = (data.runId ? owners.get(data.runId) : undefined)
+      ?? (data.sourceEventId ? eventOwners.get(data.sourceEventId) : undefined);
     const previous = eventOwners.get(event.id);
     if (!owner || !previous || owner === previous) continue;
     previous.events = previous.events.filter(e => e !== event);

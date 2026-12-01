@@ -1,6 +1,9 @@
 import {useState, type ReactNode} from 'react';
 import type {ChatMessage} from '../shared/chat-turns';
-import type {Config} from '../shared/types';
+import type {Config,Conversation} from '../shared/types';
+import type {CollaborationHandoff,CollaborationHandoffHistory} from '../shared/collaboration-handoff';
+import {CollaborationReceipt,CollaborationReceiptRow,handoffStatus,previousAssignmentState} from './CollaborationHandoffReceipt';
+import type {StatusShape} from './ui/StatusMark';
 import {api} from './api';
 import Button from './ui/Button';
 import OperationCard,{OperationLink,OperationProgress} from './OperationCard';
@@ -15,8 +18,16 @@ import {collabFocusEvent} from './mandala-collab';
 type BubbleActions = { renderCopy?: (key: string, text: string) => ReactNode };
 type Message = NonNullable<ChatMessage['agentMessage']>;
 type Tone = 'neutral'|'active'|'success'|'warning'|'danger';
+type MainReceiptContext = {mainChats?:ReadonlyMap<string,Conversation>;handoffs?:CollaborationHandoffHistory};
+type RowState = {label:string;tone:Tone;icon:'check'|'error'|'clock';shape?:StatusShape};
 /** Turn key of Mandala's summary that continued a reply, when one exists. */
 export type SummaryLookup = (messageId:string)=>number|undefined;
+
+function receivingChatId(message:Message,{mainChats,handoffs}:MainReceiptContext) {
+ const id=message.targetConversationId;
+ const scoped=message.followUp||handoffs?.byOriginalMessage.has(message.id)||handoffs?.replacementMessages.has(message.id);
+ return id && (!scoped || !mainChats || mainChats.has(id)) ? id : undefined;
+}
 
 export const summaryTurnSelector=(key:number)=>`.chat-turn[data-turn-key="${key}"]`;
 function scrollToSummary(key:number){
@@ -51,7 +62,9 @@ function RetryInquiry({id,attemptId}:{id:string;attemptId:string}){
 
 function useRowState(){
  const {text:t}=useLanguage();
- return (m:Message):{label:string;tone:Tone;icon:'check'|'error'|'clock'}=>{
+ return (m:Message,original?:CollaborationHandoff):RowState=>{
+  const previous=previousAssignmentState(original);
+  if(previous&&previous!=='unconfirmed')return handoffStatus(previous,t);
   const notSubmitted=m.state==='failed'&&m.submissionState==='not_submitted';
   if(m.state==='queued')return {label:m.submissionState==='unknown'?t('提交待确认','Submission unconfirmed'):t('排队中','Queued'),tone:'warning',icon:'clock'};
   if(m.state==='running')return {label:t('执行中','Running'),tone:'active',icon:'clock'};
@@ -59,6 +72,26 @@ function useRowState(){
   if(m.state==='failed')return {label:notSubmitted?t('未提交','Not submitted'):t('执行未完成','Execution incomplete'),tone:'danger',icon:'error'};
   return {label:t('状态待确认','Status unconfirmed'),tone:'warning',icon:'clock'};
  };
+}
+
+/** A confirmed follow-up names the historical chat and keeps its normal keyboard and pointer navigation. */
+function FollowUpReceipt({message,config,onOpen,chat,state,summaryKey,original}:{
+ message:Message;config:Config;onOpen:(path:string)=>void;chat?:Conversation;state:RowState;summaryKey?:number;original?:CollaborationHandoff;
+}){
+ const {text:t}=useLanguage();
+ const owner=config.agents.find(item=>item.id===message.targetAgentId);
+ const name=chat?.title||t('原对话','Original chat');
+ const previous=previousAssignmentState(original),changing=previous&&previous!=='unconfirmed';
+ const delivered=!changing&&message.state==='running';
+ const label=delivered?t('已送达','Delivered'):state.label;
+ const canRetry=!changing&&message.state==='failed'&&message.submissionState==='not_submitted'&&message.retryAttemptId;
+ const footer=canRetry?<div className="handoff-follow-action"><RetryInquiry id={message.id} attemptId={canRetry}/></div>
+  :summaryKey!==undefined?<div className="handoff-follow-action"><button type="button" className="operation-text-button" onClick={()=>scrollToSummary(summaryKey)}>{t('看总结','See summary')}<Icon name="arrowDown" size={13}/></button></div>:undefined;
+ return <CollaborationReceipt title={t('跟进已有对话','Follow-up in an existing chat')} footer={footer}>
+  <CollaborationReceiptRow agent={owner} name={name} detail={owner?.name} chat={chat} onOpen={onOpen}
+   linkLabel={t(`打开原对话「${name}」`,`Open original chat “${name}”`)}
+   status={<StatusLabel filled icon={state.icon} tone={state.tone} shape={delivered?'check':state.shape}>{label}</StatusLabel>}/>
+ </CollaborationReceipt>;
 }
 
 /** The receiving agent's full words, folded. Mandala's summary above is what the user reads first. */
@@ -69,10 +102,12 @@ function ReplyBody({message,renderCopy}:BubbleActions&{message:Message}){
  </>;
 }
 
-export function ReplySource({message,config,onOpen,renderCopy}:BubbleActions&{message:Message;config:Config;onOpen:(path:string)=>void}){
+export function ReplySource({message,config,onOpen,renderCopy,mainChats,handoffs}:BubbleActions&MainReceiptContext&{message:Message;config:Config;onOpen:(path:string)=>void}){
  const {text:t}=useLanguage(),owner=config.agents.find(agent=>agent.id===message.targetAgentId);
  const name=owner?.name??t('智能体','Agent'),reply=message.reply??'';
- const failed=message.state==='failed'||message.state==='unknown';
+ const previous=previousAssignmentState(handoffs?.byOriginalMessage.get(message.id));
+ const failed=(!previous||previous==='unconfirmed')&&(message.state==='failed'||message.state==='unknown');
+ const targetId=receivingChatId(message,{mainChats,handoffs});
  const label=t(`${name} 的原始回复`,`${name}'s original reply`);
  return <Disclosure className="reply-source" data-message-id={message.id} summaryLabel={label} title={<>
    {owner?<IdentityAvatar identity={owner} kind="agent" size={20}/>:<Icon name="agent" size={16}/>}
@@ -81,16 +116,18 @@ export function ReplySource({message,config,onOpen,renderCopy}:BubbleActions&{me
    {failed&&<StatusLabel filled icon="error" tone="danger">{t('执行未完成','Execution incomplete')}</StatusLabel>}
   </>}>
   <ReplyBody message={message} renderCopy={renderCopy}/>
-  {message.targetConversationId&&<div className="reply-source-actions"><OperationLink path={'/?conversation='+encodeURIComponent(message.targetConversationId)} onOpen={onOpen} iconOnly={false} className="operation-text-button">{t('查看接收对话','View receiving chat')}</OperationLink></div>}
+  {targetId&&<div className="reply-source-actions"><OperationLink path={'/?conversation='+encodeURIComponent(targetId)} onOpen={onOpen} iconOnly={false} className="operation-text-button">{t('查看接收对话','View receiving chat')}</OperationLink></div>}
  </Disclosure>;
 }
 
 /** A reply Mandala has not summarized (continuation off, failed or still waiting) keeps a short preview with the full text folded. */
-function AgentReply({message,config,onOpen,renderCopy}:BubbleActions & {message:Message;config:Config;onOpen:(path:string)=>void}){
+function AgentReply({message,config,onOpen,renderCopy,mainChats,handoffs}:BubbleActions & MainReceiptContext & {message:Message;config:Config;onOpen:(path:string)=>void}){
  const {text:t}=useLanguage(),owner=config.agents.find(agent=>agent.id===message.targetAgentId);
  const name=owner?.name??t('智能体','Agent');
- const notSubmitted=message.state==='failed'&&message.submissionState==='not_submitted';
- const status=notSubmitted?{label:t('未提交','Not submitted'),tone:'danger' as const,icon:'error' as const}
+ const original=previousAssignmentState(handoffs?.byOriginalMessage.get(message.id));
+ const targetId=receivingChatId(message,{mainChats,handoffs});
+ const notSubmitted=(!original||original==='unconfirmed')&&message.state==='failed'&&message.submissionState==='not_submitted';
+ const status=original&&original!=='unconfirmed'?handoffStatus(original,t):notSubmitted?{label:t('未提交','Not submitted'),tone:'danger' as const,icon:'error' as const}
   :message.state==='failed'?{label:t('执行未完成','Execution incomplete'),tone:'danger' as const,icon:'error' as const}
   :message.state==='unknown'?{label:message.submissionState==='submitted'?t('已提交，结果待确认','Submitted, outcome unconfirmed'):t('状态待确认','Status unconfirmed'),tone:'warning' as const,icon:'clock' as const}
   :message.replyState==='parked'?{label:t('回复待处理','Reply awaiting you'),tone:'warning' as const,icon:'clock' as const}
@@ -109,7 +146,7 @@ function AgentReply({message,config,onOpen,renderCopy}:BubbleActions & {message:
    <div className="operation-row-side">
     <StatusLabel filled icon={status.icon} tone={status.tone}>{status.label}</StatusLabel>
     {notSubmitted&&message.retryAttemptId&&<RetryInquiry key={message.retryAttemptId} id={message.id} attemptId={message.retryAttemptId}/>}
-    {message.targetConversationId&&<OperationLink path={'/?conversation='+encodeURIComponent(message.targetConversationId)} onOpen={onOpen}>{t('查看接收对话','View receiving chat')}</OperationLink>}
+    {targetId&&<OperationLink path={'/?conversation='+encodeURIComponent(targetId)} onOpen={onOpen}>{t('查看接收对话','View receiving chat')}</OperationLink>}
    </div>
   </div></div>
  </OperationCard>;
@@ -117,24 +154,42 @@ function AgentReply({message,config,onOpen,renderCopy}:BubbleActions & {message:
 
 const priority=(m:Message)=>m.state==='failed'||m.state==='unknown'?0:m.state==='running'?1:m.state==='queued'?2:3;
 
-export default function AgentMessageCards({messages,config,onOpen,renderCopy,summaryOf,showReplies=true}:BubbleActions & {messages:ChatMessage[];config:Config;onOpen:(path:string)=>void;summaryOf?:SummaryLookup;showReplies?:boolean}){
+export default function AgentMessageCards({messages,config,onOpen,renderCopy,summaryOf,showReplies=true,mainChats,handoffs}:BubbleActions & MainReceiptContext & {messages:ChatMessage[];config:Config;onOpen:(path:string)=>void;summaryOf?:SummaryLookup;showReplies?:boolean}){
  const {text:t}=useLanguage(),rowState=useRowState();
  const groups=new Map<string,Message[]>();
- for(const item of messages){const m=item.agentMessage;if(item.kind!=='agent_message'||!m||m.direction==='reply')continue;const key=m.direction==='request'?'incoming:'+m.id:m.sourceRequestEventId?'request:'+m.sourceRequestEventId:'message:'+m.id;groups.set(key,[...groups.get(key)??[],m]);}
+ for(const item of messages){
+  const m=item.agentMessage;
+  if(item.kind!=='agent_message'||!m||m.direction==='reply'||m.direction==='sent'&&handoffs?.replacementMessages.has(m.id))continue;
+  const key=m.direction==='request'?'incoming:'+m.id:mainChats&&m.followUp?'follow-up:'+m.id:m.sourceRequestEventId?'request:'+m.sourceRequestEventId:'message:'+m.id;
+  groups.set(key,[...groups.get(key)??[],m]);
+ }
  return <>{[...groups.entries()].map(([key,items])=>{
+  const first=items[0];
+  if(mainChats&&first.followUp&&first.direction==='sent'){
+   const original=handoffs?.byOriginalMessage.get(first.id);
+   return <FollowUpReceipt key={key} message={first} chat={mainChats.get(first.targetConversationId??'')} config={config} onOpen={onOpen}
+    state={rowState(first,original)} summaryKey={summaryOf?.(first.id)} original={original}/>;
+  }
   const incoming=items[0].direction==='request',replies=items.filter(m=>m.state==='succeeded').length;
-  const failed=items.some(m=>m.state==='failed'||m.state==='unknown');
+  const presentation=(m:Message)=>{
+   const previous=previousAssignmentState(handoffs?.byOriginalMessage.get(m.id));
+   if(previous==='withdrawn'||previous==='stopping')return 'waiting';
+   if(previous==='completed'||m.state==='succeeded')return 'done';
+   if(m.state==='failed'||m.state==='unknown')return 'failed';
+   return m.state==='running'?'active':'waiting';
+  };
+  const progress=items.map(presentation);
+  const failed=progress.includes('failed');
   const ordered=[...items].sort((a,b)=>priority(a)-priority(b));
-  const progress=items.map(m=>m.state==='succeeded'?'done' as const:m.state==='failed'||m.state==='unknown'?'failed' as const:m.state==='running'?'active' as const:'waiting' as const);
   const title=incoming?t('收到智能体询问','Agent inquiry received'):t('消息委派','Message delegation');
   return <OperationCard key={key} headless={items.length===1} icon="message" title={title} attention={failed} tone={failed?'danger':'neutral'}
    label={t('消息委派与回报','Message delegation and replies')}
    summary={items.length>1?<><OperationProgress states={progress} label={t(`已收到 ${replies}/${items.length} 个回复`,`${replies}/${items.length} replies`)}/><span>{t(`已收到 ${replies}/${items.length} 个回复`,`${replies}/${items.length} replies`)}</span></>:undefined}>
    <div className="operation-rows">{ordered.map(m=>{
-    const related=incoming?m.sourceConversationId:m.targetConversationId,id=incoming?m.sourceAgentId:m.targetAgentId;
+    const related=incoming?m.sourceConversationId:receivingChatId(m,{mainChats,handoffs}),id=incoming?m.sourceAgentId:m.targetAgentId;
     const owner=config.agents.find(a=>a.id===id);
     const name=owner?.name??t(incoming?'来源智能体':'接收智能体',incoming?'Source Agent':'Receiving Agent');
-    const state=rowState(m),notSubmitted=m.state==='failed'&&m.submissionState==='not_submitted';
+    const state=rowState(m,handoffs?.byOriginalMessage.get(m.id)),notSubmitted=state.tone==='danger'&&m.state==='failed'&&m.submissionState==='not_submitted';
     const summaryKey=summaryOf?.(m.id);
     const request=plainGlimpse(m.text??'');
     const line=notSubmitted?<p className="operation-row-note" data-tone="danger">{t('无法启动接收智能体。','Could not start the receiving Agent.')}</p>
@@ -150,7 +205,7 @@ export default function AgentMessageCards({messages,config,onOpen,renderCopy,sum
       {line}
      </div>
      <div className="operation-row-side">
-      <StatusLabel filled icon={state.icon} tone={state.tone}>{state.label}</StatusLabel>
+      <StatusLabel filled icon={state.icon} tone={state.tone} shape={state.shape}>{state.label}</StatusLabel>
       {notSubmitted&&m.retryAttemptId&&<RetryInquiry key={m.retryAttemptId} id={m.id} attemptId={m.retryAttemptId}/>}
       {related&&!incoming&&<button type="button" className="operation-icon-link" aria-label={t('在协作中查看','Show in Collaboration')} title={t('在协作中查看','Show in Collaboration')} onClick={()=>dispatchEvent(new CustomEvent(collabFocusEvent,{detail:{conversationId:related}}))}><Icon name="panel" size={15}/></button>}
       {related&&<OperationLink path={'/?conversation='+encodeURIComponent(related)} onOpen={onOpen}>{t(incoming?'查看来源对话':'查看接收对话',incoming?'View source chat':'View receiving chat')}</OperationLink>}
@@ -158,5 +213,5 @@ export default function AgentMessageCards({messages,config,onOpen,renderCopy,sum
     </div>;
    })}</div>
   </OperationCard>;
- })}{showReplies&&messages.filter(item=>item.kind==='agent_message'&&item.agentMessage?.direction==='reply'&&item.agentMessage.reply?.trim()&&summaryOf?.(item.agentMessage.id)===undefined).map(item=><AgentReply renderCopy={renderCopy} key={item.key} message={item.agentMessage!} config={config} onOpen={onOpen}/>)}</>;
+ })}{showReplies&&messages.filter(item=>item.kind==='agent_message'&&item.agentMessage?.direction==='reply'&&item.agentMessage.reply?.trim()&&summaryOf?.(item.agentMessage.id)===undefined).map(item=><AgentReply renderCopy={renderCopy} key={item.key} message={item.agentMessage!} config={config} onOpen={onOpen} mainChats={mainChats} handoffs={handoffs}/>)}</>;
 }

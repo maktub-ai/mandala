@@ -176,6 +176,8 @@ export function openStore(home: string, maintenanceToken?:symbol): Store {
   db.exec(`CREATE INDEX IF NOT EXISTS events_receipt_history ON events(conversationId,id)
     WHERE superseded=0 AND (kind='user' AND json_extract(data,'$.source.kind')='coordination'
       OR kind='metadata' AND json_extract(data,'$.receiptContext')=1)`);
+  db.exec(`CREATE INDEX IF NOT EXISTS events_inquiry_reply_history ON events(conversationId,id)
+    WHERE superseded=0 AND kind='user' AND json_extract(data,'$.agentMessage.direction')='reply'`);
   const columns = new Set(db.prepare("PRAGMA table_info(conversations)").all().map((row) => row.name));
   for (const name of ["updated_at", "completed_at", "title_source"])
     if (!columns.has(name)) db.exec(`ALTER TABLE conversations ADD COLUMN ${name} TEXT`);

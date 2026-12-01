@@ -86,6 +86,12 @@ The harness creates a separate temporary product home and synthetic team. Natura
 
 ## Delegated task results
 
+In the primary chat, a user can correct a recipient or add information to earlier work. On a human turn Mandala receives a bounded set of eligible collaboration addresses with their topics and recent replies. For example, if C asked for a measurement and the user later gives it after discussing a budget with B, Mandala can send the measurement to C with `messages ask` and C’s existing `targetConversationId`. A busy recipient receives the update through its input queue. A finished conversation can continue using its existing history. When several conversations fit, Mandala asks the user which one they mean.
+
+For a wrong recipient, the invocation launcher exposes `mandala reassign` and `mandala withdraw`. Each addresses one outgoing `messageId` or `executionId`. Reassignment also takes `targetAgentId`, `projectId` (nullable) and the user's `correction`. The host checks B’s eligibility before withdrawing A’s assignment, records the correction, confirms release of the addressed work, and sends the original brief and correction to B. A tracked execution keeps its Task and criteria. Work A already completed remains available in its conversation.
+
+The primary chat shows the persisted state and links to the conversations after a reload. During `stopping`, B waits for confirmation that A has stopped. A `transferred` receipt means B’s queue accepted the assignment. B’s conversation shows subsequent execution and results. Recovery resumes the recorded operation with the same dispatch key.
+
 Mandala can read the exact file versions an executor delivers in a receipt for work it delegated from the owning main chat. The receipt, execution and asset provenance identify the recipient. Source versions retain their own access policies, and an explicit asset access policy takes precedence over default delivery access.
 
 The main chat uses the existing durable queue to report the outcome, findings, follow-up and decisions that need the user. If access blocks the report, the result card explains why. After an access change or a restart, the coordinator rechecks eligible receipts and reports from the original execution when it can read the required material. Previously submitted reports and uncertain native turns are not resubmitted.

@@ -4,7 +4,9 @@ import type {Task} from '../shared/tasks';
 import type {OperationResult} from '../shared/operation-results';
 import StatusLabel from './ui/StatusLabel';
 import {useLanguage} from './i18n';
+import {handoffFailureReason} from './CollaborationHandoffReceipt';
 
+const lifecycleCommands = new Set(['message_ask','mandala_reassign','mandala_withdraw']);
 
 export default function OperationResults({events,allEvents,onOpen,taskState}:{taskState:OperationTasks;events:DisplayEvent[];allEvents:DisplayEvent[];onOpen:(path:string)=>void}){
  const {text:t}=useLanguage();
@@ -14,10 +16,13 @@ export default function OperationResults({events,allEvents,onOpen,taskState}:{ta
  const states:Record<string,string>={queued:t('排队中','Queued'),starting:t('启动中','Starting'),running:t('执行中','Running'),approval:t('待批准','Approval needed'),succeeded:t('执行结束','Run finished'),failed:t('执行失败','Run failed'),unknown:t('状态待确认','Status unconfirmed'),interrupted:t('已中断','Interrupted'),todo:t('待办','To do'),waiting:t('等待中','Waiting'),review:t('待验收','Awaiting review'),completed:t('任务已完成','Task completed'),cancelled:t('已取消','Cancelled')};
  const verbs:Record<string,string>={mandala_create:t('新目标','New goal'),mandala_takeover:t('已接管','Taken over'),mandala_delegate:t('已分派','Delegated'),task_create:t('新任务','New task'),task_update:t('已更新','Updated'),task_assign:t('已改派','Reassigned'),task_start:t('已开始','Started'),task_stop:t('已停止','Stopped'),task_cancel:t('已取消','Cancelled'),task_review:t('请求验收','Review requested'),task_accept:t('已验收','Accepted'),task_reopen:t('已重开','Reopened'),task_request_changes:t('要求修改','Changes requested'),task_mark_completed:t('已完成','Completed')};
  const attempts=events.flatMap(event=>{const original=event.kind==='metadata'&&(event.data as {operationResult?:OperationResult}).operationResult;return original&&heads.get(original.id)===event.id?[latest.get(original.id)!]:[];});
- const results=attempts.filter(result=>result.state==='succeeded'&&result.command!=='message_ask'&&result.kind!=='discovery'&&result.facts.unchanged!=='true');
- const attemptNames:Record<string,string>={mandala_create:t('创建目标','Create goal'),mandala_delegate:t('分派任务','Delegate task'),message_ask:t('询问专员','Ask specialist')};
+ const results=attempts.filter(result=>result.state==='succeeded'&&!lifecycleCommands.has(result.command)&&result.kind!=='discovery'&&result.facts.unchanged!=='true');
+ const attemptNames:Record<string,string>={mandala_create:t('创建目标','Create goal'),mandala_delegate:t('分派任务','Delegate task'),message_ask:t('询问专员','Ask specialist'),mandala_reassign:t('改派任务','Reassign work'),mandala_withdraw:t('撤回分派','Withdraw assignment')};
  const feedback=attempts.filter(result=>result.state!=='succeeded'&&Object.hasOwn(attemptNames,result.command));
  const reason=(result:OperationResult)=>{
+  if(result.command==='mandala_reassign'||result.command==='mandala_withdraw'){
+   const reason=handoffFailureReason(result.errorCode,t);if(reason)return reason;
+  }
   switch(result.errorCode){
    case 'storage_failure':return t('存储操作异常，未能确认是否受理。','A storage error prevented confirmation.');
    case 'specialist_unavailable':return t('所选专员未能接受自动询问。请检查专员及其执行端设置。','The selected specialist could not accept the inquiry. Check the Agent and runtime settings.');
@@ -28,7 +33,7 @@ export default function OperationResults({events,allEvents,onOpen,taskState}:{ta
   }
  };
  // Each task gets one live row at its first appearance in this chat; later task operations update that row.
- const rootOf=(result:OperationResult)=>result.kind==='task'&&result.state==='succeeded'?operationTask(result,taskState.tasks):undefined,firstSeen=new Map<string,number>();
+ const rootOf=(result:OperationResult)=>result.kind==='task'&&result.state==='succeeded'&&!lifecycleCommands.has(result.command)?operationTask(result,taskState.tasks):undefined,firstSeen=new Map<string,number>();
  for(const event of allEvents){const result=event.kind==='metadata'&&(event.data as {operationResult?:OperationResult}).operationResult;const root=result&&heads.get(result.id)===event.id&&rootOf(latest.get(result.id)!);if(root&&!firstSeen.has(root.id))firstSeen.set(root.id,event.id);}
  const turnIds=new Set(events.map(event=>event.id)),verbOf=(result:OperationResult)=>verbs[result.command]??names[result.command]??t('操作结果已返回','Operation result returned');
  const tasks=new Map<string,{task:Task;verb:string}>();

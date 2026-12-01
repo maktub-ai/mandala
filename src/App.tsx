@@ -7,6 +7,8 @@ import MandalaPanels,{referenceDragType} from "./MandalaPanels";
 import {collabFocusEvent} from "./mandala-collab";
 import { useDesktopPetBridge } from "./MandalaPet";
 import MandalaCoordinationCards from './MandalaCoordinationCards';
+import CollaborationHandoffReceipt from './CollaborationHandoffReceipt';
+import {collaborationHandoffHistory} from '../shared/collaboration-handoff';
 import AgentMessageCards,{ReplySource} from './AgentMessageCards';
 import {replyThreads} from './agent-reply-threads';
 import OperationResults from './OperationResults';
@@ -1250,10 +1252,14 @@ export default function App({ account, userInitial, draftIdentity = "fixture" }:
   const visibleInputs = useMemo(() => queuedInputs.map(input => ({ ...input, ...presentReply(input.id, input.text) })), [queuedInputs, presentReply]);
   const requestedRun = new URLSearchParams(location.search).get('run');
   const threads = useMemo(() => replyThreads(turns), [turns]);
+  const handoffs = useMemo(() => collaborationHandoffHistory(events), [events]);
+  const receiptChats = useMemo(() => new Map(chats.map(item=>[item.id,item])), [chats]);
+  const mainReceiptContext = mandalaMain ? {mainChats:receiptChats, handoffs} : undefined;
   const presentedTurns = useMemo(() => turns.map(turn => {
     const run = presentRun(turn, activeChat?.cli);
-    return { turn, run, replyText: run.answers.map(message => message.text).join("\n\n") };
-  }), [turns, activeChat?.cli]);
+    const turnHandoffs = handoffs.atFirstEvent.size ? turn.events.flatMap(event=>handoffs.atFirstEvent.get(event.id) ?? []) : [];
+    return { turn, run, turnHandoffs, replyText: run.answers.map(message => message.text).join("\n\n") };
+  }), [turns, activeChat?.cli, handoffs]);
   const unsentDraftKey=useMemo(()=>recoverableUnsubmittedDraft(turns,chat?.id===selected?chat.status:undefined,mandalaMain),[turns,chat?.id,chat?.status,selected,mandalaMain]);
   unsentDraftRestore.current = {key:unsentDraftKey,eligible:historyReady&&!busy&&!stopping&&!navigationLocked};
   const executionResults=useExecutionResults(chatActive&&auxiliaryReady&&chat?.id===selected?selected:'');
@@ -1764,7 +1770,7 @@ export default function App({ account, userInitial, draftIdentity = "fixture" }:
               </Button>
             </div>}
             <ExecutionResults onRefresh={executionResults.retry} renderCopy={mandalaMain ? messageCopy : undefined} items={resultGroups.get(null)??[]} config={config} tasks={operationTasks.tasks} onOpen={openWorkspacePath}/>
-            {presentedTurns.map(({ turn, run, replyText }) => {
+            {presentedTurns.map(({ turn, run, turnHandoffs, replyText }) => {
               const inspect = () => { followLatest.current = false; setAwayFromLatest(true); };
               const checkpoint = [...turn.events].reverse().find(event => event.kind === "status" && (event.data as {status?: string}).status === "idle");
               const answer = run.answers.at(-1);
@@ -1786,7 +1792,9 @@ export default function App({ account, userInitial, draftIdentity = "fixture" }:
               const waitingForParent = onlyChildOutput && run.status === 'running' && turn === turns.at(-1) && activeChat?.status === 'running' && !stopping && !approvals.length;
               if (threads.hiddenTurn(turn) && !(resultGroups.get(turn.key)?.length)) return null;
               const replySources = threads.sourcesOf(turn.key);
-              const operationCards = <><AgentMessageCards messages={turn.messages.filter(message=>message.agentMessage?.direction!=='reply')} summaryOf={threads.summaryOf} config={config} onOpen={openWorkspacePath}/><MandalaCoordinationCards config={config} events={turn.events} allEvents={events} onOpen={openWorkspacePath}/><OperationResults taskState={operationTasks} events={turn.events} allEvents={events} onOpen={openWorkspacePath}/></>;
+              const operationCards = <><AgentMessageCards {...mainReceiptContext} messages={turn.messages.filter(message=>message.agentMessage?.direction!=='reply')} summaryOf={threads.summaryOf} config={config} onOpen={openWorkspacePath}/>
+                {turnHandoffs.map(handoff=><CollaborationHandoffReceipt key={handoff.id} handoff={handoff} config={config} chats={receiptChats} onOpen={openWorkspacePath}/>)}
+                <MandalaCoordinationCards config={config} events={turn.events} allEvents={events} onOpen={openWorkspacePath}/><OperationResults taskState={operationTasks} events={turn.events} allEvents={events} onOpen={openWorkspacePath}/></>;
               const renderUserMessage = (m:ChatMessage) => m.source?.kind==='coordination' ? <ExecutionResults onRefresh={executionResults.retry} renderCopy={mandalaMain ? messageCopy : undefined} key={m.key} items={executionResults.items.filter(item=>m.source?.kind==='coordination'&&m.source.receiptIds.includes(item.id))} config={config} tasks={operationTasks.tasks} onOpen={openWorkspacePath}/> : m.source && m.source.kind!=='telegram' ? <Disclosure key={m.key} className="handoff-input" title={<><Icon name="workflow" size={14}/>{localize('自动后台输入', 'Automatic background input')}</>}><div className="message-text">{m.text}</div></Disclosure> : m.task ? <Disclosure key={m.key} className="handoff-input" title={<> <Icon name="workflow" size={14} />{t(m.task.kind === "return" ? "帮手结果 · 结合原对话整合" : "接收的 Agent 任务")} </>}>
 
               <div className="message-text">{m.text}</div>
@@ -1824,7 +1832,7 @@ export default function App({ account, userInitial, draftIdentity = "fixture" }:
             </article>;
               return <section className="chat-turn" key={turn.key} tabIndex={-1} data-run-id={chatTurnRunId(turn)} data-turn-key={turn.key}>
             {turn.messages.filter(message=>message.kind==='user'&&!message.inTurnQuestionReply).map(renderUserMessage)}
-            <AgentMessageCards renderCopy={mandalaMain ? messageCopy : undefined} messages={turn.messages.filter(message=>message.agentMessage?.direction==='reply')} summaryOf={threads.summaryOf} config={config} onOpen={openWorkspacePath}/>
+            <AgentMessageCards {...mainReceiptContext} renderCopy={mandalaMain ? messageCopy : undefined} messages={turn.messages.filter(message=>message.agentMessage?.direction==='reply')} summaryOf={threads.summaryOf} config={config} onOpen={openWorkspacePath}/>
             {showReply || waiting ? <section className="agent-reply" aria-label={agent?.name ?? (runtimeName(cli))}>
               {!mandalaMain && <header className="agent-reply-header">
                 <div className="message-avatar">{agent ? <IdentityAvatar identity={agent} kind="agent" size={28} /> : <Icon name="agent" size={18} />}</div>
@@ -1840,7 +1848,7 @@ export default function App({ account, userInitial, draftIdentity = "fixture" }:
                 <div className="message-content"><MarkdownMessage text={m.text} streaming={run.status === 'running'} publishedFiles={publishedFilesByRun.get((turn.events.find(event=>event.id===m.key)?.data as {runId?:string})?.runId??'')} /></div>
                 {mandalaMain && <span className="message-actions bubble-copy"><QuoteButton kind="reply" text={m.text} disabled={quoteDisabled} onQuote={addQuote} />{messageCopy(m.key, m.text)}</span>}
               </article>)}
-              {replySources.map(message=><ReplySource key={message.id} message={message} config={config} onOpen={openWorkspacePath} renderCopy={mandalaMain ? messageCopy : undefined}/>)}
+              {replySources.map(message=><ReplySource {...mainReceiptContext} key={message.id} message={message} config={config} onOpen={openWorkspacePath} renderCopy={mandalaMain ? messageCopy : undefined}/>)}
               {!showExecutionDetails && !quietStop && errors.map(message=><p className="run-event-error" role="alert" key={message.key}><Icon name="error" size={14}/>{/^CLI request timed out:/.test(message.text) ? localize('执行端响应超时。你的消息已保留。','The runtime timed out. Your message is saved.') : turnErrorText(turn, message, localize, errorText, chat?.cli === 'codex' && !chat.executionLocation)}</p>)}
               {!showExecutionDetails && run.incomplete && !quietStop && !errors.length && <p className="run-incomplete" role="alert">{localize('回复未完成。','The reply was incomplete.')}</p>}
               {operationCards}
@@ -1849,7 +1857,7 @@ export default function App({ account, userInitial, draftIdentity = "fixture" }:
                 {messageCopy(answer.key, replyText)}
                 {!mandalaMain && <Button type="button" aria-label="Fork" title={t("从这轮回答继续新对话，不重新执行")} disabled={!canFork} onClick={() => void forkReply(checkpoint.id)}><Icon name="workflow" size={15} /></Button>}
               </> : undefined} />}
-            </section> : <>{replySources.map(message=><ReplySource key={message.id} message={message} config={config} onOpen={openWorkspacePath} renderCopy={mandalaMain ? messageCopy : undefined}/>)}{operationCards}</>}
+            </section> : <>{replySources.map(message=><ReplySource {...mainReceiptContext} key={message.id} message={message} config={config} onOpen={openWorkspacePath} renderCopy={mandalaMain ? messageCopy : undefined}/>)}{operationCards}</>}
             <ExecutionResults onRefresh={executionResults.retry} renderCopy={mandalaMain ? messageCopy : undefined} items={resultGroups.get(turn.key)??[]} config={config} tasks={operationTasks.tasks} onOpen={openWorkspacePath}/>
             </section>; })}
             {approvals.filter(approval=>!showExecutionDetails || !presentedTurns.some(({turn})=> turn.messages.some(message=>message.kind!=='agent_message')&&turn.events.some(event=>event.kind==='approval'&&(event.data as Approval).id===approval.id))).map(renderApprovalRequest)}

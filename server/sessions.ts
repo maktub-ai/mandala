@@ -3,6 +3,7 @@ import {AsyncLocalStorage} from 'node:async_hooks';
 import { createConversationApprovals, type ConversationApprovalScope } from './conversation-approvals';
 import { supportsConversationApproval } from '../shared/approvals';
 import {isRoutingSpecialist,mandalaDirectory,mandalaRoutingDirectory} from './mandala-directory';
+import {mandalaCollaborationContext,type CollaborationScope} from './mandala-collaborations';
 import {boundTaskCriteria} from './task-criteria';
 import {hasOperationOutcome,projectOperationOutcome} from './operation-results';
 import {isDeepStrictEqual} from 'node:util';
@@ -14,6 +15,7 @@ import {mandalaPlanningSkill} from './mandala-planning-skill';
 import {createMandalaContinuity,isContextRejection,hasMandalaTerminal} from './mandala-continuity';
 import {isHumanInput,sourceExecutionConversation} from '../shared/tasks';
 import {createMandalaCoordination} from './mandala-coordination';
+import {createMandalaHandoffs} from './mandala-handoffs';
 import { mandalaInstructionParts, mandalaHandoffBudget, mandalaContextBoundary, mandalaWriterBoundary, parkPriorWriterReceipts } from "./mandala";
 import { createCodexWriterRecovery } from './codex-writer-recovery';
 import type { CodexWriterRecovery, CodexWriterRecoveryAction } from '../shared/codex-writer-recovery';
@@ -31,6 +33,7 @@ import { startNativeRuntime } from "./native-runtime";
 import { runtimeCapabilities, isCli } from "../shared/runtimes";
 import { productEnv } from "../cli/product-env.mjs";
 import {createAgentMessages} from './agent-messages';
+import {createCollaborationRelease} from './collaboration-release';
 import {markConversationProgress} from './conversation-progress';
 import type {AgentMessage,AgentMessageInput} from '../shared/agent-messages';
 import { workspacePrincipal } from "./workspace-identity";
@@ -110,6 +113,7 @@ function agentRunDefaults(agent: Config['agents'][number], cli = agent.defaultCl
 type ActiveInvocation = {
   invocationId: string; conversationId: string; nativeSessionId: string;
   nativeTurnId: string | null; generation: number;
+  handoffStop?:{kind:'input'|'run';ownerId:string};interruptSent?:boolean;
 };
 export interface SessionManager {
   maintainMandalaContext():Promise<void>;
@@ -128,7 +132,9 @@ export interface SessionManager {
   knowledgeBase: KnowledgeBase;
   codeGraph: CodeGraphService;
   listReferenceSummary(id:string,outputsOnly?:boolean):Promise<ConversationReferenceSummary>;
-  startDurableTask(taskId:string,expectedRevision:number,commandKey:string,conversationId?:string|null,coordination?:{continuation:Continuation;assertActive:()=>void;agentId?:string;projectId?:string|null;request?:string;criteria?:import('../shared/tasks').Criterion[]}):Promise<Run>;
+  startDurableTask(taskId:string,expectedRevision:number,commandKey:string,conversationId?:string|null,coordination?:{continuation:Continuation;assertActive:()=>void;agentId?:string;projectId?:string|null;request?:string;criteria?:import('../shared/tasks').Criterion[];supersedesExecutionId?:string}):Promise<Run>;
+  releaseCollaboration(kind:'message'|'execution',id:string):Promise<'released'|'waiting'>;
+  transferExecution(executionId:string,targetAgentId:string,projectId:string|null,request:string,commandKey:string,assertActive?:()=>void):Promise<{executionId:string;conversationId:string}>;
   stopDurableTask(taskId:string,expectedRevision?:number,cancel?:boolean):Promise<{taskId:string;status:'stopped'|'cancelled'|'already_finished';runId:string|null}>;
   getLocalCliLauncher(cli:Cli):Promise<Pick<NonNullable<CliStatus['diagnostics']>,'executable'|'requiredDependency'>>;
   getCliStatus(projectId?: string, cli?: Cli, environment?: { workspaceId?: string | null; cwd?: string; agentId?: string }, scope?: "runtime" | "system", explain?:boolean): Promise<CliStatus>;
@@ -420,6 +426,7 @@ export function createSessionManager(
     });}catch(error){if(isolated)remote.close();throw error;}
   };
   const lifetime = new AbortController();
+  const retiringNativeClients=new Map<string,Promise<boolean>>();
   const chat = (id: string) => {
     const c = store.getConversation(id);
     if (!c) throw new Error("conversation not found");
@@ -437,6 +444,17 @@ export function createSessionManager(
   const appendEvent = (id: string, kind: EventKind, data: unknown) => store.appendEvent(id, kind, {
     ...(data as Record<string, unknown>), ...(live.get(id)?.runId ? { runId: live.get(id)!.runId } : {}),
   });
+  const interruptRequestedTurn=(id:string)=>{
+    const r=live.get(id),invocation=r?.invocation;
+    if(!r?.stopRequested||!r.client||!invocation?.nativeTurnId||
+      invocation.generation!==r.generation||invocation.invocationId!==r.runId||invocation.conversationId!==id||
+      r.activeTurnId!==invocation.nativeTurnId&&!invocation.handoffStop)return;
+    if(invocation.handoffStop)collaborationRelease.recordInterrupt(invocation.handoffStop.kind,invocation.handoffStop.ownerId,
+      id,invocation.invocationId,invocation.nativeSessionId,invocation.nativeTurnId);
+    if(invocation.interruptSent)return;
+    invocation.interruptSent=true;
+    void r.client.interrupt(invocation.nativeSessionId,invocation.nativeTurnId).catch(()=>{invocation.interruptSent=false;});
+  };
   recoverUsage(store);
   for (const c of store.listConversations())
     if (c.status === "running" || c.status === "approval") {
@@ -507,6 +525,8 @@ export function createSessionManager(
     inputEligible:input=>input.source?.kind!=='coordination'||!coordination.deliveryPaused(input.conversationId),
     tryClaimDirectory:work=>{
       const id=work.kind==='run'?work.run.routing!.executionConversationId:work.input.conversationId;
+      if(work.kind==='run'&&handoffs.retiring('execution',work.run.executionId)||
+        work.kind==='input'&&work.input.agentMessage?.direction==='request'&&handoffs.retiring('message',work.input.agentMessage.id))return false;
       if(!canAdmit(id,admissionConfig.get(id)!))return false;
       const owner={kind:work.kind,id:work.kind==='run'?work.run.id:work.input.id,conversationId:id,...(work.kind==='input'&&inquiryTaskSource(work.input)?{delegated:true}:{})};
       const directory=directoryRoots.get(id);if(!directory)return false;
@@ -559,14 +579,14 @@ export function createSessionManager(
     messages.queueReplies(source);
     queueMicrotask(()=>{if(!closed){void pump(input.conversationId);if(source!==input.conversationId)void pump(source);}});
   };
-  function assertPrimaryInquiryScope(config:Config,source:Conversation,targetAgentId:string,projectId:string){
+  function assertPrimaryInquiryScope(config:Config,source:Conversation,targetAgentId:string,projectId:string,requireRuntime=true){
     const target=config.agents.find(a=>a.id===targetAgentId),project=config.projects.find(p=>p.id===projectId);
     if(!isSystemAgent(config,source.agentId)||!target||target.systemRole||target.temporary||target.archivedAt||
       projectId&&(!project||project.archivedAt||!project.agentIds.includes(target.id)))
       throw new DomainError('forbidden',403,'Specialist or Project unavailable');
-    if(!enabledRuntimes(config).includes(target.defaultCli))throw new DomainError('runtime_disabled',422,'Specialist runtime disabled');
+    if(requireRuntime&&!enabledRuntimes(config).includes(target.defaultCli))throw new DomainError('runtime_disabled',422,'Specialist runtime disabled');
   }
-  function mayDeliverInquiry(sourceId:string,targetId:string){
+  function mayDeliverInquiry(sourceId:string,targetId:string,sourceEventId?:number){
     try {
       const source=chat(sourceId),target=chat(targetId);
       if(source.purpose!=='mandala-main')return true;
@@ -574,22 +594,48 @@ export function createSessionManager(
       // Use persisted authorization, not the config retained when work began.
       const config=JSON.parse(readFileSync(join(home,'config.json'),'utf8')) as Config;
       assertPrimaryInquiryScope(config,source,target.agentId,target.projectId);
+      if(sourceEventId!==undefined&&sourceEventId<=mandalaContextBoundary(store,source.id))return false;
+      authorizeInquiryHistory(source.agentId,target.id);
       return true;
     }catch{return false;}
   }
+  const inquiryExecution=(targetId:string)=>store.database.prepare(`SELECT e.id,t.state,r.id AS runId FROM task_executions e JOIN work_tasks t ON t.id=e.task_id
+      LEFT JOIN task_runs r ON r.execution_id=e.id WHERE e.conversation_id=? ORDER BY r.attempt DESC LIMIT 1`).get(targetId);
+  const inquiryReplyScope=(sourceId:string,messageId:string):CollaborationScope=>{
+    const row=store.database.prepare('SELECT target_conversation_id FROM agent_messages WHERE source_conversation_id=? AND id=?').get(sourceId,messageId);
+    const target=row&&store.getConversation(row.target_conversation_id as string);
+    if(!target)throw new DomainError('forbidden',403,'Collaboration context unavailable');
+    const runId=inquiryExecution(target.id)?.runId as string|undefined;
+    return {targetConversationId:target.id,targetAgentId:target.agentId,targetProjectId:target.projectId||null,...(runId?{runId}:{})};
+  };
+  const authorizeInquiryHistory=(readerAgentId:string,targetId:string,linked=inquiryExecution(targetId))=>{
+    if(linked?.runId){
+      const reader={...root,agentId:readerAgentId},runId=linked.runId as string;
+      tasks.getContextSnapshot(reader,runId);tasks.getRun(reader,runId);
+    }
+    authorizeConversationRead(targetId,true);
+  };
+  const authorizeFollowUpReceiver=(source:Conversation,targetId:string)=>{
+    const linked=inquiryExecution(targetId);
+    if(linked&&(linked.state==='cancelled'||handoffs.retiring('execution',linked.id as string)))throw new DomainError('forbidden',403,'The dispatch was withdrawn');
+    authorizeInquiryHistory(source.agentId,targetId,linked);
+  };
   const assertPrimaryMessageTarget=(sourceId:string,targetId:string)=>{
     const prior=messages.outgoingRoutes(sourceId,mandalaContextBoundary(store,sourceId),{conversationId:targetId});
-    if(!prior.length&&!coordination.delegatedChats(sourceId,{conversationId:targetId}).length)
+    if(!prior.some(row=>!handoffs.retiring('message',row.messageId as string))&&
+      !coordination.delegatedChats(sourceId,{conversationId:targetId}).some(row=>!handoffs.retiring('execution',row.executionId)))
       throw new DomainError('forbidden',403,'Follow-up destination unavailable. Confirm the intended conversation before retrying. Omitting targetConversationId would open a new chat.');
+    authorizeFollowUpReceiver(chat(sourceId),targetId);
   };
   const validateMessageInput=async(input:QueuedInput)=>{
     const marker=input.agentMessage;if(!marker)return;
+    if(!messages.eligible(input))throw new DomainError('message_stopped',409,'Message continuation stopped');
     const message=messages.get(marker.id),source=chat(message.sourceConversationId),target=chat(message.targetConversationId);
     const config=await loadConfig(),project=config.projects.find(p=>p.id===source.projectId);
     if(source.purpose==='mandala-main')assertPrimaryInquiryScope(config,source,target.agentId,target.projectId);
     else if(!project||!project.agentIds.includes(source.agentId)&&!isSystemAgent(config,source.agentId)||!project.agentIds.includes(target.agentId)&&!isSystemAgent(config,target.agentId)||target.projectId!==source.projectId)throw new DomainError('forbidden',403,'Message context unavailable');
     if(source.purpose==='mandala-main'&&marker.direction==='request')assertPrimaryMessageTarget(source.id,target.id);
-    authorizeConversationRead(input.conversationId,true);
+    authorizeExecutionHistory(input.conversationId);
     if(!messages.eligible(input))throw new DomainError('message_stopped',409,'Message continuation stopped');
   };
   const invocationAnswer = (id:string,invocationId:string,completedOnly=false):string => {
@@ -732,7 +778,7 @@ export function createSessionManager(
     const invocationId=task?.id??randomUUID();
     const messageOrigin=queuedInputId?messages.metadata(queuedInputId):undefined;
     const inputSource=queuedInputId?scheduler.listUserInputs(id).find(i=>i.id===queuedInputId)?.source:undefined;
-    if((inputSource?.kind==='coordination'||isHumanInput({task,agentMessage:messageOrigin,source:inputSource}))&&hasRevokedReceiptHistory(id)) {
+    if((inputSource?.kind==='coordination'||messageOrigin?.direction==='reply'||isHumanInput({task,agentMessage:messageOrigin,source:inputSource}))&&hasRevokedReceiptHistory(id)) {
       try{await resetRevokedContext(id,queuedInputId);before=chat(id);}
       catch(error){if(queuedInputId&&scheduler.requeueUnsubmittedInput(queuedInputId,'context_rebuild_deferred'))resources.releaseUnsubmitted('input',queuedInputId);throw error;}
     }
@@ -772,6 +818,8 @@ export function createSessionManager(
     let handoffGoals:ReturnType<typeof conversationGoals>|undefined;
     let receiptSources:VersionRef[]=[];
     const validateHandoff = async () => {
+      if(messageOrigin?.direction==='reply'&&queuedInputId&&!messages.eligible({id:queuedInputId,conversationId:id,text:originalText,state:'running',createdAt:'',agentMessage:messageOrigin}))
+        throw new DomainError('message_stopped',409,'Message continuation stopped');
       if(skillCatalog&&handoffSkills.length){
         const latest=await loadConfig(),agent=latest.agents.find(item=>item.id===before.agentId),project=latest.projects.find(item=>item.id===before.projectId);
         for(const skill of handoffSkills){
@@ -1044,7 +1092,12 @@ export function createSessionManager(
       // Recalled memory depends on this turn's query, so it travels with the turn rather than the brief.
       // Keeping it out of the instructions keeps the brief (and the cached conversation behind it)
       // identical across turns, and stops runtimes from reloading their thread just because recall changed.
-      const turnContext=turnContextBlock([memory.instructions,memoryContextInstructions]);
+      let turnContext=turnContextBlock([memory.instructions,memoryContextInstructions]);
+      let collaborationBudget=8192;
+      const collaborations=(latest:Config,budget:number)=>mandalaCollaborationContext(id,mandalaContextBoundary(store,id),latest,{
+        messages,coordination,retiring:handoffs.retiring,authorizeReceiver:targetId=>authorizeFollowUpReceiver(before,targetId),
+        receiptSummary:receiptId=>tasks.authorizeReceiptDelivery({...root,agentId:before.agentId},receiptId,id).summary,
+      },budget);
       const mcp: McpServer[] = platformMcp(project, agent!);
       const skills = [...new Map([...agent!.skills, ...project.skills].map((s) => [s.name, s])).values()];
       const signature = capabilitySignature(project, agent!);
@@ -1185,10 +1238,7 @@ export function createSessionManager(
               if (current.queuedInputId) {scheduler.bindInputInvocation(current.queuedInputId,invocation.invocationId,invocation.nativeSessionId,p.turn.id);messages.started(current.queuedInputId);}
               current.activeTurnId = p.turn.id;
               store.updateConversation(id, { turnId: p.turn.id });
-              if (current.stopRequested)
-                void current.client
-                  ?.interrupt(c.nativeId!, p.turn.id)
-                  .catch(() => { /* The bounded stop handles an unresponsive CLI. */ });
+              if (current.stopRequested)interruptRequestedTurn(id);
             }
             if (event.method === "item/agentMessage/delta")
               appendEvent(id, "text", {
@@ -1233,7 +1283,11 @@ export function createSessionManager(
                 const client = current.client;
                 current.client = undefined;
                 current.verification = undefined;
-                client?.close();
+                if(client){
+                  const retired=Promise.resolve(client.close()).then(()=>true,()=>false);
+                  retiringNativeClients.set(invocation.invocationId,retired);
+                  void retired.then(ok=>{if(ok)retiringNativeClients.delete(invocation.invocationId);});
+                }
               }
               state(id, status, undefined, current.userStopRequested && !p.turn.error && p.turn.status === "interrupted" ? "user_stopped" : undefined);
               current.finishStop?.();
@@ -1398,7 +1452,12 @@ export function createSessionManager(
         if(!ownsPreparation())return;
         const currentInput=(inputSource?'Current automatic input:\n':'Current user request:\n')+text;
         const maxBytes=mandalaHandoffBudget(window,handoffInstructions,currentInput+'\n\n'+turnContext,mcp.length,executionAttachments.filter(item=>item.mimeType.startsWith('image/')).length);
-        const budget=continuity.lastTurnOverflowed(id,before.cli,before.model)?Math.min(160,maxBytes):maxBytes;
+        const overflowed=continuity.lastTurnOverflowed(id,before.cli,before.model);
+        if(primaryAgent&&current.humanEventId){
+          // Share the optional history allowance with routing data only when there is a route.
+          collaborationBudget=overflowed?0:Buffer.byteLength(collaborations(config,Math.floor(maxBytes/2)).text);
+        }
+        const budget=overflowed?Math.min(160,maxBytes):maxBytes-(primaryAgent&&current.humanEventId?collaborationBudget:0);
         const packet=continuity.handoff(id,before.nativeId?'maintenance':'runtime',handoffGoals,acceptedUserEvent?.id,budget,queuedInputId);
         if(!packet)throw new DomainError('handoff_input_too_large',422,'当前模型的剩余上下文连原对话引用也放不下。原文已保留，请缩短输入或选择上下文更大的模型后重试。');
         text=packet+'\n\n'+currentInput;
@@ -1426,11 +1485,40 @@ export function createSessionManager(
       await validateHandoff();
       if(!ownsPreparation())return;
       if(queuedInputId&&!messages.eligible({id:queuedInputId,conversationId:id,text:originalText,state:'running',createdAt:''}))throw new Error('message_stopped');
-      if(inputSource?.kind==='coordination'){
+      let contextReceipts=inputSource?.kind==='coordination'?inputSource.receiptIds:[];
+      let collaborationScopes:CollaborationScope[]=[];
+      if(primaryAgent&&messageOrigin?.direction==='reply'){
+        collaborationScopes=(messageOrigin.batchIds??[messageOrigin.id]).map(messageId=>inquiryReplyScope(id,messageId));
+      }
+      if(primaryAgent&&current.humanEventId&&collaborationBudget>0){
+        // Select immediately before submission. Native preparation may have outlasted the
+        // authorization or dispatch shown by an earlier directory lookup or context-window estimate.
+        const latest=JSON.parse(readFileSync(join(home,'config.json'),'utf8')) as Config;
+        if(isSystemAgent(latest,before.agentId)){
+          const routes=collaborations(latest,collaborationBudget);
+          if(routes.text)turnContext=turnContextBlock([memory.instructions,memoryContextInstructions,routes.text]);
+          contextReceipts=routes.receiptIds;
+          collaborationScopes=routes.scopes;
+          for(const receiptId of contextReceipts){
+            const reader={...root,agentId:before.agentId},receipt=tasks.authorizeReceipt(reader,receiptId);
+            receiptSources.push(...receipt.artifactVersions,...(receipt.sourceRunId?tasks.getContextSnapshot(reader,receipt.sourceRunId)?.sourceVersions??[]:[]));
+          }
+        }
+      }
+      const scopeReader={...root,agentId:before.agentId};
+      for(const scope of collaborationScopes){
+        // The shortlist can contain only a lightweight follow-up to a tracked execution.
+        // Pin its run and authorized inputs/outputs even when the separate Task row did not fit.
+        scope.runId??=inquiryExecution(scope.targetConversationId)?.runId as string|undefined;
+        if(scope.runId)receiptSources.push(...(tasks.getContextSnapshot(scopeReader,scope.runId)?.sourceVersions??[]),
+          ...tasks.getRun(scopeReader,scope.runId).artifactVersions);
+      }
+      if(contextReceipts.length||collaborationScopes.length){
         // Stage report dependencies only at the validated submission boundary. They
         // must not contaminate native instructions while the input is still retryable.
         current.sourceVersions=[...new Map([...(current.sourceVersions??[]),...receiptSources].map(ref=>[ref.versionId,ref])).values()];
-        appendEvent(id,'metadata',{actualUse:'acknowledged',sourceVersions:receiptSources,receiptContext:true,receiptIds:inputSource.receiptIds,queuedInputId,invocationId});
+        appendEvent(id,'metadata',{actualUse:'acknowledged',sourceVersions:receiptSources,receiptContext:true,receiptIds:contextReceipts,
+          ...(collaborationScopes.length?{collaborationScopes}:{}),queuedInputId,invocationId});
       }
       resources.submitted(owner.kind,owner.id,invocation.invocationId,invocation.nativeSessionId);
       if(owner.kind!=='invocation')retainNativeOccupancy(store,owner.kind,owner.id,id);
@@ -1470,6 +1558,7 @@ export function createSessionManager(
       void verify(current, chat(id).nativeId!, project.cwd);
       if (chat(id).status === "running" || chat(id).status === "approval")
         store.updateConversation(id, { turnId });
+      if(invocation.handoffStop){interruptRequestedTurn(id);return;}
       // Requests can arrive before startTurn acknowledges the native turn.
       // Replay only after binding, through the same validation as a manual approval.
       if(current.approvalScope && conversationApprovals.has(current.approvalScope))
@@ -1501,9 +1590,11 @@ export function createSessionManager(
       if(oversize&&!before.nativeId)store.updateConversation(id,{nativeId:null,turnId:null,continuityPending:true});
       if(oversize&&current.queuedInputId&&scheduler.requeueUnsubmittedInput(current.queuedInputId,'handoff_input_too_large'))current.queuedInputId=undefined;
       const recoveredReceipt=!oversize&&!turnSubmitted&&!!current.queuedInputId&&scheduler.recoverReceiptInput(current.queuedInputId,invocationId);
+      const retiredReply=!turnSubmitted&&messageOrigin?.direction==='reply'&&!!queuedInputId&&
+        !!store.database.prepare("SELECT 1 FROM task_user_inputs WHERE id=? AND state='cancelled'").get(queuedInputId);
       const deferredReceipt=!turnSubmitted&&!recoveredReceipt&&inputSource?.kind==='coordination'&&!!current.queuedInputId&&
         error instanceof DomainError&&error.status===403&&hasRevokedReceiptHistory(id)&&scheduler.requeueUnsubmittedInput(current.queuedInputId,'context_rebuild_deferred');
-      if(recoveredReceipt||deferredReceipt)current.queuedInputId=undefined;
+      if(recoveredReceipt||deferredReceipt||retiredReply)current.queuedInputId=undefined;
       revokeBusinessCli(current);
       const failureInputId = current.queuedInputId;
       const prestartQueueCode = nativeThreadBusy ? 'native_thread_busy' : mailboxFailure?.code;
@@ -1573,7 +1664,8 @@ export function createSessionManager(
           }else if(chat(id).status!=='interrupted')state(id,current.stopRequested?'interrupted':'error');
         }
       }
-      if((recoveredReceipt||deferredReceipt)&&!current.stopRequested){state(id,'idle');queueMicrotask(()=>{void pump(id);});}
+      if(retiredReply)messages.queueReplies(id);
+      if((recoveredReceipt||deferredReceipt||retiredReply)&&!current.stopRequested){state(id,'idle');queueMicrotask(()=>{void pump(id);});}
       throw error;
     } finally {
       if (!turnSubmitted && current.runId === invocationId) revokeBusinessCli(current);
@@ -1661,13 +1753,47 @@ export function createSessionManager(
     for(const runId of runIds){const principal=agentId!==undefined?{...root,agentId,runId}:root;tasks.getContextSnapshot(principal,runId);tasks.getRun(principal,runId);}
   };
   const authorizeReceiptHistory = (id:string,agentId:string,after=0) => {
-    for(const event of store.database.prepare("SELECT kind,data FROM events WHERE conversationId=? AND id>? AND superseded=0 AND (kind='user' AND json_extract(data,'$.source.kind')='coordination' OR kind='metadata' AND json_extract(data,'$.receiptContext')=1) ORDER BY id").all(id,after)){
-      const data=JSON.parse(event.data as string) as {source?:QueuedInput['source'];receiptContext?:boolean;receiptIds?:string[]};
+    const verified=new Set<string>();
+    const source=chat(id);
+    let latest:Config|undefined;
+    const history=store.database.prepare(`SELECT kind,data FROM events WHERE conversationId=? AND id>? AND superseded=0 AND
+      (kind='user' AND json_extract(data,'$.source.kind')='coordination' OR kind='metadata' AND json_extract(data,'$.receiptContext')=1)
+      ORDER BY id`).all(id,after);
+    if(source.purpose==='mandala-main'){
+      // Older automatic summaries retain the native submission binding and message IDs.
+      // Keep this lookup on its own partial index and read only the routing metadata.
+      const replies=store.database.prepare(`SELECT kind,json_object('agentMessage',json_extract(data,'$.agentMessage')) AS data
+        FROM events WHERE conversationId=? AND id>? AND superseded=0 AND kind='user' AND json_extract(data,'$.agentMessage.direction')='reply'
+        AND EXISTS(SELECT 1 FROM task_input_invocations i WHERE i.input_id=json_extract(events.data,'$.queuedInputId') AND i.native_turn_id IS NOT NULL)
+        ORDER BY id`).iterate(id,after);
+      for(const reply of replies)history.push(reply);
+    }
+    for(const event of history){
+      const data=JSON.parse(event.data as string) as {source?:QueuedInput['source'];agentMessage?:QueuedInput['agentMessage'];receiptContext?:boolean;receiptIds?:string[];collaborationScopes?:CollaborationScope[]};
       const receiptIds=event.kind==='user'&&data.source?.kind==='coordination'?data.source.receiptIds:event.kind==='metadata'&&data.receiptContext===true?data.receiptIds??[]:[];
       for(const receiptId of receiptIds)tasks.authorizeReceipt({...root,agentId},receiptId);
+      const reply=data.agentMessage;
+      const scopes=event.kind==='user'&&reply?.direction==='reply'?(reply.batchIds??[reply.id]).map(messageId=>inquiryReplyScope(id,messageId)):data.collaborationScopes??[];
+      for(const scope of scopes){
+        const key=JSON.stringify(scope);
+        if(verified.has(key))continue;
+        const target=store.getConversation(scope.targetConversationId);
+        if(!target||target.agentId!==scope.targetAgentId||(target.projectId||null)!==scope.targetProjectId||
+          agentId!==source.agentId&&agentId!==target.agentId)throw new DomainError('forbidden',403,'Collaboration context unavailable');
+        latest??=JSON.parse(readFileSync(join(home,'config.json'),'utf8')) as Config;
+        assertPrimaryInquiryScope(latest,source,target.agentId,target.projectId,false);
+        const linked=inquiryExecution(target.id);
+        if(scope.runId&&scope.runId!==linked?.runId){
+          const reader={...root,agentId};
+          tasks.getContextSnapshot(reader,scope.runId);tasks.getRun(reader,scope.runId);
+        }
+        authorizeInquiryHistory(agentId,target.id,linked);
+        verified.add(key);
+      }
     }
   };
   const authorizeConversationRead = (id:string,asAgent=false,after=0) => {
+    if(asAgent)handoffs.authorizeReceiver(id);
     const c=chat(id);authorizeConversationRuns(store.listConversationTaskRuns(id),asAgent?c.agentId:undefined);
     if(asAgent)authorizeReceiptHistory(id,c.agentId,after);
     if(asAgent&&memoryRuntime) {
@@ -1814,19 +1940,19 @@ export function createSessionManager(
       queueMicrotask(() => { void pump(id); });
     }
   };
-  const stopInvocation = async (id:string, source?:"user") => {
+  const stopInvocation = async (id:string, source?:"user"|"handoff") => {
       const c = chat(id),
         r = live.get(id);
       if (!r || (!r.preparing && c.status !== "running" && c.status !== "approval"))
         throw new Error("conversation not running");
-      if (r.stopping) return r.stopping;
+      if (r.stopping){if(source==='handoff')interruptRequestedTurn(id);return r.stopping;}
       r.stopRequested = true;
       r.userStopRequested = source === "user";
       appendEvent(id, "metadata", {reason: "stop_requested", ...(r.activeTurnId ? {turnId:r.activeTurnId} : {})});
       revokeBusinessCli(r);
       if(r.preparing){
         // No turn RPC has been sent. Invalidate ownership before releasing only the unsent claim.
-        appendEvent(id, "metadata", { nativeTurnSubmitted: false, reason: "preparation_stopped" });
+        appendEvent(id, "metadata", { nativeTurnSubmitted: false, reason: "preparation_stopped", ...(r.queuedInputId?{queuedInputId:r.queuedInputId}:{}) });
         r.usage?.finish('interrupted');r.generation++;live.delete(id);r.controller.abort();await r.client?.close();r.approvals.clear();
         if(r.directoryOwner)resources.releaseUnsubmitted(r.directoryOwner.kind,r.directoryOwner.id);
         if(r.queuedInputId&&scheduler.listUserInputs(id).find(input=>input.id===r.queuedInputId)?.source?.kind==='coordination'&&scheduler.requeueUnsubmittedInput(r.queuedInputId))r.queuedInputId=undefined;
@@ -1860,8 +1986,7 @@ export function createSessionManager(
         }, 3000);
         r.finishStop = () => { clearTimeout(timer); resolve(); };
       });
-      if (r.client && c.nativeId && r.activeTurnId)
-        void r.client.interrupt(c.nativeId, r.activeTurnId).catch(() => {});
+      interruptRequestedTurn(id);
       await r.stopping;
       r.stopping = undefined;
       r.finishStop = undefined;
@@ -1876,6 +2001,60 @@ export function createSessionManager(
       return await client.inspectInvocation?.(identity) ?? 'unknown';
     } catch {return 'unknown' as const;} finally {await client?.close();}
   };
+  const collaborationRelease=createCollaborationRelease({store,principal:root,tasks,scheduler,messages,resources,inspect,answer:invocationAnswer,closed:()=>closed,
+    async backgroundIdle(identity,id,interruptRequested){
+      const c=chat(id);
+      if(identity.hostId!=='local'&&identity.hostId!==c.executionLocation?.machineId)return false;
+      const recorded=store.database.prepare(`SELECT json_extract(data,'$.cli') AS cli FROM usage_executions WHERE id=?
+       AND json_extract(data,'$.conversationId')=? AND json_extract(data,'$.nativeSessionId')=? AND json_extract(data,'$.nativeTurnId')=?`)
+        .get(identity.runId,id,identity.nativeSessionId,identity.nativeTurnId);
+      const cli=recorded?.cli as Cli|undefined??(c.nativeId===identity.nativeSessionId?c.cli:undefined);
+      if(!cli)return false;
+      const retiring=retiringNativeClients.get(identity.runId);
+      if(retiring&&!await retiring)return false;
+      if(cli!=='codex'&&cli!=='omp'){
+        // ACP prompts have no autonomous follow-up after their process has retired.
+        return !!store.database.prepare(`SELECT 1 FROM events WHERE conversationId=? AND kind='tool'
+         AND json_extract(data,'$.runId')=? AND json_extract(data,'$.method')='turn/completed'
+         AND json_extract(data,'$.params.threadId')=? AND json_extract(data,'$.params.turn.id')=?
+         AND json_extract(data,'$.params.turn.status') IN ('completed','failed','interrupted') LIMIT 1`)
+          .get(id,identity.runId,identity.nativeSessionId,identity.nativeTurnId);
+      }
+      let client=c.cli===cli&&c.nativeId===identity.nativeSessionId?live.get(id)?.client:undefined;
+      const borrowed=Boolean(client);
+      try{
+        if(!client){
+          const config=await loadConfig(),context=conversationContext(config,c,join(home,'workspaces','conversations',id));
+          client=await startClient(cli,{cwd:context.project.cwd,...runtimeOptions(cli,context,config),...(cli==='omp'?{resume:identity.nativeSessionId}:{}),
+            signal:lifetime.signal,onEvent(){},onApproval(){},onExit(){}},context,id,config,'inspect');
+        }
+        if(interruptRequested&&client.releaseTurnBackground){await client.releaseTurnBackground(identity.nativeSessionId,identity.nativeTurnId);return true;}
+        if(client.assertReloadable){await client.assertReloadable(identity.nativeSessionId,identity.nativeTurnId);return true;}
+        return cli==='omp'&&(await client.inspectContext?.(identity.nativeSessionId))?.settled===true;
+      }catch{return false;}finally{if(!borrowed)await client?.close();}
+    },
+    async stopOwned(kind,ownerId,id){
+      const runtime=live.get(id);
+      if(!runtime?.runId||(kind==='input'?runtime.queuedInputId:runtime.durableRun?.id)!==ownerId||
+        !runtime.preparing&&!['running','approval'].includes(chat(id).status))return null;
+      const target={invocationId:runtime.runId,preparing:Boolean(runtime.preparing)};
+      if(!runtime.preparing&&runtime.invocation)runtime.invocation.handoffStop={kind,ownerId};
+      await stopInvocation(id,'handoff');return target;
+    },
+    wake(id,confirmedInvocationId,identity){
+      if(closed)return;
+      if(confirmedInvocationId&&chat(id).status==='interrupted'&&!otherNativeWork(id)){
+        const runtime=live.get(id),current=chat(id);
+        const sameNative=!identity||current.nativeId===identity.nativeSessionId&&(!current.turnId||current.turnId===identity.nativeTurnId);
+        const latest=identity&&store.database.prepare("SELECT json_extract(data,'$.runId') AS id FROM events WHERE conversationId=? AND kind='metadata' AND json_extract(data,'$.execution')='started' ORDER BY id DESC LIMIT 1").get(id);
+        if((!runtime||runtime.runId===confirmedInvocationId)&&sameNative&&(!identity||latest?.id===confirmedInvocationId)){
+          if(runtime?.invocation&&!runtime.client){runtime.generation++;live.delete(id);runtime.controller.abort();}
+          store.updateConversation(id,{status:'idle',turnId:null});
+        }
+      }
+      queueMicrotask(()=>{if(!closed){void pump(id);if(confirmedInvocationId)void wakeDirectories();}});
+    },
+  });
   const progressMonitor=createTaskMonitor({store,listRuns:()=>tasks.listTasks(root).flatMap(task=>tasks.listRunControls(root,task.id)),inspect:async(identity,id)=>{
     const c=chat(id);if(c.cli!=='codex')return 'unknown';let client:ExecutionClient|undefined;
     try{const config=await loadConfig(),context=conversationContext(config,c,join(home,'workspaces','conversations',id));client=await startClient(c.cli,{cwd:context.project.cwd,...runtimeOptions(c.cli,context,config),signal:lifetime.signal,onEvent(){},onApproval(){},onExit(){}},context,id,config,'inspect');return await client.inspectInvocation?.(identity)??'unknown';}catch{return 'unreachable';}finally{await client?.close();}
@@ -1944,6 +2123,20 @@ export function createSessionManager(
       return { client, cwd };
     },
   });
+  const handoffs=createMandalaHandoffs({
+    store,tasks,messages,coordination,closed:()=>closed,
+    config:()=>JSON.parse(readFileSync(join(home,'config.json'),'utf8')) as Config,
+    authorizeChat:id=>authorizeConversationRead(id,true),
+    createInquiryChat(config,agentId,projectId){
+      const {project,agent,workspace,executionLocation}=conversationContext(config,{agentId,projectId:projectId??''},'');
+      return store.createConversation({projectId:project.id,agentId:agent.id,...agentRunDefaults(agent),workspaceId:workspace?.id??null,executionLocation,
+        ...(workspace?{cwd:workspace.cwd,workspaceName:workspace.name}:{})});
+    },
+    release:(kind,id)=>manager.releaseCollaboration(kind,id),
+    transfer:(...args)=>manager.transferExecution(...args),
+    wake:id=>setImmediate(()=>{if(!closed)void pump(id);}),
+  });
+  const handoffTimer=setInterval(()=>{if(!closed)void Promise.resolve(recovery).then(()=>handoffs.resume()).catch(()=>{});},5000);handoffTimer.unref();
   const progressTimer=setInterval(()=>{if(!closed){void progressMonitor.tick().catch(()=>{});void continuity.tick().catch(()=>{});}},60000);progressTimer.unref();
   const prepareAutomation = async(taskId:string,input:AutomationRun) => {
     const commandKey=`automation:${input.id}`;
@@ -1995,7 +2188,7 @@ export function createSessionManager(
           const prior=tasks.listRuns(root,parent.id).filter(run=>run.routing?.executionConversationId===c.id).at(-1),snapshot=prior?tasks.getContextSnapshot(root,prior.id):null;
           coordinatorPrepared.set(parent.id,{agentId:c.agentId,projectId:parent.projectId,hostId,input:snapshot?.input??parent.goal,sourceVersions:[...new Map([...(snapshot?.sourceVersions??[]),...knownSources(c.id)].map(ref=>[ref.versionId,ref])).values()],requiredOutputAssetIds:snapshot?.requiredOutputAssetIds??[],effectiveCapabilities:snapshot?.effectiveCapabilities??[],nativeVisibility:'partial'});
         }
-        recovery=createTaskRecovery({store,tasks,scheduler,inspect,wake:pump,onInputReconciled:(inputId,outcome,invocationId)=>{const marker=messages.metadata(inputId);if(!marker)return;const message=messages.get(marker.id),id=marker.direction==='request'?message.targetConversationId:message.sourceConversationId;finishMessageInput(inputId,outcome==='succeeded'||outcome==='failed'?outcome:'unknown',invocationAnswer(id,invocationId,true));}})(hostId).then(async report=>{
+        recovery=createTaskRecovery({store,tasks,scheduler,inspect,wake:pump,recoverStoppedPreparation:collaborationRelease.recoverStoppedPreparation,onInputReconciled:(inputId,outcome,invocationId)=>{const marker=messages.metadata(inputId);if(!marker)return;const message=messages.get(marker.id),id=marker.direction==='request'?message.targetConversationId:message.sourceConversationId;finishMessageInput(inputId,outcome==='succeeded'||outcome==='failed'?outcome:'unknown',invocationAnswer(id,invocationId,true));}})(hostId).then(async report=>{
           for(const row of store.database.prepare('SELECT * FROM task_directory_claims').all()){
             if(!row.submitted){resources.releaseUnsubmitted(row.kind as DirectoryOwner['kind'],row.owner_id as string);continue;}
             if(!row.conversation_id||!row.native_session_id||!row.native_turn_id)continue;
@@ -2006,6 +2199,7 @@ export function createSessionManager(
             const latest=store.listEvents(id,0).filter(e=>e.kind==='metadata'&&(e.data as {execution?:string}).execution==='started').at(-1)?.data as {runId?:string}|undefined;
             if(latest?.runId===identity.runId&&!hasUnprovenNativeOccupancy(store,id)&&!store.database.prepare('SELECT owner_id FROM task_directory_claims WHERE conversation_id=?').get(id)&&chat(id).status==='interrupted')store.updateConversation(id,{status:'idle',turnId:null});
           }
+          await handoffs.resume();
           await wakeDirectories();for(const id of new Set(coordination.list().map(own=>own.conversationId)))await pump(id);return report;
         });
       }
@@ -2035,6 +2229,28 @@ export function createSessionManager(
     fileMaintenance,
     knowledgeBase,
     codeGraph,
+    releaseCollaboration:collaborationRelease.release,
+    async transferExecution(executionId,targetAgentId,projectId,request,commandKey,assertActive){
+      const previous=tasks.getExecution(root,executionId),task=tasks.getTask(root,previous.taskId);
+      const result=(run:Run)=>{
+        const replacement=tasks.getExecution(root,run.executionId);
+        if(tasks.getExecution(root,executionId).supersededByExecutionId!==replacement.id||replacement.agentId!==targetAgentId||replacement.projectId!==projectId||replacement.request!==request)
+          throw new DomainError('idempotency_conflict',409,'Replacement does not match the accepted handoff');
+        return {executionId:replacement.id,conversationId:replacement.conversationId};
+      };
+      assertActive?.();
+      const accepted=tasks.findStart(root,task.id,commandKey);
+      if(accepted)return result(accepted);
+      const verify=()=>{assertActive?.();collaborationRelease.requireReleasedExecution(executionId);};
+      verify();
+      if(previous.supersededByExecutionId)throw new DomainError('execution_superseded',409,'Execution already has a replacement');
+      if(!task.originConversationId)throw new DomainError('invalid_continuation',409,'Task has no originating conversation');
+      const run=await manager.startDurableTask(task.id,task.revision,commandKey,undefined,{
+        agentId:targetAgentId,projectId,request,criteria:previous.criteria,supersedesExecutionId:executionId,assertActive:verify,
+        continuation:{taskId:task.id,conversationId:task.originConversationId,epoch:task.continuationEpoch,policy:'notify'},
+      });
+      return result(run);
+    },
     async startDurableTask(taskId,expectedRevision,commandKey,conversationId,coordinationRun) {
       const prior=tasks.findStart(root,taskId,commandKey,expectedRevision);if(prior)return prior;
       const task=tasks.getTask(root,taskId);if(task.revision!==expectedRevision)throw new DomainError('revision_conflict',409,'revision_conflict');
@@ -2052,10 +2268,11 @@ export function createSessionManager(
       const memory=await recallMemory(home,{projectId:project.id,agentId:agent.id,query:request,documentIds:[...(project.knowledgeIds??[]),...(agent.knowledgeIds??[])]},store);
       prepared.set(taskId,{agentId:agent.id,projectId:executionProject,hostId:'local',input:[request,memory.instructions].filter(Boolean).join('\n\n'),sourceVersions:[...new Map([...(previousContext?.sourceVersions??[]),...boundFileVersions(project.id,agent.id),...memory.entries.flatMap(e=>e.assetId&&e.versionId?[{assetId:e.assetId,versionId:e.versionId}]:[])].map(ref=>[ref.versionId,ref])).values()],requiredOutputAssetIds:previousContext?.requiredOutputAssetIds??[],effectiveCapabilities:[],nativeVisibility:'partial',...(coordinationRun?{continuation:coordinationRun.continuation}:{})});
       coordinationRun?.assertActive();
+      if(coordinationRun?.supersedesExecutionId){const accepted=tasks.findStart(root,taskId,commandKey);if(accepted)return accepted;}
       routes.set(taskId,()=>conversationId?({executionConversationId:conversationId,mode:'existing',destinationConversationId:task.originConversationId??conversationId}):({executionConversationId:store.createConversation({...(agent.systemRole==="mandala"?{purpose:"mandala-background" as const,...(!project.id?{cwd:agent.managedWorkspace}:{})}:{}),projectId:project.id,agentId:agent.id,...agentRunDefaults(agent),executionLocation:workspaceExecutionLocation(config,workspace),workspaceId:workspace?.id??null,...(workspace?{cwd:workspace.cwd,workspaceName:workspace.name}:{})}).id,mode:'dedicated',destinationConversationId:coordinationRun?.continuation.conversationId??(sameScope?old?.routing?.destinationConversationId??null:null)}));
       const current=tasks.getTask(root,taskId);
       if(coordinationRun&&(current.continuationEpoch!==task.continuationEpoch||current.originConversationId!==task.originConversationId||current.goal!==task.goal||current.acceptance!==task.acceptance||current.projectId!==task.projectId||JSON.stringify(current.criteria)!==JSON.stringify(task.criteria)||['completed','cancelled'].includes(current.state)))throw new DomainError('revision_conflict',409,'revision_conflict');
-      const run=await scheduler.dispatchTask(taskId,commandKey,coordinationRun?current.revision:expectedRevision,{selection:prepared.get(taskId),agentId:agent.id,projectId:executionProject,request,criteria:coordinationRun?.criteria??task.criteria,createdByAgentId:coordinationRun?chat(coordinationRun.continuation.conversationId).agentId:null});setImmediate(()=>{if(!closed)void pump(run.routing!.executionConversationId);});return run;
+      const run=await scheduler.dispatchTask(taskId,commandKey,coordinationRun?current.revision:expectedRevision,{selection:prepared.get(taskId),agentId:agent.id,projectId:executionProject,request,criteria:coordinationRun?.criteria??task.criteria,createdByAgentId:coordinationRun?chat(coordinationRun.continuation.conversationId).agentId:null,supersedesExecutionId:coordinationRun?.supersedesExecutionId});setImmediate(()=>{if(!closed)void pump(run.routing!.executionConversationId);});return run;
     },
     async stopDurableTask(taskId,expectedRevision,cancel=false) {
       const revision=expectedRevision??tasks.getTask(root,taskId).revision;
@@ -2303,14 +2520,21 @@ export function createSessionManager(
     },
     async askAgent(sourceId,input,options){
       if(!input||typeof input!=='object'||Object.keys(input).some(k=>!['targetAgentId','targetProjectId','text','targetConversationId','policy','automatic'].includes(k))||input.automatic!==undefined&&input.automatic!==true||typeof input.targetAgentId!=='string'||input.targetProjectId!==undefined&&input.targetProjectId!==null&&(typeof input.targetProjectId!=='string'||!input.targetProjectId.trim())||typeof input.text!=='string'||!input.text.trim()||input.text.length>65536||input.targetConversationId!==undefined&&(typeof input.targetConversationId!=='string'||!input.targetConversationId.trim())||input.policy!==undefined&&!['notify','resume'].includes(input.policy)||!options.commandKey?.trim()||options.commandKey.length>200)throw new DomainError('invalid_message',422,'Invalid Agent message');
+      if(options.commandKey.startsWith('handoff:'))throw new DomainError('invalid_message',422,'Reserved Agent message key');
       const source=chat(sourceId);
-      const validate=()=>{if(closed)throw new Error('service closed');if(options.boundInvocationId){const runtime=live.get(sourceId);if(runtime?.runId!==options.boundInvocationId||!runtime.invocation||runtime.stopRequested)throw new DomainError('forbidden',403,'Expired tool binding');}};
+      const validate=()=>{
+        if(closed)throw new Error('service closed');
+        if(!options.boundInvocationId)return;
+        const runtime=live.get(sourceId);
+        if(runtime?.runId!==options.boundInvocationId||!runtime.invocation||runtime.stopRequested||runtime.queuedInputId&&messages.isWithdrawnInput(runtime.queuedInputId))
+          throw new DomainError('forbidden',403,'Expired tool binding');
+      };
       validate();
       const primary=source.purpose==='mandala-main',runtime=live.get(sourceId);
       if(primary?input.targetProjectId===undefined:!source.projectId||!source.agentId||input.targetProjectId!==undefined||input.automatic)
         throw new DomainError('invalid_message_source',422,'Primary inquiries require explicit targetProjectId (null when unbound); ordinary inquiries use their source Project');
       if(primary){
-        if(!options.boundInvocationId||!runtime||input.automatic&&input.targetConversationId!==undefined)throw new DomainError('forbidden',403,'Primary inquiries require a current bound invocation, and automatic inquiries require a fresh target chat');
+        if(!options.boundInvocationId||!runtime)throw new DomainError('forbidden',403,'Primary inquiries require a current bound invocation');
         await coordination.verify({agentId:source.agentId,conversationId:sourceId,invocationId:options.boundInvocationId,humanEventId:runtime.humanEventId,assertActive:validate},true);
       }
       const config=await loadConfig();validate();
@@ -2318,13 +2542,17 @@ export function createSessionManager(
       const automaticPrior=()=>{
         const existing=humanEventId===undefined?undefined:messages.findAutomatic(sourceId,humanEventId);
         if(existing&&!input.automatic)throw new DomainError('automatic_inquiry_exists',409,'This human request already has an automatic inquiry');
-        return existing?manager.getAgentMessage(existing.id):undefined;
+        return existing?manager.getAgentMessage(existing.id,source.agentId):undefined;
       };
+      const targetProject=primary?input.targetProjectId??'':source.projectId;
       if(primary&&input.targetConversationId)assertPrimaryMessageTarget(sourceId,input.targetConversationId);
+      let target=input.targetConversationId?chat(input.targetConversationId):undefined;
+      if(target?.purpose==='mandala-main')throw new DomainError('primary_conversation',422,'Primary chat cannot execute messages');
+      if(target&&(target.projectId!==targetProject||target.agentId!==input.targetAgentId))throw new DomainError('forbidden',403,'Target unavailable');
+      if(primary&&target)assertPrimaryInquiryScope(config,source,target.agentId,target.projectId);
       const existing=automaticPrior();
       if(existing)return existing;
-      const targetProject=primary?input.targetProjectId??'':source.projectId;
-      if(primary)assertPrimaryInquiryScope(config,source,input.targetAgentId,targetProject);
+      if(primary&&!target)assertPrimaryInquiryScope(config,source,input.targetAgentId,targetProject);
       const {agent,project,workspace,executionLocation}=conversationContext(config,{projectId:targetProject,agentId:input.targetAgentId},'');
       if(input.automatic&&!isRoutingSpecialist(config,agent))
         throw new DomainError('specialist_unavailable',422,'Specialist unavailable');
@@ -2334,16 +2562,13 @@ export function createSessionManager(
       }
       const key=input.automatic?`automatic-inquiry:${humanEventId}`:options.commandKey;
       if(!input.automatic&&key.startsWith('automatic-inquiry:'))throw new DomainError('invalid_message',422,'Reserved Agent message key');
-      const prior=messages.prior(sourceId,key,input);if(prior)return prior;
+      const prior=messages.prior(sourceId,key,input);if(prior)return primary?manager.getAgentMessage(prior.id,source.agentId):prior;
       const previousOrigin=runtime?.queuedInputId?messages.metadata(runtime.queuedInputId):undefined;
       const events=store.listEvents(sourceId,0);
       const event=humanEventId!==undefined ? events.find(e=>e.id===humanEventId&&e.kind==='user')
         : previousOrigin?.direction==='reply' ? events.find(e=>e.id===previousOrigin.sourceRequestEventId)
         : events.filter(e=>e.kind==='user'&&(!runtime?.runId||(e.data as {runId?:string}).runId===runtime.runId)).at(-1);
       if(!event)throw new DomainError('message_source_missing',422,'Submitted source request required');
-      let target=input.targetConversationId?chat(input.targetConversationId):undefined;
-      if(target?.purpose==='mandala-main')throw new DomainError('primary_conversation',422,'Primary chat cannot execute messages');
-      if(target&&(target.projectId!==project.id||target.agentId!==agent.id))throw new DomainError('forbidden',403,'Target unavailable');
       if(!primary)conversationContext(config,{projectId:source.projectId,agentId:source.agentId},'');
       if(!target&&!enabledRuntimes(config).includes(agent.defaultCli))throw new Error('Runtime disabled');
       const location=primary
@@ -2356,7 +2581,7 @@ export function createSessionManager(
           throw new DomainError('automatic_inquiry_exists',409,'This human request already has an inquiry');
         if(primary&&!input.automatic){
           const existing=messages.reusePrimaryInquiry(sourceId,origin,input,key);
-          if(existing)return {message:existing,acceptedNew:false};
+          if(existing)return {message:manager.getAgentMessage(existing.id,source.agentId),acceptedNew:false};
         }
         target??=store.createConversation({...(agent.systemRole==="mandala"?{purpose:"mandala-background" as const,...(!project.id?{cwd:agent.managedWorkspace}:{})}:{}),projectId:project.id,agentId:agent.id,...agentRunDefaults(agent),...location});
         const accepted=messages.create(sourceId,target.id,input,origin,key);
@@ -2368,7 +2593,11 @@ export function createSessionManager(
     getAgentMessage(id,agentId){
       const message=messages.get(id),source=chat(message.sourceConversationId),target=chat(message.targetConversationId);
       if(agentId&&agentId!==source.agentId&&agentId!==target.agentId||!mayDeliverInquiry(source.id,target.id))throw new DomainError('forbidden',403,'Message unavailable');
-      authorizeConversationRead(agentId===target.agentId?target.id:source.id,true);return message;
+      const reader=agentId===target.agentId?target:source;
+      const boundary=reader.id===source.id?mandalaContextBoundary(store,source.id):0;
+      // New inquiries created in the rebuilt native context do not inherit earlier revoked material.
+      authorizeConversationRead(reader.id,true,(message.sourceRequestEventId??0)>boundary?boundary:0);
+      return message;
     },
     async retryAgentMessage(id,attemptId){
       if(typeof attemptId!=='string'||!/^[a-f0-9-]{36}$/.test(attemptId))throw new DomainError('invalid_message',422,'Invalid inquiry attempt');
@@ -2580,10 +2809,15 @@ export function createSessionManager(
       if(name.startsWith('mandala_')){
         const source={agentId:bound.agentId,conversationId:bound.conversationId,invocationId:bound.invocationId,humanEventId:runtime.humanEventId,assertActive:()=>assertActive()};
         const assertActive=()=>{if(tools.get(token)!==bound||live.get(bound.conversationId)!==runtime||runtime.runId!==bound.invocationId||!runtime.invocation||runtime.stopRequested||runtime.controller.signal.aborted)throw new DomainError('forbidden',403,'Expired tool binding');};
-        bindProjectMembership(await coordination.verify(source));assertActive();
-        const fields:Record<string,string[]>={mandala_directory:['query','projectId'],mandala_discover_capabilities:['runtimes','directories','query','limit'],mandala_discover_work:['runtimes','includePaths','excludePaths','limit'],mandala_planning_guide:[],mandala_goals:[],mandala_receipts:['taskId'],mandala_create:['goal','criteria','projectId'],mandala_takeover:['taskId','expectedRevision','criteria'],mandala_request:['taskId','expectedRevision','text','blocked'],mandala_configure:['change','mode'],mandala_temporary:['templateAgentId','name','projectId'],mandala_delegate:['taskId','targetAgentId','projectId','request','criteria']};
+        const handoff=name==='mandala_reassign'||name==='mandala_withdraw';
+        bindProjectMembership(await coordination.verify(source,handoff));assertActive();
+        const fields:Record<string,string[]>={mandala_directory:['query','projectId'],mandala_discover_capabilities:['runtimes','directories','query','limit'],mandala_discover_work:['runtimes','includePaths','excludePaths','limit'],mandala_planning_guide:[],mandala_goals:[],mandala_receipts:['taskId'],mandala_create:['goal','criteria','projectId'],mandala_takeover:['taskId','expectedRevision','criteria'],mandala_request:['taskId','expectedRevision','text','blocked'],mandala_configure:['change','mode'],mandala_temporary:['templateAgentId','name','projectId'],mandala_delegate:['taskId','targetAgentId','projectId','request','criteria'],mandala_reassign:['messageId','executionId','targetAgentId','projectId','correction'],mandala_withdraw:['messageId','executionId']};
         if(!fields[name]||!args||Array.isArray(args)||Object.keys(args).some(k=>!fields[name].includes(k)))throw new DomainError('invalid_tool_arguments',422,'Unknown coordination argument');
         if(Object.hasOwn(args,'criteria'))args={...args,criteria:boundTaskCriteria(args.criteria)};
+        if(handoff){
+          if(chat(bound.conversationId).purpose!=='mandala-main')throw new DomainError('forbidden',403,'Use the primary coordinator conversation');
+          return handoffs.request({conversationId:source.conversationId,eventId:source.humanEventId!,invocationId:source.invocationId},name==='mandala_reassign'?'reassign':'withdraw',args,commandKey);
+        }
         if(name==='mandala_planning_guide')return mandalaPlanningSkill;
         if(name==='mandala_discover_work'||name==='mandala_discover_capabilities'){
           if(chat(bound.conversationId).purpose!=='mandala-main')throw new DomainError('forbidden',403,'Work discovery requires the primary coordinator chat');
@@ -3064,7 +3298,7 @@ export function createSessionManager(
     hasActiveWork() {
       const db = store.database;
       return !!(branching.size || queuePumps.size || queueStarts.size || questionRepliesInFlight.size || backgroundSends.size || initializations.size ||
-        continuity.hasActiveWork() || progressMonitor.hasActiveWork() || skillLearning?.hasActiveWork() ||
+        handoffs.hasActiveWork() || continuity.hasActiveWork() || progressMonitor.hasActiveWork() || skillLearning?.hasActiveWork() ||
         fileMaintenance.hasActiveWork() || knowledgeBase.hasActiveWork() || codeGraph.hasActiveWork() ||
         [...live.values()].some(runtime => runtime.preparing || runtime.invocation || runtime.stopping || runtime.approvals.size) ||
         db.prepare("SELECT 1 FROM task_runs WHERE state IN ('queued','starting','running','approval') LIMIT 1").get() ||
@@ -3110,7 +3344,7 @@ export function createSessionManager(
     },
     close() {
       if(closing)return closing;
-      closed = true;releaseSkillAuthority();clearInterval(progressTimer);progressMonitor.close();
+      closed = true;releaseSkillAuthority();clearInterval(handoffTimer);clearInterval(progressTimer);progressMonitor.close();
       for(const {timer} of backgroundSends.values())clearTimeout(timer);
       backgroundSends.clear();
       // Abort callbacks may remove live entries synchronously; retain the writers first.
@@ -3151,7 +3385,7 @@ export function createSessionManager(
       remoteExecutions.clear();
       queueRemoteAdmission.clear();
       // Failed factories report through their send; still await their cancellation/cleanup.
-      closing=Promise.allSettled([codeGraph.close(),knowledgeBase.close(),fileMaintenance.close(),...stops,continuity.close(),...queuePumps,
+      closing=Promise.allSettled([codeGraph.close(),knowledgeBase.close(),fileMaintenance.close(),...stops,handoffs.settle(),continuity.close(),...queuePumps,
         ...[...questionRepliesInFlight.values()].map(({delivery})=>delivery.catch(()=>{})),
         ...[...initializations].map(p=>p.catch(()=>{}))]).then(results=>{const failure=results.find(r=>r.status==='rejected');if(failure?.status==='rejected')throw failure.reason;});
       return closing;
@@ -3173,9 +3407,11 @@ export function createSessionManager(
   manager.callBoundTool=async(token,name,args,commandKey)=>{
     const bound=tools.get(token),runtime=bound&&live.get(bound.conversationId);
     if(!bound||!runtime)return invoke(token,name,args,commandKey);
-    const inquiry=name==='message_ask'&&runtime.humanEventId!=null&&store.getConversation(bound.conversationId)?.purpose==='mandala-main';
-    if(!inquiry&&!hasOperationOutcome(name))return invoke(token,name,args,commandKey);
-    const sourceEventId=runtime.humanEventId??null,scopedFeedback=inquiry||name==='mandala_create'||name==='mandala_delegate';
+    const humanPrimary=runtime.humanEventId!=null&&store.getConversation(bound.conversationId)?.purpose==='mandala-main';
+    const inquiry=humanPrimary&&name==='message_ask',handoff=humanPrimary&&(name==='mandala_reassign'||name==='mandala_withdraw');
+    const lifecycleCard=inquiry||handoff;
+    if(!lifecycleCard&&!hasOperationOutcome(name))return invoke(token,name,args,commandKey);
+    const sourceEventId=runtime.humanEventId??null,scopedFeedback=lifecycleCard||name==='mandala_create'||name==='mandala_delegate';
     const id=scopedFeedback?JSON.stringify([name,bound.invocationId,sourceEventId,commandKey]):name+':'+commandKey;
     const payloadProof=()=>{
       try{return createHash('sha256').update(JSON.stringify(args)).digest('hex');}
@@ -3185,7 +3421,7 @@ export function createSessionManager(
       // Read and append synchronously after the awaited command settles. Another
       // same-key invocation may have recorded a receipt while this one awaited.
       const prior=store.listEvents(bound.conversationId,0).map(event=>(event.data as {operationResult?:OperationResult}).operationResult).reverse().find(result=>result?.id===id&&(!scopedFeedback||(result.invocationId===bound.invocationId&&result.sourceEventId===sourceEventId)));
-      if(prior?.state==='succeeded'||(inquiry&&state==='succeeded'&&!prior))return;
+      if(prior?.state==='succeeded'||(lifecycleCard&&state==='succeeded'&&!prior))return;
       if(scopedFeedback&&prior?.state==='unknown'){
         const original=uncertainPayloads.get(bound)?.get(id);
         if(state!=='succeeded'||!original||original!==payloadProof())return;
@@ -3201,11 +3437,11 @@ export function createSessionManager(
         }
       }else if(scopedFeedback&&state==='succeeded')uncertainPayloads.get(bound)?.delete(id);
     };
-    // Accepted inquiries already have their own lifecycle cards. Only record an
-    // inquiry revision on success if it clears a previously shown failure.
-    const inquiryOutcome:NonNullable<ReturnType<typeof projectOperationOutcome>>={kind:'task',name:'',facts:{}};
+    // An accepted collaboration already has a lifecycle card. A successful
+    // attempt only needs a generic revision to clear an earlier failure.
+    const attemptOutcome:NonNullable<ReturnType<typeof projectOperationOutcome>>={kind:'task',name:'',facts:{}};
     try{
-      const result=await invoke(token,name,args,commandKey),outcome=inquiry?inquiryOutcome:projectOperationOutcome(name,args,result);
+      const result=await invoke(token,name,args,commandKey),outcome=lifecycleCard?attemptOutcome:projectOperationOutcome(name,args,result);
       if(outcome){
         if(name==='task_start'&&!scheduler.didDispatch(result as Run))outcome.facts.unchanged='true';
         record(outcome,'succeeded');
@@ -3213,15 +3449,15 @@ export function createSessionManager(
       return result;
     }catch(error){
       const active=tools.get(token)===bound&&live.get(bound.conversationId)===runtime&&runtime.runId===bound.invocationId&&!!runtime.invocation&&!runtime.stopRequested&&!runtime.controller.signal.aborted;
-      if(inquiry){
+      if(lifecycleCard){
         if(!active)throw error;
         // A retry/conflict after durable acceptance must not contradict its
         // existing card. Inspect only presence within this origin and key.
-        const accepted=messages.hasKey(bound.conversationId,commandKey)||
-          sourceEventId!==null&&!!messages.findAutomatic(bound.conversationId,sourceEventId);
+        const accepted=handoff?handoffs.hasKey(bound.conversationId,sourceEventId!,commandKey):
+          messages.hasKey(bound.conversationId,commandKey)||sourceEventId!==null&&!!messages.findAutomatic(bound.conversationId,sourceEventId);
         if(accepted)throw error;
       }
-      if(!(error instanceof DomainError&&error.status===403)||active){const outcome=inquiry?inquiryOutcome:projectOperationOutcome(name,{},null);if(outcome)record(outcome,error instanceof DomainError&&[400,403,404,409,422].includes(error.status)?'failed':'unknown',error instanceof DomainError?error.code:'result_unconfirmed');}
+      if(!(error instanceof DomainError&&error.status===403)||active){const outcome=lifecycleCard?attemptOutcome:projectOperationOutcome(name,{},null);if(outcome)record(outcome,error instanceof DomainError&&[400,403,404,409,422].includes(error.status)?'failed':'unknown',error instanceof DomainError?error.code:'result_unconfirmed');}
       throw error;
     }
   };

@@ -141,7 +141,7 @@ if (process.argv.includes("--chat")) {
   createInterface({ input: process.stdin }).on("line", (line) => {
     const r = JSON.parse(line);
     if (!r.method) {
-      if(active==='activity-flow')return;
+      if(active?.split("\n",1)[0]==='activity-flow')return;
       if ((active === "native-question" || active === "native-question-nonblocking")) {
         if (r.id !== 64 || typeof r.result?.answers?.preview?.answers?.[0] !== "string") { complete("failed"); return; }
         send({method:"item/agentMessage/delta",params:{threadId:activeThread,turnId:activeTurn,itemId:"question-answer",delta:"Question answered: "+r.result.answers.preview.answers[0]}});
@@ -178,6 +178,8 @@ if (process.argv.includes("--chat")) {
     if (r.method !== "turn/start") return;
     active = r.params.input[0].text;
     const text = active;
+    // The host can append memory context after the user's scenario name.
+    const scenario = text.split("\n",1)[0];
     setTimeout(() => {
       send({
         method: "turn/started",
@@ -227,7 +229,7 @@ if (process.argv.includes("--chat")) {
           },
         });
       else {
-        if(text==='activity-flow')return;
+        if(scenario==='activity-flow')return;
         if (text === "placeholder-progress") {
           const emitItem = item => send({method:"item/completed",params:{threadId:activeThread,turnId:activeTurn,item}});
           for (let index = 0; index < 7; index++) {
@@ -249,7 +251,7 @@ if (process.argv.includes("--chat")) {
           complete("completed");
           return;
         }
-        if (text === "observed-flow") {
+        if (scenario === "observed-flow") {
           const emitItem = (method, item) => send({ method, params: { threadId: activeThread, turnId: activeTurn, item } });
           emitItem("item/started", { id: "progress", type: "agentMessage", phase: "commentary", text: "" });
           send({ method: "item/agentMessage/delta", params: { threadId: activeThread, turnId: activeTurn, itemId: "progress", delta: "Checking both resources" } });

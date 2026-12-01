@@ -1,12 +1,5 @@
 import { expect, test } from '@playwright/test';
-
-const setExecutionDetails=async(page:import('@playwright/test').Page,enabled:boolean)=>{
-  await page.locator('.mandala-header-identity button').click();
-  await expect(page).toHaveURL(/\/settings\/mandala$/);
-  const toggle=page.getByRole('switch',{name:'显示执行详情',exact:true});
-  if(await toggle.isChecked()!==enabled){await toggle.setChecked(enabled);await expect(page.locator('.mandala-settings-page .settings-autosave')).toHaveText('已保存');}
-  await page.goBack();
-};
+import {setExecutionDetails} from '../e2e/helpers/mandala-settings';
 
 test('waiting gives way to live text and stops without leaving a pending reply', async ({ page, request }, info) => {
   const { conversation } = await (await request.get('/api/mandala')).json();

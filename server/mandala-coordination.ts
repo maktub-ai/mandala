@@ -10,6 +10,7 @@ import {isHumanInput,type Criterion,type Task} from '../shared/tasks';
 import type {MandalaOwnership,ManagedChange,ManagementProposal} from '../shared/mandala-coordination';
 import {DomainError} from '../shared/workspace-contracts';
 import {workspacePrincipal} from './workspace-identity';
+import {mandalaContextBoundary} from './mandala';
 // This source is constructed by SessionManager from its current live invocation, never from tool arguments.
 export type CoordinationSource={agentId:string;conversationId:string;invocationId:string;humanEventId?:number;assertActive?:()=>void};
 const fail=(code:string,status=403):never=>{throw new DomainError(code,status,code);};
@@ -49,20 +50,27 @@ export function createMandalaCoordination({home,store,tasks}:{home:string;store:
  };
  const decisions=new Map<string,Promise<ManagementProposal>>();
  const proposal=(id:string):ManagementProposal=>{const r=db.prepare('SELECT data FROM mandala_management WHERE id=?').get(id);return r?JSON.parse(r.data as string):fail('proposal_not_found',404);};
- return {
-  ownership,list,verify,requireOwned,
-  delegatedChats(sourceId:string,filter:{taskId:string}|{conversationId:string}){
-   const byTask='taskId' in filter;
-   // A task's origin can be edited and start keys are shared across entry points.
-   // A regular assignment needs both the creator's receipt and its actual start of this dedicated Run.
-   return db.prepare(`SELECT r.id AS runId,e.conversation_id AS targetConversationId,e.agent_id AS targetAgentId,e.project_id AS targetProjectId
-    FROM task_runs r JOIN task_executions e ON e.id=r.execution_id JOIN work_tasks t ON t.id=r.task_id
+ const delegatedSource=()=>{
+   // A replacement can have a different assignee from the original Task. Its durable handoff
+   // identifies the exact new execution and the human event that authorized it.
+   const replacement=db.prepare("SELECT 1 FROM sqlite_master WHERE name='collaboration_handoffs'").get()?
+    `OR EXISTS(SELECT 1 FROM collaboration_handoffs h JOIN events u ON u.id=h.source_event_id AND u.conversationId=h.source_conversation_id
+      WHERE h.source_conversation_id=$source AND h.origin_kind='execution' AND h.replacement_id=e.id AND h.stage='transferred'
+       AND u.superseded=0 AND u.id>$boundary)`:'';
+   return `FROM task_runs r JOIN task_executions e ON e.id=r.execution_id JOIN work_tasks t ON t.id=r.task_id
     JOIN conversations c ON c.id=e.conversation_id JOIN conversations source ON source.id=$source
     LEFT JOIN mandala_ownership o ON o.task_id=t.id
-    WHERE ${byTask?'r.task_id':'e.conversation_id'}=$id AND json_extract(c.data,'$.archivedAt') IS NULL
+    WHERE json_extract(c.data,'$.archivedAt') IS NULL
      AND json_extract(r.routing,'$.executionConversationId')=e.conversation_id AND e.superseded_by_execution_id IS NULL
      AND ((json_extract(o.data,'$.conversationId')=$source AND json_extract(r.continuation,'$.conversationId')=$source
-        AND e.created_by_agent_id=json_extract(o.data,'$.agentId'))
+        AND e.created_by_agent_id=json_extract(o.data,'$.agentId') AND instr(e.command_key,'mandala-start:'||$source||':')=1
+        AND ($boundary=0 OR (SELECT CASE WHEN a.superseded=0 THEN coalesce(json_extract(a.data,'$.operationResult.sourceEventId'),a.id) END
+          FROM events a WHERE a.conversationId=$source AND a.kind='metadata'
+           AND json_extract(a.data,'$.operationResult.command')='mandala_delegate' AND json_extract(a.data,'$.operationResult.state')='succeeded'
+           AND json_extract(a.data,'$.operationResult.path')='/tasks/'||t.id AND json_extract(a.data,'$.operationResult.id')=
+            json_array('mandala_delegate',json_extract(a.data,'$.operationResult.invocationId'),json_extract(a.data,'$.operationResult.sourceEventId'),
+             substr(e.command_key,length('mandala-start:'||$source||':')+1))
+          ORDER BY a.id LIMIT 1)>$boundary))
       OR (t.origin_conversation_id=$source AND t.creator_agent_id=json_extract(source.data,'$.agentId')
         AND e.agent_id=t.assignee_agent_id AND e.project_id IS t.project_id AND json_extract(r.routing,'$.mode')='dedicated'
         AND EXISTS(SELECT 1 FROM events a WHERE a.conversationId=$source AND a.kind='metadata' AND a.superseded=0
@@ -71,8 +79,39 @@ export function createMandalaCoordination({home,store,tasks}:{home:string;store:
         AND EXISTS(SELECT 1 FROM events a JOIN task_command_dedup d ON d.task_id=t.id AND d.run_id=r.id AND d.command_key=e.command_key
          WHERE a.conversationId=$source AND a.kind='metadata' AND a.superseded=0 AND json_extract(a.data,'$.operationResult.command')='task_start'
           AND json_extract(a.data,'$.operationResult.state')='succeeded' AND json_extract(a.data,'$.operationResult.facts.unchanged') IS NOT 'true'
-          AND json_extract(a.data,'$.operationResult.id')='task_start:'||d.command_key AND json_extract(a.data,'$.operationResult.path')='/tasks/'||t.id)))`)
-    .all({$source:sourceId,$id:byTask?filter.taskId:filter.conversationId}) as {runId:string;targetConversationId:string;targetAgentId:string;targetProjectId:string|null}[];
+          AND coalesce(json_extract(a.data,'$.operationResult.sourceEventId'),a.id)>$boundary
+          AND json_extract(a.data,'$.operationResult.id')='task_start:'||d.command_key AND json_extract(a.data,'$.operationResult.path')='/tasks/'||t.id))
+      ${replacement})`;
+ };
+ const address='e.conversation_id AS targetConversationId,e.agent_id AS targetAgentId,e.project_id AS targetProjectId';
+ const readableFrom=(sourceId:string)=>{
+  const reader={...root,agentId:store.getConversation(sourceId)?.agentId};
+  return ({runId}:{runId:string})=>{
+   try{tasks.getRunControl(reader,runId);return true;}
+   catch(error){if(error instanceof DomainError&&error.status===403)return false;throw error;}
+  };
+ };
+ return {
+  ownership,list,verify,requireOwned,
+  delegatedChats(sourceId:string,filter:{taskId:string}|{conversationId:string}){
+   const byTask='taskId' in filter;
+   const rows=db.prepare(`SELECT r.id AS runId,e.id AS executionId,${address} ${delegatedSource()} AND ${byTask?'r.task_id':'e.conversation_id'}=$id`)
+    .all({$source:sourceId,$boundary:mandalaContextBoundary(store,sourceId),$id:byTask?filter.taskId:filter.conversationId}) as {runId:string;executionId:string;targetConversationId:string;targetAgentId:string;targetProjectId:string|null}[];
+   return rows.filter(readableFrom(sourceId));
+  },
+  recentCollaborations(sourceId:string,boundary:number,limit:number){
+   const rows=db.prepare(`SELECT r.id AS runId,e.id AS executionId,t.id AS taskId,${address},substr(e.request,1,400) AS topic,
+     r.state,r.created_at AS createdAt,t.waiting_reason AS waitingReason,
+     (SELECT x.id FROM task_receipts x WHERE x.source_run_id=r.id AND x.destination_conversation_id=$source AND x.delivery_state<>'parked') AS receiptId,
+     CASE WHEN t.state='waiting' THEN (SELECT substr(json_extract(a.data,'$.mandalaRequest.text'),1,400) FROM events a
+       WHERE a.conversationId=$source AND a.id>$boundary AND a.superseded=0 AND a.kind='metadata'
+        AND json_extract(a.data,'$.mandalaRequest.taskId')=t.id AND json_extract(a.data,'$.mandalaRequestRevision')=t.revision
+       ORDER BY a.id DESC LIMIT 1) END AS openItem
+     ${delegatedSource()} AND t.state<>'cancelled' AND r.id=(SELECT latest.id FROM task_runs latest
+      WHERE latest.execution_id=e.id ORDER BY latest.attempt DESC LIMIT 1) ORDER BY r.rowid DESC LIMIT $limit`)
+    .all({$source:sourceId,$boundary:boundary,$limit:limit}) as {runId:string;executionId:string;taskId:string;targetConversationId:string;
+      targetAgentId:string;targetProjectId:string|null;topic:string;state:string;createdAt:string;waitingReason:string|null;openItem:string|null;receiptId:string|null}[];
+   return rows.filter(readableFrom(sourceId));
   },
   managedTaskIds():Set<string>{return new Set(list().map(item=>item.taskId));},
   pauseDelivery(id:string){db.prepare('INSERT OR IGNORE INTO mandala_delivery_pause VALUES (?)').run(id);},

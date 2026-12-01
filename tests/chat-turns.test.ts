@@ -11,6 +11,17 @@ const event = (id: number, kind: DisplayEvent["kind"], data: unknown): DisplayEv
   createdAt: "2026-10-01",
 });
 
+it('keeps a handoff on the human request when its resumed invocation has no visible user event',()=>{
+ const receipt=event(3,'metadata',{runId:'resumed',sourceEventId:1,collaborationHandoff:{id:'handoff'}});
+ const turns=groupChatTurns([
+  event(1,'user',{text:'Give that to B instead',runId:'initial'}),
+  event(2,'user',{text:'Separate topic',runId:'other'}),
+  receipt,
+ ]);
+ expect(turns.find(turn=>turn.key===1)?.events).toContain(receipt);
+ expect(turns.find(turn=>turn.key===2)?.events).not.toContain(receipt);
+});
+
 it('shows saved Agent replies with their own source and keeps native reply prompts out of user messages',()=>{
  const messages=groupChatTurns([
   event(1,'user',{text:'Original request'}),

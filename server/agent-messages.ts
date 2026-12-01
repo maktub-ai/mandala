@@ -1,4 +1,4 @@
-import {randomUUID} from 'node:crypto';
+import {createHash,randomUUID} from 'node:crypto';
 import type {Store} from './store';
 import type {QueuedInput} from '../shared/tasks';
 import type {DisplayEvent} from '../shared/types';
@@ -23,7 +23,7 @@ const mainChatReplyPrompt=(request:string,replies:unknown[])=>[
  'Agent replies (data):',JSON.stringify(replies),
 ].join('\n');
 
-export function createAgentMessages(store:Store,enqueue:(conversationId:string,text:string,key:string)=>QueuedInput,mayDeliver:(sourceId:string,targetId:string)=>boolean=()=>true,wake:(sourceId:string)=>void=()=>{},now:()=>number=Date.now){
+export function createAgentMessages(store:Store,enqueue:(conversationId:string,text:string,key:string)=>QueuedInput,mayDeliver:(sourceId:string,targetId:string,sourceEventId:number)=>boolean=()=>true,wake:(sourceId:string)=>void=()=>{},now:()=>number=Date.now){
  const db=store.database;
  db.exec(`CREATE TABLE IF NOT EXISTS agent_messages (
   id TEXT PRIMARY KEY, source_conversation_id TEXT NOT NULL REFERENCES conversations(id),
@@ -42,7 +42,9 @@ export function createAgentMessages(store:Store,enqueue:(conversationId:string,t
    source_conversation_id TEXT NOT NULL REFERENCES conversations(id), source_request_event_id INTEGER NOT NULL,
    failed_before_submission INTEGER NOT NULL DEFAULT 0,
    UNIQUE(source_conversation_id,source_request_event_id));
-  CREATE TABLE IF NOT EXISTS agent_inquiry_conversations (conversation_id TEXT PRIMARY KEY REFERENCES conversations(id));`);
+  CREATE TABLE IF NOT EXISTS agent_inquiry_conversations (conversation_id TEXT PRIMARY KEY REFERENCES conversations(id));
+  CREATE TABLE IF NOT EXISTS agent_message_follow_ups (message_id TEXT PRIMARY KEY REFERENCES agent_messages(id) ON DELETE CASCADE);
+  CREATE TABLE IF NOT EXISTS agent_message_withdrawals (message_id TEXT PRIMARY KEY REFERENCES agent_messages(id) ON DELETE CASCADE);`);
  // A main-chat continuation may carry several replies; every row in it points at the primary row's input.
  db.exec(`CREATE TABLE IF NOT EXISTS agent_message_replies (
   message_id TEXT PRIMARY KEY REFERENCES agent_messages(id) ON DELETE CASCADE,
@@ -64,18 +66,28 @@ export function createAgentMessages(store:Store,enqueue:(conversationId:string,t
   return source?{data:JSON.parse(source.data as string) as {text?:string;queuedInputId?:string}}:undefined;
  };
  const automatic=(id:string)=>db.prepare('SELECT failed_before_submission FROM automatic_agent_inquiries WHERE message_id=?').get(id);
+ const withdrawn=(id:string)=>Boolean(db.prepare('SELECT 1 FROM agent_message_withdrawals WHERE message_id=?').get(id));
+ db.exec(`CREATE TABLE IF NOT EXISTS agent_message_withdrawal_inputs(
+   message_id TEXT NOT NULL REFERENCES agent_messages(id) ON DELETE CASCADE,
+   input_id TEXT NOT NULL, PRIMARY KEY(message_id,input_id));
+   CREATE INDEX IF NOT EXISTS agent_message_withdrawn_input ON agent_message_withdrawal_inputs(input_id);`);
+ const isWithdrawnInput=(id:string)=>!!db.prepare('SELECT 1 FROM agent_message_withdrawal_inputs WHERE input_id=? LIMIT 1').get(id);
+ const queueTable=Boolean(db.prepare("SELECT 1 FROM sqlite_master WHERE name='task_user_inputs'").get());
  const submission=(r:ReturnType<typeof row>):Pick<AgentMessage,'submissionState'|'retryAttemptId'>=>{
   const routing=automatic(r.id as string);
   if(!routing)return {};
   if(db.prepare('SELECT 1 FROM task_input_invocations WHERE input_id=? AND native_turn_id IS NOT NULL').get(r.request_input_id as string)||
      ['running','succeeded'].includes(r.state as string))return {submissionState:'submitted'};
-  if(routing.failed_before_submission===1)return {submissionState:'not_submitted',retryAttemptId:r.request_input_id as string};
+  if(routing.failed_before_submission===1)return {submissionState:'not_submitted',...(!withdrawn(r.id as string)?{retryAttemptId:r.request_input_id as string}:{})};
   const submittedClaim=db.prepare("SELECT 1 FROM task_directory_claims WHERE kind='input' AND owner_id=? AND submitted=1").get(r.request_input_id as string);
   return {submissionState:r.state==='queued'&&!submittedClaim?'not_submitted':'unknown'};
  };
- const decode=(r:ReturnType<typeof row>):AgentMessage=>({...submission(r),id:r.id as string,sourceConversationId:r.source_conversation_id as string,targetConversationId:r.target_conversation_id as string,sourceRequestEventId:Number(r.source_request_event_id),sourceAgentId:store.getConversation(r.source_conversation_id as string)?.agentId,targetAgentId:store.getConversation(r.target_conversation_id as string)?.agentId,createdAt:r.created_at as string,text:r.text as string,policy:r.policy as AgentMessage['policy'],state:r.state as AgentMessage['state'],reply:r.reply as string|null,replyState:r.reply_state as AgentMessage['replyState']});
+ const decode=(r:ReturnType<typeof row>):AgentMessage=>({...submission(r),
+  ...(db.prepare('SELECT 1 FROM agent_message_follow_ups WHERE message_id=?').get(r.id as string)?{followUp:true as const}:{}),
+  id:r.id as string,sourceConversationId:r.source_conversation_id as string,targetConversationId:r.target_conversation_id as string,sourceRequestEventId:Number(r.source_request_event_id),sourceAgentId:store.getConversation(r.source_conversation_id as string)?.agentId,targetAgentId:store.getConversation(r.target_conversation_id as string)?.agentId,createdAt:r.created_at as string,text:r.text as string,policy:r.policy as AgentMessage['policy'],state:r.state as AgentMessage['state'],reply:r.reply as string|null,replyState:r.reply_state as AgentMessage['replyState']});
  const emit=(r:ReturnType<typeof row>,direction:'request'|'reply'|'sent')=>{
   const message=decode(r),id=direction==='request'?message.targetConversationId:message.sourceConversationId;
+  if(direction!=='request'&&message.reply&&!deliveryAllowed(r))message.reply=null;
   store.appendEvent(id,'metadata',{agentMessage:{...message,direction,autoResumeAllowed:Boolean(r.auto_resume_allowed)}});
  };
  const batchRows=(inputId:string)=>db.prepare('SELECT m.* FROM agent_message_replies b JOIN agent_messages m ON m.id=b.message_id WHERE b.batch_input_id=? ORDER BY m.rowid').all(inputId);
@@ -92,10 +104,20 @@ export function createAgentMessages(store:Store,enqueue:(conversationId:string,t
   return batch.length?batch:[r];
  };
  const pendingChildren=(conversationId:string,eventId:number)=>Boolean(db.prepare("SELECT id FROM agent_messages WHERE source_conversation_id=? AND source_request_event_id=? AND auto_resume_allowed=1 AND reply_state IN ('pending','queued') LIMIT 1").get(conversationId,eventId));
- const deliveryAllowed=(r:ReturnType<typeof row>)=>mayDeliver(r.source_conversation_id as string,r.target_conversation_id as string);
+ const deliveryAllowed=(r:ReturnType<typeof row>)=>mayDeliver(r.source_conversation_id as string,r.target_conversation_id as string,Number(r.source_request_event_id));
  const parkRevokedReply=(r:ReturnType<typeof row>)=>{
-  cancelReply(r);
-  db.prepare("UPDATE agent_messages SET state='failed',reply=NULL,reply_state='parked',auto_resume_allowed=0 WHERE id=?").run(r.id as string);
+  const id=r.id as string,sourceId=r.source_conversation_id as string;
+  const inputId=(r.reply_input_id??db.prepare('SELECT batch_input_id FROM agent_message_replies WHERE message_id=?').get(id)?.batch_input_id) as string|null;
+  db.prepare("UPDATE agent_messages SET state='failed',reply=NULL WHERE id=?").run(id);
+  // The recipient's native transcript keeps its own answer. Retire only the copy projected
+  // to this source and the unsent batch containing it; eligible siblings are recomposed.
+  db.prepare(`UPDATE events SET data=json_set(data,'$.agentMessage.reply',NULL) WHERE conversationId=? AND kind='metadata'
+    AND json_extract(data,'$.agentMessage.id')=? AND json_extract(data,'$.agentMessage.reply') IS NOT NULL`).run(sourceId,id);
+  parkOneReply(row(id));
+  if(inputId&&db.prepare("SELECT 1 FROM task_user_inputs WHERE id=? AND state='cancelled'").get(inputId)){
+   db.prepare("UPDATE task_user_inputs SET text='' WHERE id=?").run(inputId);
+   db.prepare("UPDATE events SET superseded=1 WHERE conversationId=? AND kind='user' AND json_extract(data,'$.queuedInputId')=?").run(sourceId,inputId);
+  }
   emit(row(r.id as string),'sent');
  };
  const finishRequest=(id:string,outcome:'succeeded'|'failed'|'unknown',answer:string):string[]=>{
@@ -115,24 +137,65 @@ export function createAgentMessages(store:Store,enqueue:(conversationId:string,t
    AND NOT EXISTS(SELECT 1 FROM task_directory_claims WHERE kind='input' AND owner_id=? AND submitted=1))`).run(r.reply_input_id as string,r.reply_input_id as string);
   db.prepare("UPDATE agent_messages SET auto_resume_allowed=0,reply_state='parked' WHERE id=? AND reply_state<>'consumed'").run(r.id as string);
  };
+ // A queued main-chat summary can contain independent requests. Retire its unsent text
+ // and let queueReplies recompose just the surviving answers, even when the primary is kept.
+ const parkOneReply=(r:ReturnType<typeof row>)=>{
+  if(r.reply_state==='consumed')return;
+  const id=r.id as string;
+  const inputId=(r.reply_input_id??db.prepare('SELECT batch_input_id FROM agent_message_replies WHERE message_id=?').get(id)?.batch_input_id) as string|null;
+  if(inputId){
+   const cancelled=db.prepare(`UPDATE task_user_inputs SET state='cancelled' WHERE id=? AND state IN ('queued','running')
+     AND NOT EXISTS(SELECT 1 FROM task_input_invocations WHERE input_id=? AND native_turn_id IS NOT NULL)
+     AND NOT EXISTS(SELECT 1 FROM task_native_uncertainty WHERE kind='input' AND claim_id=?)
+     AND NOT EXISTS(SELECT 1 FROM task_directory_claims WHERE kind='input' AND owner_id=? AND submitted=1)`).run(inputId,inputId,inputId,inputId);
+   if(cancelled.changes){
+    const siblings=batchRows(inputId).filter(item=>item.id!==id&&item.auto_resume_allowed===1&&item.reply_state==='queued');
+    db.prepare('UPDATE agent_messages SET reply_input_id=NULL WHERE reply_input_id=?').run(inputId);
+    db.prepare('UPDATE agent_message_replies SET batch_input_id=NULL WHERE batch_input_id=?').run(inputId);
+    for(const sibling of siblings){
+     db.prepare("UPDATE agent_messages SET reply_state='pending' WHERE id=?").run(sibling.id as string);
+     emit(row(sibling.id as string),'reply');
+    }
+   }
+  }
+  const changed=db.prepare("UPDATE agent_messages SET auto_resume_allowed=0,reply_state='parked' WHERE id=? AND (auto_resume_allowed<>0 OR reply_state<>'parked')").run(id);
+  if(changed.changes)emit(row(id),'reply');
+ };
  // Only the originating chat can address a recipient through its still-visible request.
+ const outgoingSource=`FROM agent_messages m JOIN conversations c ON c.id=m.target_conversation_id
+    JOIN events e ON e.id=m.source_request_event_id AND e.conversationId=m.source_conversation_id
+    WHERE m.source_conversation_id=? AND e.id>? AND e.superseded=0 AND json_extract(c.data,'$.archivedAt') IS NULL
+     AND NOT EXISTS(SELECT 1 FROM task_executions t WHERE t.conversation_id=c.id AND t.superseded_by_execution_id IS NOT NULL)`;
+ const currentOutgoing=outgoingSource+' AND NOT EXISTS(SELECT 1 FROM agent_message_withdrawals w WHERE w.message_id=m.id)';
  const outgoingRoutes=(sourceId:string,boundary:number,filter:{conversationId:string}|{eventIds:number[]})=>{
   const byTarget='conversationId' in filter;
   return db.prepare(`SELECT m.source_request_event_id AS sourceEventId,m.id AS messageId,m.target_conversation_id AS targetConversationId,
     json_extract(c.data,'$.agentId') AS targetAgentId,nullif(json_extract(c.data,'$.projectId'),'') AS targetProjectId
-    FROM agent_messages m JOIN conversations c ON c.id=m.target_conversation_id
-    JOIN events e ON e.id=m.source_request_event_id AND e.conversationId=m.source_conversation_id
-    WHERE m.source_conversation_id=? AND e.id>? AND e.superseded=0 AND json_extract(c.data,'$.archivedAt') IS NULL
-     AND NOT EXISTS(SELECT 1 FROM task_executions t WHERE t.conversation_id=c.id AND t.superseded_by_execution_id IS NOT NULL)
-     AND ${byTarget?'c.id=? LIMIT 1':'e.id IN (SELECT value FROM json_each(?)) ORDER BY m.rowid'}`)
+    ${byTarget?currentOutgoing:outgoingSource} AND ${byTarget?'c.id=? ORDER BY m.rowid DESC LIMIT 1':'e.id IN (SELECT value FROM json_each(?)) ORDER BY m.rowid'}`)
    .all(sourceId,boundary,byTarget?filter.conversationId:JSON.stringify(filter.eventIds));
  };
  return {
   get:(id:string)=>decode(row(id)),
+  isWithdrawnInput,
   metadata,
   isDedicated:(id:string)=>Boolean(db.prepare('SELECT conversation_id FROM agent_inquiry_conversations WHERE conversation_id=?').get(id)),
   hasKey:(sourceId:string,key:string)=>Boolean(keyed(sourceId,key)),
   outgoingRoutes,
+  recentCollaborations(sourceId:string,boundary:number,limit:number){
+   // Select distinct conversations first, so a busy thread cannot evict other topics.
+   // Use the same source boundary for the original topic, latest request and latest explicit reply.
+   return db.prepare(`WITH threads AS (
+    SELECT c.id,min(m.rowid) AS first,max(m.rowid) AS latest,max(CASE WHEN m.reply IS NOT NULL THEN m.rowid END) AS answered
+    ${currentOutgoing} GROUP BY c.id ORDER BY latest DESC LIMIT ?)
+    SELECT substr(first.text,1,400) AS topic,m.id AS messageId,
+     substr(m.text,1,400) AS request,m.state,m.created_at AS createdAt,
+     CASE WHEN length(answered.reply)>640 THEN substr(answered.reply,1,280)||'…'||substr(answered.reply,-359) ELSE answered.reply END AS lastReply,
+     c.id AS targetConversationId,json_extract(c.data,'$.agentId') AS targetAgentId,nullif(json_extract(c.data,'$.projectId'),'') AS targetProjectId
+    FROM threads t JOIN conversations c ON c.id=t.id JOIN agent_messages first ON first.rowid=t.first
+    JOIN agent_messages m ON m.rowid=t.latest LEFT JOIN agent_messages answered ON answered.rowid=t.answered ORDER BY t.latest DESC`)
+    .all(sourceId,boundary,limit) as {topic:string;messageId:string;request:string;state:string;createdAt:string;
+      lastReply:string|null;targetConversationId:string;targetAgentId:string;targetProjectId:string|null}[];
+  },
   withOutgoingRoutes(sourceId:string,events:DisplayEvent[],boundary:number):DisplayEvent[]{
    const requests=events.filter(event=>event.kind==='user'&&event.id>boundary).map(event=>event.id);
    if(!requests.length)return events;
@@ -176,14 +239,21 @@ export function createAgentMessages(store:Store,enqueue:(conversationId:string,t
     const id=randomUUID(),queued=enqueue(targetId,input.text.trim(),'message-request:'+id),policy=input.policy??(input.automatic?'notify':'resume');
     db.prepare('INSERT INTO agent_messages VALUES (?,?,?,?,?,?,?,?,NULL,?,?,?,NULL,?,?)').run(id,sourceId,targetId,origin.eventId,origin.invocationId,input.text.trim(),policy,'queued','pending',Number(policy==='resume'),queued.id,key,new Date().toISOString());
     if(input.automatic)db.prepare('INSERT INTO automatic_agent_inquiries(message_id,source_conversation_id,source_request_event_id) VALUES (?,?,?)').run(id,sourceId,origin.eventId);
-    if(!input.targetConversationId)db.prepare('INSERT INTO agent_inquiry_conversations VALUES (?)').run(targetId);
+    if(input.targetConversationId)db.prepare('INSERT INTO agent_message_follow_ups VALUES (?)').run(id);
+    else db.prepare('INSERT INTO agent_inquiry_conversations VALUES (?)').run(targetId);
     const message=row(id);emit(message,'request');store.appendEvent(sourceId,'metadata',{agentMessage:{...decode(message),direction:'sent',autoResumeAllowed:policy==='resume'}});return decode(message);
    });
   },
   eligible(input:QueuedInput){
+   if(isWithdrawnInput(input.id))return false;
+   if(queueTable&&db.prepare("SELECT 1 FROM task_user_inputs WHERE id=? AND state='cancelled'").get(input.id))return false;
    const marker=metadata(input.id);if(!marker)return true;
    const r=row(marker.id),source=sourceRequest(r);
-   const allowed=!!source&&(marker.direction==='request'||r.auto_resume_allowed===1&&r.reply_state==='queued');
+   if(marker.direction==='reply'){
+    const unavailable=replyRows(r).filter(item=>!deliveryAllowed(item));
+    if(unavailable.length){atomic(()=>{for(const item of unavailable)parkRevokedReply(item);});return false;}
+   }
+   const allowed=!!source&&(marker.direction==='request'?!withdrawn(marker.id):r.auto_resume_allowed===1&&r.reply_state==='queued');
    if(!allowed&&marker.direction==='reply')atomic(()=>{for(const item of replyRows(r))cancelReply(item);});return allowed;
   },
   submitting(inputId:string){
@@ -216,7 +286,7 @@ export function createAgentMessages(store:Store,enqueue:(conversationId:string,t
   retry(id:string,attemptId:string){
    return atomic(()=>{
     const r=row(id),message=decode(r);
-    if(!automatic(id)||!sourceRequest(r))throw new DomainError('inquiry_retry_unavailable',409,'Agent inquiry cannot be retried');
+    if(!automatic(id)||withdrawn(id)||!sourceRequest(r))throw new DomainError('inquiry_retry_unavailable',409,'Agent inquiry cannot be retried');
     if(r.request_input_id!==attemptId)return {message,acceptedNew:false};
     if(message.retryAttemptId!==attemptId)throw new DomainError('inquiry_retry_unavailable',409,'Agent inquiry cannot be retried');
     const input=enqueue(message.targetConversationId,message.text,'message-retry:'+attemptId);
@@ -231,8 +301,8 @@ export function createAgentMessages(store:Store,enqueue:(conversationId:string,t
    return atomic(()=>{
     const r=row(marker.id);
     if(marker.direction==='request')return finishRequest(marker.id,outcome,answer);
-    if(r.reply_state==='consumed'||r.reply_state==='parked')return [];
-    const rows=replyRows(r);
+    const rows=replyRows(r).filter(item=>item.reply_state!=='consumed'&&item.reply_state!=='parked');
+    if(!rows.length)return [];
     if(outcome==='unknown'){for(const item of rows)emit(item,'reply');return [];}
     for(const item of rows){
      if(outcome==='succeeded'&&item.auto_resume_allowed===1)db.prepare("UPDATE agent_messages SET reply_state='consumed' WHERE id=?").run(item.id as string);
@@ -274,7 +344,8 @@ export function createAgentMessages(store:Store,enqueue:(conversationId:string,t
      const remaining=oldest+REPLY_BATCH_WAIT_MS-now();
      if(inFlight&&remaining>0){recheck=Math.min(recheck,remaining);continue;}
      const primary=rows[0]!,source=sourceRequest(primary)!;
-     const queued=enqueue(sourceId,mainChatReplyPrompt(source.data.text??'',rows.map(replyData)),'message-reply:'+primary.id);
+     const batchKey=createHash('sha256').update(JSON.stringify(rows.map(r=>r.id))).digest('hex');
+     const queued=enqueue(sourceId,mainChatReplyPrompt(source.data.text??'',rows.map(replyData)),'message-reply:'+batchKey);
      db.prepare("UPDATE agent_messages SET reply_input_id=? WHERE id=?").run(queued.id,primary.id as string);
      for(const r of rows){
       db.prepare("UPDATE agent_messages SET reply_state='queued' WHERE id=?").run(r.id as string);noteReply(r.id as string,'batch_input_id',queued.id);
@@ -288,6 +359,37 @@ export function createAgentMessages(store:Store,enqueue:(conversationId:string,t
     }
    });
   },
+  withdraw(id:string){
+   return atomic(()=>{
+    const r=row(id),inputId=r.request_input_id as string;
+    db.prepare('INSERT OR IGNORE INTO agent_message_withdrawals VALUES (?)').run(id);
+    parkOneReply(r);
+    // A recipient may continue this request in its own chat after a dependency
+    // replies. Keep the dependency's work and track only the recipient's inputs.
+    // Save their identities before parking can detach an unsent reply batch.
+    const save=db.prepare('INSERT OR IGNORE INTO agent_message_withdrawal_inputs VALUES (?,?)');
+    save.run(id,inputId);
+    const children=db.prepare(`WITH RECURSIVE inputs(input_id) AS (
+      VALUES ($input) UNION SELECT coalesce(m.reply_input_id,b.batch_input_id) FROM inputs i
+      JOIN events e ON e.conversationId=$target AND e.kind='user' AND json_extract(e.data,'$.queuedInputId')=i.input_id
+      JOIN agent_messages m ON m.source_conversation_id=e.conversationId AND m.source_request_event_id=e.id
+      LEFT JOIN agent_message_replies b ON b.message_id=m.id WHERE coalesce(m.reply_input_id,b.batch_input_id) IS NOT NULL)
+     SELECT DISTINCT m.*,coalesce(m.reply_input_id,b.batch_input_id) AS continuation_input FROM inputs i
+      JOIN events e ON e.conversationId=$target AND e.kind='user' AND json_extract(e.data,'$.queuedInputId')=i.input_id
+      JOIN agent_messages m ON m.source_conversation_id=e.conversationId AND m.source_request_event_id=e.id
+      LEFT JOIN agent_message_replies b ON b.message_id=m.id`).all({$target:r.target_conversation_id,$input:inputId});
+    for(const child of children){
+     if(child.continuation_input)save.run(id,child.continuation_input);
+     if(child.auto_resume_allowed===1)parkOneReply(child);
+    }
+    return db.prepare('SELECT input_id FROM agent_message_withdrawal_inputs WHERE message_id=? ORDER BY input_id=?')
+     .all(id,inputId).map(item=>item.input_id as string);
+   });
+  },
+  parkExecutionReplies(executionId:string){atomic(()=>{
+   for(const r of db.prepare(`SELECT m.* FROM agent_messages m JOIN task_runs t ON t.id=m.source_invocation_id
+     WHERE t.execution_id=? AND m.auto_resume_allowed=1`).all(executionId))parkOneReply(r);
+  });},
   stop(sourceId:string,taskId?:string){return atomic(()=>{
    const rows=db.prepare("SELECT * FROM agent_messages WHERE source_conversation_id=? AND auto_resume_allowed=1 AND reply_state<>'consumed' AND (? IS NULL OR source_invocation_id IN (SELECT id FROM task_runs WHERE task_id=?))").all(sourceId,taskId??null,taskId??null);
    for(const r of rows){cancelReply(r);emit(row(r.id as string),'reply');}return rows.length;

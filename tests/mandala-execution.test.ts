@@ -7,12 +7,105 @@ import {openStore} from '../server/store';
 import {readConfig,writeConfig,validateConfig} from '../server/config';
 import {ensureMandalaConversation} from '../server/mandala';
 import {createSessionManager} from '../server/sessions';
+import {createConversationProgress} from '../server/conversation-progress';
 import type {CodexClient,CodexOptions} from '../server/codex';
 import {DomainError} from '../shared/workspace-contracts';
 import {businessCliContext} from './business-cli-context';
+import {createTaskScheduler} from '../server/task-scheduler';
 const cleanup:(()=>Promise<void>)[]=[];
 afterEach(async()=>{for(const c of cleanup.splice(0).reverse())await c();vi.unstubAllEnvs();});
 const criteria=[{id:'ok',text:'Deliver answer',checkRef:null}];
+it('replaces only the named delegated execution once and preserves the logical goal and sibling',async()=>{
+ const {manager,chat,entries,finish,store,home}=await setup(1),owner={userId:store.ownerUserId};
+ const current=await readConfig(home);
+ await writeConfig(home,{...current.config,agents:[...current.config.agents,{...current.config.agents.find(agent=>agent.id==='worker')!,id:'replacement',name:'Replacement'}]},current.revision);
+ await manager.send(chat.id,'Coordinate this work');
+ const goal=await manager.callBoundTool(entries[0].token,'mandala_create',{goal:'One shared goal',criteria,projectId:null},'create') as {id:string};
+ const delegate=(request:string)=>manager.callBoundTool(entries[0].token,'mandala_delegate',{taskId:goal.id,targetAgentId:'worker',projectId:null,request,criteria},request) as Promise<import('../shared/tasks').Run>;
+ const sibling=await delegate('Keep working');
+ await expect.poll(()=>manager.taskService.getRunControl(owner,sibling.id).state).toBe('running');
+ const withdrawn=await delegate('Transfer this work');
+ expect(manager.taskService.getRunControl(owner,withdrawn.id).state).toBe('queued');
+ expect(await manager.releaseCollaboration('execution',withdrawn.executionId)).toBe('released');
+ expect(manager.taskService.getRunControl(owner,withdrawn.id).state).toBe('interrupted');
+ expect(manager.taskService.getRunControl(owner,sibling.id).state).toBe('running');
+ const transfer=(key:string,validate?:()=>void)=>manager.transferExecution(withdrawn.executionId,'replacement',null,'Continue this work',key,validate);
+ await expect(transfer('do-not-dispatch',()=>{throw new Error('origin revoked');})).rejects.toThrow('origin revoked');
+ await expect(transfer(manager.taskService.getExecution(owner,sibling.executionId).commandKey!)).rejects.toMatchObject({code:'idempotency_conflict'});
+ expect(manager.taskService.getTask(owner,goal.id).executions).toHaveLength(2);
+ const [replacement,repeated]=await Promise.all([transfer('durable-handoff'),transfer('durable-handoff')]);
+ expect(repeated).toEqual(replacement);
+ expect(await transfer('durable-handoff')).toEqual(replacement);
+ await expect(manager.transferExecution(withdrawn.executionId,'worker',null,'Changed request','durable-handoff')).rejects.toMatchObject({code:'idempotency_conflict'});
+ expect(manager.taskService.getExecution(owner,withdrawn.executionId).supersededByExecutionId).toBe(replacement.executionId);
+ expect(manager.taskService.getExecution(owner,replacement.executionId)).toMatchObject({taskId:goal.id,agentId:'replacement',request:'Continue this work',criteria,conversationId:replacement.conversationId});
+ expect(manager.taskService.getTask(owner,goal.id).executions).toHaveLength(3);
+ expect(manager.taskService.getRunControl(owner,sibling.id).state).toBe('running');
+ expect(manager.taskService.listReceipts(owner,goal.id).find(receipt=>receipt.sourceRunId===withdrawn.id)?.deliveryState).toBe('parked');
+ finish(entries[0]);
+});
+
+it('splits a queued report batch on withdrawal and leaves the completed deliveries in their own histories',async()=>{
+ const {manager,chat,entries,finish,store}=await setup(),owner={userId:store.ownerUserId};
+ await manager.send(chat.id,'Coordinate');
+ const goal=await manager.callBoundTool(entries[0].token,'mandala_create',{goal:'Check the answers',criteria,projectId:null},'goal') as {id:string};
+ const delegate=(request:string)=>manager.callBoundTool(entries[0].token,'mandala_delegate',{taskId:goal.id,targetAgentId:'worker',projectId:null,request,criteria},request) as Promise<import('../shared/tasks').Run>;
+ const first=await delegate('Withdraw this report'),second=await delegate('Keep that report');
+ for(const run of [first,second]){
+  await expect.poll(()=>manager.taskService.getRunControl(owner,run.id).state).toBe('running');
+  const c=store.getConversation(run.routing!.executionConversationId)!,entry=entries.find(value=>value.native===c.nativeId)!;
+  entry.options.onEvent({method:'item/completed',params:{threadId:c.nativeId,turnId:c.turnId,item:{id:'final',type:'agentMessage',phase:'final_answer',text:run===first?'Original report':'Independent report'}}});
+  finish(entry);
+ }
+ const receipts=manager.taskService.listReceipts(owner,goal.id),scheduler=createTaskScheduler(store,manager.taskService,{principal:owner});
+ const batch=scheduler.enqueueReceiptInput(chat.id,receipts)!;
+ expect(await manager.releaseCollaboration('execution',first.executionId)).toBe('released');
+ const inputs=manager.listUserInputs(chat.id);
+ expect(inputs.find(input=>input.id===batch.id)?.state).toBe('cancelled');
+ const kept=inputs.filter(input=>input.state==='queued'&&input.source?.kind==='coordination');
+ expect(kept).toHaveLength(1);expect(kept[0].text).toContain('Independent report');expect(kept[0].text).not.toContain('Original report');
+ expect(manager.taskService.getRun(owner,first.id)).toMatchObject({state:'succeeded',summary:'Original report'});
+ finish(entries[0]);
+});
+
+it('keeps a locally abandoned native task from transferring until its exact identity is proven terminal',async()=>{
+ const {manager,chat,entries,store,home,factory}=await setup(),owner={userId:store.ownerUserId};
+ await manager.send(chat.id,'Coordinate');
+ const goal=await manager.callBoundTool(entries[0].token,'mandala_create',{goal:'Finish the audit',criteria,projectId:null},'goal') as {id:string};
+ const run=await manager.callBoundTool(entries[0].token,'mandala_delegate',{taskId:goal.id,targetAgentId:'worker',projectId:null,request:'Audit this',criteria},'start') as import('../shared/tasks').Run;
+ await expect.poll(()=>manager.taskService.getRunControl(owner,run.id).state).toBe('running');
+ const native=manager.taskService.getRunControl(owner,run.id);
+ entries[1].options.onExit('transport lost');
+ manager.taskService.abandonUnknown(owner,run.id,manager.taskService.getTask(owner,goal.id).revision);
+ expect(await manager.releaseCollaboration('execution',run.executionId)).toBe('waiting');
+ await expect(manager.transferExecution(run.executionId,'worker',null,'Resume the audit','replace')).rejects.toMatchObject({code:'execution_active'});
+ expect(manager.taskService.getTask(owner,goal.id).executions).toHaveLength(1);
+ await manager.close();
+ const recovered=createSessionManager(store,async()=>(await readConfig(home)).config,async options=>({...await factory(options),inspectInvocation:async identity=>
+   identity.runId===run.id&&identity.nativeSessionId===native.nativeSessionId&&identity.nativeTurnId===native.nativeTurnId?'failed':'unknown'}),undefined,home);
+ cleanup.push(()=>recovered.close());
+ expect(await recovered.releaseCollaboration('execution',run.executionId)).toBe('released');
+ const next=await recovered.transferExecution(run.executionId,'worker',null,'Resume the audit','replace');
+ expect(recovered.taskService.getExecution(owner,run.executionId).supersededByExecutionId).toBe(next.executionId);
+});
+
+it('preserves a native completion that wins a targeted task stop and parks that execution receipt',async()=>{
+ const {manager,chat,entries,finish,started,store}=await setup(),owner={userId:store.ownerUserId};
+ await manager.send(chat.id,'Coordinate');
+ const goal=await manager.callBoundTool(entries[0].token,'mandala_create',{goal:'Write the report',criteria,projectId:null},'goal') as {id:string};
+ const old=await manager.callBoundTool(entries[0].token,'mandala_delegate',{taskId:goal.id,targetAgentId:'worker',projectId:null,request:'Write it',criteria},'start') as import('../shared/tasks').Run;
+ await expect.poll(()=>manager.taskService.getRunControl(owner,old.id).state).toBe('running');
+ const entry=entries[1];started(entry);entry.onInterrupt=()=>{
+  entry.options.onEvent({method:'item/completed',params:{threadId:entry.native,turnId:entry.native+'-turn-1',item:{id:'final',type:'agentMessage',phase:'final_answer',text:'Finished before the interrupt'}}});
+  finish(entry);
+ };
+ expect(await manager.releaseCollaboration('execution',old.executionId)).toBe('released');
+ expect(manager.taskService.getRun(owner,old.id)).toMatchObject({state:'succeeded',summary:'Finished before the interrupt'});
+ expect(manager.taskService.listReceipts(owner,goal.id)).toMatchObject([{sourceRunId:old.id,summary:'Finished before the interrupt',deliveryState:'parked'}]);
+ finish(entries[0]);await new Promise(resolve=>setImmediate(resolve));
+ expect(manager.listUserInputs(chat.id).filter(input=>input.source?.kind==='coordination')).toEqual([]);
+});
+
 async function setup(limit?:number, prepare?:()=>Promise<void>,stage:'resume'|'turn'='turn',skillOptions?:Parameters<typeof createSessionManager>[8]){
  const home=await mkdtemp(join(tmpdir(),'mandala-execution-')),store=openStore(home),first=await ensureConfiguredMandala(home);
  await writeConfig(home,{...first.config,agents:[...first.config.agents,{id:'worker',name:'Worker',instructions:'Execute',defaultCli:'codex',models:{},mcp:[],skills:[],...(limit?{maxParallel:limit}:{})}]},first.revision);
@@ -736,6 +829,7 @@ it('returns an explicitly scoped one-off Agent reply to the primary chat without
  worker.options.onEvent({method:'item/completed',params:{threadId:worker.native,turnId:worker.native+'-turn-1',item:{type:'agentMessage',id:'answer',phase:'final_answer',text:'Figure confirmed'}}});
  finish(worker);
  await expect.poll(()=>entries.some(entry=>entry.input.includes('Figure confirmed'))).toBe(true);
+ expect(entries.find(entry=>entry.input.includes('Figure confirmed'))!.input).not.toContain('MANDALA_COLLABORATIONS_JSON');
  expect(store.getConversation(chat.id)?.cwd).toBe(chat.cwd);
  expect(manager.taskService.listTasks({userId:store.ownerUserId})).toEqual([]);
  expect(store.listConversations()).toHaveLength(2);
@@ -752,6 +846,10 @@ it('continues an earlier primary inquiry in the same worker thread',async()=>{
  const followup={...request,targetConversationId:first.targetConversationId,text:'Check the first load'};
  const result=await manager.callBoundTool(entries.at(-1)!.token,'message_ask',followup,'followup') as import('../shared/agent-messages').AgentMessage;
  expect(result.targetConversationId).toBe(first.targetConversationId);
+ expect(manager.getAgentMessage(result.id)).toMatchObject({followUp:true});
+ expect(store.listEvents(chat.id,0).filter(event=>event.kind==='metadata').map(event=>(event.data as {agentMessage?:unknown}).agentMessage))
+  .toContainEqual(expect.objectContaining({id:result.id,followUp:true,targetConversationId:first.targetConversationId}));
+ expect(manager.getAgentMessage(first.id)).not.toHaveProperty('followUp');
  await expect.poll(()=>entries.filter(entry=>entry.native===worker.native).at(-1)?.input,{timeout:5000}).toContain('Check the first load');
  expect(store.listConversations()).toHaveLength(2);
  expect(manager.taskService.listTasks({userId:store.ownerUserId})).toEqual([]);
@@ -796,6 +894,11 @@ it('rejects a queued primary follow-up if its exact receiver is archived before 
  finish(entries[1]);
  await expect.poll(()=>manager.getAgentMessage(second.id).state,{timeout:5000}).toBe('failed');
  expect(store.listEvents(first.targetConversationId,0).filter(event=>event.kind==='user')).toHaveLength(1);
+ finish(entries[0]);
+ await manager.send(chat.id,'还有一个补充，请交给之前的同事。');
+ const next=entries.filter(entry=>entry.native===store.getConversation(chat.id)?.nativeId).at(-1)!;
+ expect(next.input).not.toContain(first.targetConversationId);
+ await expect(manager.callBoundTool(next.token,'message_ask',{...followup,automatic:true},'archived-followup')).rejects.toMatchObject({status:403});
  expect(store.listConversations()).toHaveLength(2);
 });
 it('enforces primary inquiry scope, membership and access to existing chats',async()=>{
@@ -905,4 +1008,290 @@ it.each(['independent','continuous'] as const)('manual retry preserves frozen %s
  manager.coordination.resumeDelivery(chat.id);finish(entries.at(-1));
  await expect.poll(()=>manager.listUserInputs(chat.id).some(input=>input.source?.kind==='coordination'&&input.state==='running')).toBe(true);
  await expect.poll(()=>manager.taskService.listReceipts({userId:store.ownerUserId},task.id).find(receipt=>receipt.sourceRunId===retry.id)?.deliveryState).toBe('consumed');
+});
+
+type CollaborationAddress = {
+ messageId?:string; executionId?:string; runId?:string; taskId?:string;
+ targetConversationId:string; targetAgentId:string; targetProjectId:string|null;
+ topic:string; lastReply?:string; targetAgentName?:string;
+};
+function modelCollaborations(input:string):CollaborationAddress[]{
+ const json=input.split('MANDALA_COLLABORATIONS_JSON:\n')[1]?.split('\n')[0];
+ return json?JSON.parse(json) as CollaborationAddress[]:[];
+}
+it('routes a natural human supplement to the older conversation that asked for the measurement',async()=>{
+ const {manager,chat,store,entries,finish}=await setup();
+ const main=()=>entries.filter(entry=>entry.native===store.getConversation(chat.id)?.nativeId).at(-1)!;
+ const ask=async(text:string,key:string)=>manager.callBoundTool(main().token,'message_ask',{targetAgentId:'worker',targetProjectId:null,text,policy:'notify'},key) as Promise<import('../shared/agent-messages').AgentMessage>;
+ await manager.send(chat.id,'请核对古籍的装帧方案。');
+ const older=await ask('核对古籍的装帧方案','binding');
+ finish(main());
+ await expect.poll(()=>manager.getAgentMessage(older.id).state).toBe('running');
+ const binding=entries.find(entry=>entry.native===store.getConversation(older.targetConversationId)?.nativeId)!;
+ binding.options.onEvent({method:'item/completed',params:{threadId:binding.native,turnId:store.getConversation(older.targetConversationId)!.turnId,item:{id:'measurement',type:'agentMessage',phase:'final_answer',text:'纸张已经确定，还缺左页边距的测量值。'}}});
+ finish(binding);
+ const progress=createConversationProgress(store,manager);
+ await expect.poll(()=>progress.list().find(item=>item.id===older.targetConversationId)?.state).toBe('completed');
+ await manager.send(chat.id,'请另行估算展览开幕的预算。');
+ const newer=await ask('估算展览开幕的预算','budget');
+ finish(main());
+ await expect.poll(()=>manager.getAgentMessage(newer.id).state).toBe('running');
+ const followup='再补充一点，左边留了三厘米。把这个尺寸也考虑进去。';
+ await manager.send(chat.id,followup);
+ // Scripted provider knows the human's words and the topics/replies in its actual turn.
+ // It has no fixture chat IDs; both collaborations even use the same specialist.
+ const provider=async(input:string,token:string)=>{
+  expect(input).toContain(followup);
+  const routes=modelCollaborations(input);
+  expect(routes).toContainEqual(expect.objectContaining({targetAgentName:'Worker',messageId:expect.any(String)}));
+  expect(routes.map(route=>route.topic)).toContain('估算展览开幕的预算');
+  const matches=routes.filter(route=>route.lastReply?.includes('还缺左页边距的测量值'));
+  expect(matches).toHaveLength(1);
+  const {targetConversationId,targetAgentId,targetProjectId}=matches[0];
+  return manager.callBoundTool(token,'message_ask',{automatic:true,targetConversationId,targetAgentId,targetProjectId,text:'古籍左页边距为三厘米，请据此核对装帧。'},'forward-supplement') as Promise<import('../shared/agent-messages').AgentMessage>;
+ };
+ const result=await provider(main().input,main().token);
+ expect(result).toMatchObject({targetConversationId:older.targetConversationId});
+ const replay=await manager.callBoundTool(main().token,'message_ask',{automatic:true,targetConversationId:newer.targetConversationId,targetAgentId:'worker',targetProjectId:null,text:'Repeated decision'},'retry');
+ expect(replay).toMatchObject({id:result.id,targetConversationId:older.targetConversationId});
+ await expect.poll(()=>store.listEvents(older.targetConversationId,0).filter(event=>event.kind==='user').map(event=>(event.data as {text:string}).text)).toContain('古籍左页边距为三厘米，请据此核对装帧。');
+ expect(store.listEvents(newer.targetConversationId,0).filter(event=>event.kind==='user')).toHaveLength(1);
+ expect(store.listConversations()).toHaveLength(3);
+ expect(manager.taskService.listTasks({userId:store.ownerUserId})).toHaveLength(0);
+});
+it('gives the next human turn the owned execution address and queues its supplement behind the same busy run',async()=>{
+ const {manager,chat,store,entries,finish}=await setup();
+ await manager.send(chat.id,'跟踪展陈柜的照明改造。');
+ const token=entries[0].token;
+ const goal=await manager.callBoundTool(token,'mandala_create',{goal:'展陈柜照明改造',projectId:null,criteria},'lighting') as {id:string};
+ const run=await manager.callBoundTool(token,'mandala_delegate',{taskId:goal.id,targetAgentId:'worker',projectId:null,request:'核实展陈柜的照度',criteria},'measure') as import('../shared/tasks').Run;
+ const target=run.routing!.executionConversationId;
+ await expect.poll(()=>manager.taskService.getRun({userId:store.ownerUserId},run.id).state).toBe('running');
+ finish(entries[0]);
+ await manager.send(chat.id,'测量位置改成柜门外侧。');
+ const main=entries.filter(entry=>entry.native===store.getConversation(chat.id)?.nativeId).at(-1)!;
+ const route=modelCollaborations(main.input).find(item=>item.topic.includes('照度'));
+ expect(route).toMatchObject({executionId:run.executionId,runId:run.id,taskId:goal.id,targetConversationId:target,targetAgentId:'worker',targetProjectId:null});
+ await expect(manager.callBoundTool(main.token,'message_ask',{automatic:true,targetConversationId:target,targetAgentId:'worker',targetProjectId:null,text:'请在柜门外侧测量。'},'supplement')).resolves.toMatchObject({targetConversationId:target,state:'queued'});
+ expect(manager.listUserInputs(target).filter(input=>input.text==='请在柜门外侧测量。')).toHaveLength(1);
+ expect(manager.taskService.listRuns({userId:store.ownerUserId},goal.id)).toHaveLength(1);
+});
+it('keeps pre-boundary delegated work out of both human routing context and explicit follow-up authority',async()=>{
+ const {manager,chat,store,entries,finish}=await setup();
+ await manager.send(chat.id,'请跟踪旧项目。');
+ const prior=entries[0];
+ const goal=await manager.callBoundTool(prior.token,'mandala_create',{goal:'Past private project',projectId:null,criteria},'old') as {id:string};
+ const run=await manager.callBoundTool(prior.token,'mandala_delegate',{taskId:goal.id,targetAgentId:'worker',projectId:null,request:'Old private brief',criteria},'old-start') as import('../shared/tasks').Run;
+ finish(prior);
+ store.appendEvent(chat.id,'metadata',{nativeExecutionBoundary:{version:1}});
+ await manager.send(chat.id,'这是隔离后的新要求。');
+ const next=entries.filter(entry=>entry.native===store.getConversation(chat.id)?.nativeId).at(-1)!;
+ expect(next.input).not.toContain('Old private brief');
+ await expect(manager.callBoundTool(next.token,'message_ask',{targetAgentId:'worker',targetProjectId:null,targetConversationId:run.routing!.executionConversationId,text:'Follow up'},'stale')).rejects.toMatchObject({status:403});
+ expect(await manager.callBoundTool(next.token,'task_runs',{taskId:goal.id},'find-old')).toEqual([expect.not.objectContaining({followUp:expect.anything()})]);
+});
+
+
+it('removes the delegated brief and follow-up address when the main Agent loses Task access',async()=>{
+ const {manager,chat,store,entries,finish}=await setup();
+ await manager.send(chat.id,'请跟进布展。');const token=entries[0].token;
+ const goal=await manager.callBoundTool(token,'mandala_create',{goal:'Private gallery brief',projectId:null,criteria},'gallery') as {id:string};
+ const run=await manager.callBoundTool(token,'mandala_delegate',{taskId:goal.id,targetAgentId:'worker',projectId:null,request:'PRIVATE_EXHIBIT_TOPIC',criteria},'dispatch') as import('../shared/tasks').Run;
+ finish(entries[0]);
+ // Losing participation also revokes access to the instructions in this execution.
+ store.database.prepare('UPDATE work_tasks SET creator_agent_id=? WHERE id=?').run('worker',goal.id);
+ store.database.prepare('DELETE FROM task_participants WHERE task_id=? AND agent_id=?').run(goal.id,chat.agentId);
+ await manager.send(chat.id,'补充一点。');
+ const main=entries.filter(entry=>entry.native===store.getConversation(chat.id)?.nativeId).at(-1)!;
+ expect(main.input).not.toContain('PRIVATE_EXHIBIT_TOPIC');
+ expect(await manager.callBoundTool(main.token,'task_runs',{taskId:goal.id},'globally-visible')).toEqual([expect.not.objectContaining({followUp:expect.anything()})]);
+ await expect(manager.callBoundTool(main.token,'message_ask',{automatic:true,targetAgentId:'worker',targetProjectId:null,targetConversationId:run.routing!.executionConversationId,text:'Clarify'},'forbidden')).rejects.toMatchObject({status:403});
+});
+
+it('rebuilds native routing history before another human turn after a Project revokes inquiry access',async()=>{
+ const {manager,chat,store,home,entries,finish}=await setup();
+ const initial=await readConfig(home),cwd=join(home,'binding-project');await mkdir(cwd);
+ await writeConfig(home,{...initial.config,projects:[{id:'p',name:'装帧项目',cwd,agentIds:['worker'],resources:[],skills:[],mcp:[]}]},initial.revision);
+ const main=()=>entries.filter(entry=>entry.native===store.getConversation(chat.id)?.nativeId).at(-1)!;
+ await manager.send(chat.id,'向装帧项目询问样品。');
+ const message=await manager.callBoundTool(main().token,'message_ask',{targetAgentId:'worker',targetProjectId:'p',text:'核对样品',policy:'notify'},'ask') as import('../shared/agent-messages').AgentMessage;
+ finish(main());await expect.poll(()=>manager.getAgentMessage(message.id).state).toBe('running');
+ const worker=entries.find(entry=>entry.native===store.getConversation(message.targetConversationId)?.nativeId)!;
+ worker.options.onEvent({method:'item/completed',params:{threadId:worker.native,turnId:store.getConversation(message.targetConversationId)!.turnId,item:{id:'result',type:'agentMessage',phase:'final_answer',text:'PRIVATE_NOTIFY_REPLY'}}});
+ finish(worker);await expect.poll(()=>manager.getAgentMessage(message.id).state).toBe('succeeded');
+ await manager.send(chat.id,'还缺什么细节？');
+ expect(main().input).toContain('装帧项目');
+ expect(main().input).toContain('PRIVATE_NOTIFY_REPLY');
+ const previousNative=main().native;finish(main());
+ const next=await readConfig(home);
+ await writeConfig(home,{...next.config,projects:next.config.projects.map(p=>({...p,agentIds:[]}))},next.revision);
+ await manager.send(chat.id,'开始新的公开讨论。');
+ expect(main().native).not.toBe(previousNative);
+ expect(main().input).not.toContain('PRIVATE_NOTIFY_REPLY');
+ expect(main().input).not.toContain(message.targetConversationId);
+ const fresh={automatic:true,targetAgentId:'worker',targetProjectId:null,text:'Review a new public topic'};
+ const accepted=await manager.callBoundTool(main().token,'message_ask',fresh,'public');
+ await expect(manager.callBoundTool(main().token,'message_ask',fresh,'public-replay')).resolves.toEqual(accepted);
+});
+
+
+it('does not deliver a queued explicit clarification after the main Agent loses the execution',async()=>{
+ const {manager,chat,store,entries,finish}=await setup();
+ await manager.send(chat.id,'跟踪照明改造。');const token=entries[0].token;
+ const goal=await manager.callBoundTool(token,'mandala_create',{goal:'Lighting',projectId:null,criteria},'lighting') as {id:string};
+ const run=await manager.callBoundTool(token,'mandala_delegate',{taskId:goal.id,targetAgentId:'worker',projectId:null,request:'Measure the lights',criteria},'measure') as import('../shared/tasks').Run;
+ const target=run.routing!.executionConversationId;
+ await expect.poll(()=>manager.taskService.getRun({userId:store.ownerUserId},run.id).state).toBe('running');
+ const address={targetAgentId:'worker',targetProjectId:null,targetConversationId:target,text:'Measure from the door',policy:'notify'};
+ const queued=await manager.callBoundTool(token,'message_ask',address,'clarify') as import('../shared/agent-messages').AgentMessage;
+ expect(queued.state).toBe('queued');
+ store.database.prepare('UPDATE work_tasks SET creator_agent_id=? WHERE id=?').run('worker',goal.id);
+ store.database.prepare('DELETE FROM task_participants WHERE task_id=? AND agent_id=?').run(goal.id,chat.agentId);
+ finish(entries.find(entry=>entry.native===store.getConversation(target)?.nativeId)!);
+ await expect.poll(()=>store.database.prepare('SELECT state FROM agent_messages WHERE id=?').get(queued.id)?.state).toBe('failed');
+ expect(()=>manager.getAgentMessage(queued.id,chat.agentId)).toThrow();
+ expect(store.listEvents(target,0).filter(event=>event.kind==='user')).toHaveLength(1);
+ await expect(manager.callBoundTool(token,'message_ask',address,'clarify-again')).rejects.toMatchObject({status:403});
+});
+
+
+it('keeps the original live inquiry address when only its latest queued supplement was withdrawn',async()=>{
+ const {manager,chat,store,entries,finish}=await setup();
+ const main=()=>entries.filter(entry=>entry.native===store.getConversation(chat.id)?.nativeId).at(-1)!;
+ await manager.send(chat.id,'请核对布展清单。');
+ const address={targetAgentId:'worker',targetProjectId:null,policy:'notify'};
+ const original=await manager.callBoundTool(main().token,'message_ask',{...address,text:'核对布展清单'},'checklist') as import('../shared/agent-messages').AgentMessage;
+ await expect.poll(()=>manager.getAgentMessage(original.id).state).toBe('running');
+ finish(main());await manager.send(chat.id,'再检查外墙颜色。');
+ const followup={...address,targetConversationId:original.targetConversationId};
+ const second=await manager.callBoundTool(main().token,'message_ask',{...followup,text:'核对外墙颜色'},'paint') as typeof original;
+ finish(main());await manager.send(chat.id,'取消刚才的颜色补充，保留清单。');
+ const withdrawal=await manager.callBoundTool(main().token,'mandala_withdraw',{messageId:second.id},'withdraw-paint');
+ expect(withdrawal).toMatchObject({phase:'withdrawn'});
+ finish(main());await manager.send(chat.id,'在清单里加上备用灯。');
+ const candidates=modelCollaborations(main().input);
+ expect(candidates).toContainEqual(expect.objectContaining({messageId:original.id,targetConversationId:original.targetConversationId,topic:'核对布展清单'}));
+ expect(main().input).not.toContain(second.id);
+ await expect(manager.callBoundTool(main().token,'message_ask',{...followup,automatic:true,text:'请在布展清单里加上备用灯。'},'lamps')).resolves.toMatchObject({targetConversationId:original.targetConversationId,followUp:true});
+ expect(store.listConversations()).toHaveLength(2);
+});
+
+it.each(['return','queued-batch','native-prepare'] as const)('checks the main Agent’s Task access on the %s reply path',async stage=>{
+ let hold=false,entered!:()=>void,release!:()=>void;
+ const preparing=new Promise<void>(resolve=>{entered=resolve;});
+ const gate=new Promise<void>(resolve=>{release=resolve;});
+ const {manager,chat,store,entries,finish}=await setup(undefined,async()=>{if(hold){hold=false;entered();await gate;}});
+ const main=()=>entries.filter(entry=>entry.native===store.getConversation(chat.id)?.nativeId).at(-1)!;
+ const worker=(id:string)=>entries.filter(entry=>entry.native===store.getConversation(id)?.nativeId).at(-1)!;
+ const answer=(id:string,text:string)=>{
+  const run=worker(id);run.options.onEvent({method:'item/completed',params:{threadId:run.native,turnId:store.getConversation(id)!.turnId,item:{id:'answer',type:'agentMessage',phase:'final_answer',text}}});finish(run);
+ };
+ await manager.send(chat.id,'检查馆内照明，并回报。');const token=main().token;
+ const goal=await manager.callBoundTool(token,'mandala_create',{goal:'Check lighting',projectId:null,criteria},'light') as {id:string};
+ manager.coordination.pauseDelivery(chat.id);
+ const task=await manager.callBoundTool(token,'mandala_delegate',{taskId:goal.id,targetAgentId:'worker',projectId:null,request:'Check lighting',criteria},'inspect') as import('../shared/tasks').Run;
+ const target=task.routing!.executionConversationId;
+ await expect.poll(()=>manager.taskService.getRunControl({userId:store.ownerUserId},task.id).state).toBe('running');
+ const followup=await manager.callBoundTool(token,'message_ask',{targetConversationId:target,targetAgentId:'worker',targetProjectId:null,text:'核实门边测量值。'},'door') as import('../shared/agent-messages').AgentMessage;
+ answer(target,'First pass complete');
+ const sibling=stage==='return'?undefined:await manager.callBoundTool(token,'message_ask',{targetAgentId:'worker',targetProjectId:null,text:'Check the sign.'},'sign') as typeof followup;
+ await expect.poll(()=>manager.getAgentMessage(followup.id).state).toBe('running');
+ if(sibling)await expect.poll(()=>manager.getAgentMessage(sibling.id).state).toBe('running');
+ const revoke=()=>{
+  store.database.prepare('UPDATE work_tasks SET creator_agent_id=? WHERE id=?').run('worker',goal.id);
+  store.database.prepare('DELETE FROM task_participants WHERE task_id=? AND agent_id=?').run(goal.id,chat.agentId);
+ };
+ if(stage==='return')revoke();
+ answer(target,'PRIVATE_DOOR_MEASUREMENT');
+ if(sibling)answer(sibling.targetConversationId,'PUBLIC_SIGN_RESULT');
+ if(stage==='queued-batch'){
+  await expect.poll(()=>manager.listUserInputs(chat.id).find(input=>input.text.includes('PRIVATE_DOOR_MEASUREMENT'))?.state).toBe('queued');
+  revoke();
+  const repeated={targetAgentId:'worker',targetProjectId:null,text:'核实门边测量值。'};
+  await expect(manager.callBoundTool(token,'message_ask',repeated,'door')).rejects.toMatchObject({status:403});
+  await expect(manager.callBoundTool(token,'message_ask',repeated,'door-alias')).rejects.toMatchObject({status:403});
+  finish(main());
+ }else if(stage==='native-prepare'){
+  hold=true;finish(main());await preparing;revoke();release();
+ }else finish(main());
+ if(sibling)await expect.poll(()=>entries.filter(entry=>entry.native===store.getConversation(chat.id)?.nativeId).some(entry=>entry.input.includes('PUBLIC_SIGN_RESULT')),{timeout:5000}).toBe(true);
+ await expect.poll(()=>store.database.prepare('SELECT reply_state FROM agent_messages WHERE id=?').get(followup.id)?.reply_state).toBe('parked');
+ expect(()=>manager.getAgentMessage(followup.id,chat.agentId)).toThrow();
+ const sourceTurns=entries.filter(entry=>entry.native===store.getConversation(chat.id)?.nativeId);
+ expect(sourceTurns.some(entry=>entry.input.includes('PRIVATE_DOOR_MEASUREMENT'))).toBe(false);
+ expect(JSON.stringify(store.listEvents(chat.id,0))).not.toContain('PRIVATE_DOOR_MEASUREMENT');
+ expect(JSON.stringify(store.listEvents(target,0))).toContain('PRIVATE_DOOR_MEASUREMENT');
+});
+
+it('rotates the native main chat after losing the Task behind a message-only routing history entry',async()=>{
+ const {manager,chat,store,entries,finish}=await setup(16);
+ const main=()=>entries.filter(entry=>entry.native===store.getConversation(chat.id)?.nativeId).at(-1)!;
+ const worker=(id:string)=>entries.filter(entry=>entry.native===store.getConversation(id)?.nativeId).at(-1)!;
+ await manager.send(chat.id,'核实展柜测量值。');const token=main().token;
+ const goal=await manager.callBoundTool(token,'mandala_create',{goal:'Check the display case',projectId:null,criteria},'case') as {id:string};
+ manager.coordination.pauseDelivery(chat.id);
+ const run=await manager.callBoundTool(token,'mandala_delegate',{taskId:goal.id,targetAgentId:'worker',projectId:null,request:'Check the display case',criteria},'case-run') as import('../shared/tasks').Run;
+ const target=run.routing!.executionConversationId,ask={targetAgentId:'worker',targetProjectId:null,policy:'notify'};
+ await expect.poll(()=>manager.taskService.getRunControl({userId:store.ownerUserId},run.id).state).toBe('running');
+ for(let i=0;i<12;i++)await manager.callBoundTool(token,'message_ask',{...ask,text:'Independent item '+i},'other-'+i);
+ const message=await manager.callBoundTool(token,'message_ask',{...ask,targetConversationId:target,text:'核实测量单位。'},'unit') as import('../shared/agent-messages').AgentMessage;
+ finish(worker(target));await expect.poll(()=>manager.getAgentMessage(message.id).state,{timeout:5000}).toBe('running');
+ const c=worker(target);c.options.onEvent({method:'item/completed',params:{threadId:c.native,turnId:store.getConversation(target)!.turnId,item:{id:'units',type:'agentMessage',phase:'final_answer',text:'PRIVATE_MEASUREMENT_UNITS'}}});
+ finish(c);finish(main());
+ store.database.prepare("UPDATE task_receipts SET delivery_state='parked' WHERE source_run_id=?").run(run.id);
+ await manager.send(chat.id,'补充另一个数据。');
+ const visible=modelCollaborations(main().input).filter(item=>item.targetConversationId===target);
+ expect(visible).toEqual([expect.objectContaining({messageId:message.id,lastReply:'PRIVATE_MEASUREMENT_UNITS'})]);
+ expect(visible[0].runId).toBeUndefined();
+ // Earlier installations persisted just the conversation-level address for this message-only source.
+ const marker=store.database.prepare("SELECT id,data FROM events WHERE conversationId=? AND json_type(data,'$.collaborationScopes')='array' ORDER BY id DESC LIMIT 1").get(chat.id)!;
+ const data=JSON.parse(marker.data as string);
+ data.collaborationScopes=data.collaborationScopes.map((scope:{runId?:string})=>{const {runId,...address}=scope;return address;});
+ store.database.prepare('UPDATE events SET data=? WHERE id=?').run(JSON.stringify(data),marker.id);
+ const previousNative=main().native;finish(main());
+ store.database.prepare('UPDATE work_tasks SET creator_agent_id=? WHERE id=?').run('worker',goal.id);
+ store.database.prepare('DELETE FROM task_participants WHERE task_id=? AND agent_id=?').run(goal.id,chat.agentId);
+ await manager.send(chat.id,'开始新的公开事项。');
+ expect(main().native).not.toBe(previousNative);
+ expect(main().input).not.toContain('PRIVATE_MEASUREMENT_UNITS');
+});
+
+it('rebuilds native history containing a legacy submitted reply batch with no collaboration scope',async()=>{
+ const {manager,chat,store,entries,finish}=await setup();
+ const latest=(id:string)=>entries.filter(entry=>entry.native===store.getConversation(id)?.nativeId).at(-1)!;
+ const answer=(id:string,text:string)=>{
+  const turn=latest(id);turn.options.onEvent({method:'item/completed',params:{threadId:turn.native,turnId:store.getConversation(id)!.turnId,
+   item:{id:'answer',type:'agentMessage',phase:'final_answer',text}}});finish(turn);
+ };
+ await manager.send(chat.id,'核实展厅灯具的位置。');const token=latest(chat.id).token;
+ const goal=await manager.callBoundTool(token,'mandala_create',{goal:'Inspect the lights',projectId:null,criteria},'lights') as {id:string};
+ manager.coordination.pauseDelivery(chat.id);
+ const run=await manager.callBoundTool(token,'mandala_delegate',{taskId:goal.id,targetAgentId:'worker',projectId:null,request:'Inspect the lights',criteria},'inspect') as import('../shared/tasks').Run;
+ const target=run.routing!.executionConversationId,ask={targetAgentId:'worker',targetProjectId:null};
+ await expect.poll(()=>manager.taskService.getRunControl({userId:store.ownerUserId},run.id).state).toBe('running');
+ const sibling=await manager.callBoundTool(token,'message_ask',{...ask,text:'Check the public sign.'},'sign') as import('../shared/agent-messages').AgentMessage;
+ const c=await manager.callBoundTool(token,'message_ask',{...ask,targetConversationId:target,text:'核实窗边灯具。'},'window') as typeof sibling;
+ answer(target,'Inspection finished.');
+ await expect.poll(()=>manager.getAgentMessage(c.id).state).toBe('running');
+ await expect.poll(()=>manager.getAgentMessage(sibling.id).state).toBe('running');
+ answer(sibling.targetConversationId,'The public sign is legible.');answer(target,'PRIVATE_WINDOW_LOCATION');finish(latest(chat.id));
+ await expect.poll(()=>latest(chat.id).input.includes('PRIVATE_WINDOW_LOCATION')).toBe(true);
+ const summary=latest(chat.id);finish(summary);
+ // Older installations retained the source event, all batch message IDs and the native
+ // submission binding, but never wrote a separate collaborationScopes metadata event.
+ const markers=store.database.prepare("UPDATE events SET data=json_remove(data,'$.collaborationScopes') WHERE conversationId=? AND json_type(data,'$.collaborationScopes')='array'").run(chat.id);
+ expect(markers.changes).toBe(1);
+ const legacy=store.listEvents(chat.id,0).find(event=>event.kind==='user'&&(event.data as {agentMessage?:{direction:string}}).agentMessage?.direction==='reply')!;
+ expect(legacy.data).toMatchObject({agentMessage:{id:sibling.id,batchIds:[sibling.id,c.id]}});
+ store.database.prepare('UPDATE work_tasks SET creator_agent_id=? WHERE id=?').run('worker',goal.id);
+ store.database.prepare('DELETE FROM task_participants WHERE task_id=? AND agent_id=?').run(goal.id,chat.agentId);
+ const prepare=vi.spyOn(store.database,'prepare');
+ await manager.send(chat.id,'开始新的公开事项。');
+ const query=prepare.mock.calls.find(([sql])=>sql.includes('$.agentMessage.direction')&&sql.includes('FROM task_input_invocations'))?.[0];
+ prepare.mockRestore();
+ expect(query).toBeDefined();
+ const plan=store.database.prepare('EXPLAIN QUERY PLAN '+query).all(chat.id,0).map(row=>row.detail).join(' ');
+ expect(plan).toContain('events_inquiry_reply_history');
+ expect(latest(chat.id).native).not.toBe(summary.native);
+ expect(latest(chat.id).input).not.toContain('PRIVATE_WINDOW_LOCATION');
 });
