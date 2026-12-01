@@ -29,10 +29,11 @@ export function normalizeMemorySettings(config:Config) {
  return {request:{generate:value?.request?.generate??enabled,read:value?.request?.read??true},session:{generate:false,read:false},idleHours:value?.idleHours??6};
 }
 // Server-owned acknowledgments are retained even when a native fork omits UI metadata.
-export function memoryHistoryReferences(store:Store,id:string,after=0):{recordId:string;revision:number;reason:string}[] {
+export function memoryHistoryReferences(store:Store,id:string,after=0,includeSuperseded=false):{recordId:string;revision:number;reason:string}[] {
  const items=new Map<string,{recordId:string;revision:number;reason:string}>();
  const unknown=()=>{throw new DomainError('legacy_memory_history_unverified',409,'legacy_memory_history_unverified: start a new conversation; old native memory has no fixed revision');};
- for(const event of store.database.prepare("SELECT data FROM events WHERE conversationId=? AND id>? AND kind='metadata' AND superseded=0 AND (json_type(data,'$.memoryUse') IS NOT NULL OR json_type(data,'$.memoryHistory') IS NOT NULL OR json_type(data,'$.memoryRecall') IS NOT NULL) ORDER BY id").all(id,after)) {
+ for(const event of store.database.prepare(`SELECT data FROM events WHERE conversationId=? AND id>? AND kind='metadata'
+  ${includeSuperseded?'':'AND superseded=0'} AND (json_type(data,'$.memoryUse') IS NOT NULL OR json_type(data,'$.memoryHistory') IS NOT NULL OR json_type(data,'$.memoryRecall') IS NOT NULL) ORDER BY id`).all(id,after)) {
   const d=JSON.parse(event.data as string) as {memoryUse?:string;memoryHistory?:string;items?:{recordId?:string;revision?:number}[];memoryRecall?:string;status?:string;count?:number;entries?:{kind?:string;recordId?:string;revision?:number}[]};
   if(d.memoryRecall&&d.status==='completed'&&((d.count??0)>0&&!d.entries||d.entries?.some(e=>e.kind==='memory'&&(!e.recordId||!Number.isSafeInteger(e.revision)))))unknown();
   if(d.memoryUse!=='acknowledged'&&d.memoryHistory!=='inherited')continue;

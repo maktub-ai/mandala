@@ -6,12 +6,14 @@ import type {createMandalaCoordination} from './mandala-coordination';
 import {isRoutingSpecialist} from './mandala-directory';
 
 type Address={targetAgentId:string;targetProjectId:string|null;targetConversationId:string};
-export type CollaborationScope=Address & {runId?:string};
+export type OriginalChatGrant={eventId:number;taskId?:string};
+export type CollaborationScope=Address & {runId?:string;originalChat?:OriginalChatGrant};
 type Candidate=Address & {createdAt:string;state:string;topic:string;request?:string;lastReply?:string;
- openItem?:string;waitingReason?:string;messageId?:string;executionId?:string;runId?:string;taskId?:string;receiptId?:string};
+ openItem?:string;waitingReason?:string;messageId?:string;executionId?:string;runId?:string;taskId?:string;receiptId?:string;originalChats?:OriginalChatGrant[]};
 type Sources={
  messages:ReturnType<typeof createAgentMessages>;coordination:ReturnType<typeof createMandalaCoordination>;
  retiring:(kind:DispatchKind,id:string)=>boolean;authorizeReceiver:(id:string)=>void;receiptSummary:(id:string)=>string;
+ originalChat:(targetId:string,messageId:string)=>OriginalChatGrant|undefined;
 };
 const excerpt=(text:string|undefined,limit:number)=>{
  if(!text)return undefined;
@@ -38,8 +40,12 @@ export function mandalaCollaborationContext(sourceId:string,boundary:number,conf
  const candidates:Candidate[]=[];
  for(const route of sources.messages.recentCollaborations(sourceId,boundary,24)){
   if(!eligible(route)||sources.retiring('message',route.messageId))continue;
-  const {request,lastReply,...address}=route;
-  candidates.push({...address,request:request!==route.topic?request:undefined,lastReply:lastReply??undefined});
+  const {request,lastReply,firstMessageId,replyMessageId,...address}=route;
+  try{
+   const messageIds=new Set([route.messageId,firstMessageId,...(replyMessageId?[replyMessageId]:[])]);
+   const originalChats=[...messageIds].flatMap(id=>{const grant=sources.originalChat(route.targetConversationId,id);return grant?[grant]:[];});
+   candidates.push({...address,request:request!==route.topic?request:undefined,lastReply:lastReply??undefined,originalChats});
+  }catch(error){if(!(error instanceof DomainError&&error.status===403))throw error;}
  }
  for(const route of sources.coordination.recentCollaborations(sourceId,boundary,24)){
   if(!eligible(route)||sources.retiring('execution',route.executionId))continue;
@@ -52,7 +58,7 @@ export function mandalaCollaborationContext(sourceId:string,boundary:number,conf
   candidates.push(candidate);
  }
  const recent=candidates.sort((a,b)=>b.createdAt.localeCompare(a.createdAt)).slice(0,12);
- const encode=(limit:number)=>recent.map(({receiptId,createdAt,topic,request,lastReply,openItem,...address})=>
+ const encode=(limit:number)=>recent.map(({receiptId,createdAt,topic,request,lastReply,openItem,originalChats,...address})=>
   ({...address,targetAgentName:excerpt(config.agents.find(a=>a.id===address.targetAgentId)?.name,Math.min(limit,80)),
    targetProjectName:excerpt(config.projects.find(p=>p.id===address.targetProjectId)?.name,Math.min(limit,80)),
    topic:excerpt(topic,limit),request:excerpt(request,limit),lastReply:excerpt(lastReply,limit),openItem:excerpt(openItem,limit)}));
@@ -64,8 +70,10 @@ export function mandalaCollaborationContext(sourceId:string,boundary:number,conf
    const text=block(rows);
    if(Buffer.byteLength(text)<=maxBytes){
     const included=recent.slice(0,rows.length);
-    const scopes:CollaborationScope[]=included.map(({targetConversationId,targetAgentId,targetProjectId,runId})=>
-     ({targetConversationId,targetAgentId,targetProjectId,...(runId?{runId}:{})}));
+    const scopes:CollaborationScope[]=included.flatMap(({targetConversationId,targetAgentId,targetProjectId,runId,originalChats})=>{
+     const scope={targetConversationId,targetAgentId,targetProjectId,...(runId?{runId}:{})};
+     return originalChats?.length?originalChats.map(originalChat=>({...scope,originalChat})):[scope];
+    });
     return {text,scopes,receiptIds:included.flatMap(row=>row.receiptId?[row.receiptId]:[])};
    }
    if(limit!==36)break;

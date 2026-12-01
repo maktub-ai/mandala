@@ -3,7 +3,7 @@ import {AsyncLocalStorage} from 'node:async_hooks';
 import { createConversationApprovals, type ConversationApprovalScope } from './conversation-approvals';
 import { supportsConversationApproval } from '../shared/approvals';
 import {isRoutingSpecialist,mandalaDirectory,mandalaRoutingDirectory,mandalaTeamContext} from './mandala-directory';
-import {mandalaCollaborationContext,type CollaborationScope} from './mandala-collaborations';
+import {mandalaCollaborationContext,type CollaborationScope,type OriginalChatGrant} from './mandala-collaborations';
 import {boundTaskCriteria} from './task-criteria';
 import {hasOperationOutcome,projectOperationOutcome} from './operation-results';
 import {isDeepStrictEqual} from 'node:util';
@@ -161,7 +161,7 @@ export interface SessionManager {
   sendQueuedInput(id:string,inputId:string,expectedExecutionId?:string|null,interjection?:boolean):Promise<void>;
   isDedicatedConversation(id: string): boolean;
   authorizeConversationRead(id:string):void;
-  authorizeConversationReference(id:string,recipientAgentId:string,recipientProjectId?:string):string[];
+  authorizeConversationReference(id:string,recipientAgentId:string,recipientProjectId?:string,includeSupersededMemory?:boolean):string[];
   callBoundTool(token: string, name: string, args: Record<string, unknown>, commandKey: string): Promise<unknown>;
   listTasks(projectId?: string, controlOnly?: boolean): Task[];
   branch(id: string, eventId: number, text: string): Promise<Conversation>;
@@ -631,6 +631,11 @@ export function createSessionManager(
     }
     return materials;
   }
+  const originalChatGrant=(sourceId:string,messageId:string):OriginalChatGrant|undefined=>{
+    const row=store.database.prepare(`SELECT json_extract(data,'$.originalChatGrant') AS grant FROM events
+      WHERE conversationId=? AND kind='metadata' AND json_extract(data,'$.originalChatFollowUp')=? LIMIT 1`).get(sourceId,messageId);
+    return row?JSON.parse(row.grant as string):undefined;
+  };
   function mayDeliverInquiry(sourceId:string,targetId:string,sourceEventId?:number,messageId?:string,reader?:InquiryReader){
     try {
       const source=chat(sourceId),target=chat(targetId);
@@ -641,7 +646,11 @@ export function createSessionManager(
       const config=JSON.parse(readFileSync(join(home,'config.json'),'utf8')) as Config;
       assertPrimaryInquiryScope(config,source,target.agentId,target.projectId);
       if(sourceEventId!==undefined&&sourceEventId<=mandalaContextBoundary(store,source.id))return false;
-      authorizeInquiryHistory(source.agentId,target.id,undefined,reader??source);
+      const original=messageId?originalChatGrant(source.id,messageId):undefined;
+      if(original){
+        if(messages.get(messageId!).sourceRequestEventId!<=mandalaContextBoundary(store,source.id))return false;
+        authorizeOriginalChat(source,target,original,reader);
+      }else authorizeInquiryHistory(source.agentId,target.id,undefined,reader??source);
       return true;
     }catch{return false;}
   }
@@ -652,7 +661,9 @@ export function createSessionManager(
     const target=row&&store.getConversation(row.target_conversation_id as string);
     if(!target)throw new DomainError('forbidden',403,'Collaboration context unavailable');
     const runId=inquiryExecution(target.id)?.runId as string|undefined;
-    return {targetConversationId:target.id,targetAgentId:target.agentId,targetProjectId:target.projectId||null,...(runId?{runId}:{})};
+    const original=originalChatGrant(sourceId,messageId);
+    return {targetConversationId:target.id,targetAgentId:target.agentId,targetProjectId:target.projectId||null,...(runId?{runId}:{}),
+      ...(original?{originalChat:original}:{})};
   };
   const authorizeInquiryHistory=(readerAgentId:string,targetId:string,linked=inquiryExecution(targetId),reader?:InquiryReader)=>{
     if(linked?.runId){
@@ -666,13 +677,90 @@ export function createSessionManager(
     if(linked&&(linked.state==='cancelled'||handoffs.retiring('execution',linked.id as string)))throw new DomainError('forbidden',403,'The dispatch was withdrawn');
     authorizeInquiryHistory(source.agentId,targetId,linked,source);
   };
-  const assertPrimaryMessageTarget=(sourceId:string,targetId:string)=>{
-    const prior=messages.outgoingRoutes(sourceId,mandalaContextBoundary(store,sourceId),{conversationId:targetId});
-    if(!prior.some(row=>!handoffs.retiring('message',row.messageId as string))&&
-      !coordination.delegatedChats(sourceId,{conversationId:targetId}).some(row=>!handoffs.retiring('execution',row.executionId)))
-      throw new DomainError('forbidden',403,'Follow-up destination unavailable. Confirm the intended conversation before retrying. Omitting targetConversationId would open a new chat.');
-    authorizeFollowUpReceiver(chat(sourceId),targetId);
+  const originalChatUnavailable=()=>new DomainError('forbidden',403,'Original conversation unavailable. Ask the user for its exact title or to add it as a conversation reference.');
+  const isOrdinaryChat=(target:Conversation)=>Boolean(target.agentId&&!target.purpose&&!target.archivedAt&&
+    !messages.isDedicated(target.id)&&!manager.isDedicatedConversation(target.id)&&!store.database.prepare(
+      'SELECT 1 FROM task_executions WHERE conversation_id=? AND superseded_by_execution_id IS NOT NULL LIMIT 1'
+    ).get(target.id));
+  const tasksFromChat=(target:Conversation)=>store.database.prepare(`SELECT id,goal FROM work_tasks
+    WHERE owner_user_id=? AND origin_conversation_id=? AND state<>'cancelled'`).all(root.userId,target.id) as {id:string;goal:string}[];
+  const humanInputPredicate=`(json_type(data,'$.source') IS NULL OR json_extract(data,'$.source.kind')='telegram')
+    AND json_type(data,'$.agentMessage') IS NULL AND json_type(data,'$.task') IS NULL`;
+  const originalChatInput=(source:Conversation,eventId?:number)=>{
+    if(source.purpose!=='mandala-main'||eventId===undefined||eventId<=mandalaContextBoundary(store,source.id))return;
+    const row=store.database.prepare(`SELECT data FROM events WHERE id=? AND conversationId=? AND kind='user'
+      AND superseded=0 AND ${humanInputPredicate}`).get(eventId,source.id);
+    return row?JSON.parse(row.data as string) as {text?:string;referenceItems?:ComposerReferenceItem[]}:undefined;
   };
+  const originalChatKey=(text:string)=>text.normalize('NFKC').toLowerCase().trim().replace(/\s+/g,' ');
+  const namesChat=(text:string,name:string)=>{
+    const key=originalChatKey(name);
+    if(!key)return false;
+    if([['「','」'],['“','”'],['"','"'],['《','》']].some(([open,close])=>text.includes(open+key+close)))return true;
+    if(key.length<4)return false;
+    for(let at=text.indexOf(key);at>=0;at=text.indexOf(key,at+key.length)){
+      if((!/^[a-z0-9]/.test(key)||!/[a-z0-9]/.test(text.charAt(at-1)))&&
+         (!/[a-z0-9]$/.test(key)||!/[a-z0-9]/.test(text.charAt(at+key.length))))return true;
+    }
+    return false;
+  };
+  function requestedOriginalChat(source:Conversation,target:Conversation,eventId?:number):OriginalChatGrant|undefined{
+    const input=originalChatInput(source,eventId);
+    if(!input||eventId===undefined||!isOrdinaryChat(target))return;
+    const referenced=input.referenceItems??[],text=originalChatKey(input.text??'');
+    const selectedChats=referenced.filter(item=>item.kind==='chat');
+    if(selectedChats.length)return selectedChats.some(item=>item.objectId===target.id)?{eventId}:undefined;
+    if(namesChat(text,target.id))return {eventId};
+    const followUp=/追问|继续问|再问|follow[ -]?up|ask again/.test(text);
+    if(!followUp&&!/读|原对话|原会话|历史|之前的对话|旧对话|read|history|original chat|original conversation/.test(text)&&
+       !referenced.some(item=>item.kind==='task'))return;
+    const candidates=store.listConversations().filter(c=>c.agentId!==source.agentId&&isOrdinaryChat(c));
+    const matchingTasks=candidates.flatMap(c=>tasksFromChat(c).filter(task=>namesChat(text,task.id)||namesChat(text,task.goal)||
+      referenced.some(item=>item.kind==='task'&&item.objectId===task.id)).map(task=>({targetId:c.id,taskId:task.id})));
+    if(matchingTasks.length)return matchingTasks.every(item=>item.targetId===target.id)?{eventId,taskId:matchingTasks[0].taskId}:undefined;
+    if(referenced.some(item=>item.kind==='task'))return;
+    const named=candidates.filter(c=>c.title&&namesChat(text,c.title));
+    if(named.length)return named.length===1&&named[0].id===target.id?{eventId}:undefined;
+    if(!followUp)return;
+    // A bare follow-up can reuse one exact original addressed on the immediately preceding human turn.
+    const previous=store.database.prepare(`SELECT id FROM events WHERE conversationId=? AND id<? AND kind='user' AND superseded=0
+      AND ${humanInputPredicate} ORDER BY id DESC LIMIT 1`).get(source.id,eventId);
+    if(!previous||Number(previous.id)<=mandalaContextBoundary(store,source.id))return;
+    const reads=store.database.prepare(`SELECT DISTINCT json_extract(data,'$.collaborationScopes[0]') AS scope FROM events
+      WHERE conversationId=? AND kind='metadata' AND superseded=0 AND json_extract(data,'$.originalChatRead')=?`).all(source.id,previous.id);
+    const scopes=reads.map(row=>JSON.parse(row.scope as string) as CollaborationScope);
+    const sent=messages.outgoingRoutes(source.id,mandalaContextBoundary(store,source.id),{eventIds:[Number(previous.id)]})
+      .filter(row=>!handoffs.retiring('message',row.messageId as string)&&!store.database.prepare('SELECT 1 FROM agent_message_withdrawals WHERE message_id=?').get(row.messageId as string));
+    const targets=new Set([...scopes,...sent].map(row=>row.targetConversationId));
+    if(targets.size!==1||!targets.has(target.id))return;
+    return scopes[0]?.originalChat??(sent.length?originalChatGrant(source.id,sent.at(-1)!.messageId as string):undefined);
+  }
+  const assertPrimaryMessageTarget=(sourceId:string,targetId:string,humanEventId?:number)=>{
+    const source=chat(sourceId),target=store.getConversation(targetId);
+    if(!target||target.archivedAt)throw originalChatUnavailable();
+    const prior=messages.outgoingRoutes(sourceId,mandalaContextBoundary(store,sourceId),{conversationId:targetId})
+      .find(row=>!handoffs.retiring('message',row.messageId as string));
+    const delegated=!prior&&coordination.delegatedChats(sourceId,{conversationId:targetId}).some(row=>!handoffs.retiring('execution',row.executionId));
+    const legacy=prior&&!originalChatGrant(sourceId,prior.messageId as string)||delegated;
+    const original=legacy?undefined:requestedOriginalChat(source,target,humanEventId);
+    if(!legacy&&!original)throw originalChatUnavailable();
+    if(original)authorizeOriginalChat(source,target,original);
+    else authorizeFollowUpReceiver(source,targetId);
+    return original;
+  };
+  function authorizeOriginalChat(source:Conversation,target:Conversation,grant:OriginalChatGrant,reader:InquiryReader=source){
+    if(!isOrdinaryChat(target)||!originalChatInput(source,grant.eventId)||
+       grant.taskId&&!tasksFromChat(target).some(task=>task.id===grant.taskId))throw originalChatUnavailable();
+    authorizeFollowUpReceiver(source,target.id);
+    try{manager.authorizeConversationReference(target.id,reader.agentId,reader.projectId,true);}
+    catch(error){if(error instanceof DomainError&&error.code==='legacy_memory_history_unverified')throw originalChatUnavailable();throw error;}
+    // This path shares conversation text. File-backed context has its own versioned sharing flow.
+    // A later edit cannot make earlier file-derived text safe for a cached read or reply.
+    if(store.database.prepare(`SELECT 1 FROM events WHERE conversationId=? AND
+      (json_array_length(data,'$.sourceVersions')>0 OR json_array_length(data,'$.attachmentFiles')>0
+        OR kind='user' AND json_array_length(data,'$.attachments')>0) LIMIT 1`).get(target.id))
+      throw new DomainError('forbidden',403,'This conversation contains file-backed context. Share the specific file or message using its own reference.');
+  }
   const validateMessageInput=async(input:QueuedInput)=>{
     const marker=input.agentMessage;if(!marker)return;
     if(!messages.eligible(input))throw new DomainError('message_stopped',409,'Message continuation stopped');
@@ -681,7 +769,9 @@ export function createSessionManager(
     if(source.purpose==='mandala-main')assertPrimaryInquiryScope(config,source,target.agentId,target.projectId);
     else if(!project||!project.agentIds.includes(source.agentId)&&!isSystemAgent(config,source.agentId)||!project.agentIds.includes(target.agentId)&&!isSystemAgent(config,target.agentId)||target.projectId!==source.projectId)throw new DomainError('forbidden',403,'Message context unavailable');
     if(source.purpose==='mandala-main'&&marker.direction==='request'){
-      assertPrimaryMessageTarget(source.id,target.id);
+      const original=originalChatGrant(source.id,message.id);
+      if(original)authorizeOriginalChat(source,target,original);
+      else assertPrimaryMessageTarget(source.id,target.id);
       const files=messages.sourceFiles(message.id);
       if(files)authorizeInquiryFiles(files,target.agentId,target.projectId);
     }
@@ -706,7 +796,7 @@ export function createSessionManager(
     const finals = [...messages.values()].filter(message => message.phase === "final_answer");
     const last = [...messages.values()].at(-1);
     return (finals.length ? finals.map(message => message.text).join("\n\n") :
-      (!completedOnly || last?.completed) && last?.phase !== "commentary" && last?.stopReason !== "toolUse" ? last?.text ?? "" : "").trim();
+      (!completedOnly || last?.completed) && (!last?.phase || last.phase === "partial_answer") && last?.stopReason !== "toolUse" ? last?.text ?? "" : "").trim();
   };
   const inquirySettlementCandidates=new Set<string>();
   const closingFailedInquiries=new Set<string>();
@@ -1098,7 +1188,9 @@ export function createSessionManager(
         current.artifacts = createRunArtifacts({store,files,assets,principal:{...root,agentId:boundAgentId,runId:boundRunId},outputRoot,sourceVersions:[...(current.sourceVersions??[]),...receiptSources,...(requestFiles?.refs??[])],downloadableInputs:fileRequests.flatMap(item=>item.refs),maintenanceUpdate:args=>fileMaintenance.updateGate({...root,agentId:boundAgentId,runId:boundRunId},boundProjectId||null,args),async assertActive() {
           const config=await loadConfig();
           if (live.get(id) !== current || current.runId!==boundRunId || !current.invocation || current.stopRequested || current.controller.signal.aborted || tools.get(token)?.invocationId!==boundRunId || chat(id).agentId!==boundAgentId || chat(id).projectId!==before.projectId || !config.agents.some(a=>a.id===boundAgentId) || boundProjectId&&!isSystemAgent(config,boundAgentId)&&!config.projects.find(p=>p.id===boundProjectId)?.agentIds.includes(boundAgentId) || task&&(current.durableRun?.id !== boundRunId || !["running","approval"].includes(store.database.prepare("SELECT state FROM task_runs WHERE id=?").get(boundRunId)?.state as string))) throw new DomainError("forbidden",403,"File execution is not active");
-          authorizeInquiryEvidence(id,mandalaContextBoundary(store,id));
+          const boundary=mandalaContextBoundary(store,id);
+          if(before.purpose==='mandala-main')authorizeReceiptHistory(id,boundAgentId,boundary);
+          authorizeInquiryEvidence(id,boundary);
           if(requestFiles)authorizeInquiryFiles(requestFiles,boundAgentId,boundProjectId);
         }});
       } else current.artifacts = undefined;
@@ -1170,6 +1262,11 @@ export function createSessionManager(
       let teamBudget=4096;
       const collaborations=(latest:Config,budget:number)=>mandalaCollaborationContext(id,mandalaContextBoundary(store,id),latest,{
         messages,coordination,retiring:handoffs.retiring,authorizeReceiver:targetId=>authorizeFollowUpReceiver(before,targetId),
+        originalChat:(targetId,messageId)=>{
+          const grant=originalChatGrant(id,messageId);
+          if(grant)authorizeOriginalChat(before,chat(targetId),grant);
+          return grant;
+        },
         receiptSummary:receiptId=>tasks.authorizeReceiptDelivery({...root,agentId:before.agentId},receiptId,id).summary,
       },budget);
       const mcp: McpServer[] = platformMcp(project, agent!);
@@ -1897,7 +1994,8 @@ export function createSessionManager(
           const reader={...root,agentId};
           tasks.getContextSnapshot(reader,scope.runId);tasks.getRun(reader,scope.runId);
         }
-        authorizeInquiryHistory(agentId,target.id,linked,reader);
+        if(scope.originalChat)authorizeOriginalChat(source,target,scope.originalChat,reader??source);
+        else authorizeInquiryHistory(agentId,target.id,linked,reader);
         verified.add(key);
       }
     }
@@ -2685,7 +2783,7 @@ export function createSessionManager(
         return existing?manager.getAgentMessage(existing.id,source.agentId):undefined;
       };
       const targetProject=primary?input.targetProjectId??'':source.projectId;
-      if(primary&&input.targetConversationId)assertPrimaryMessageTarget(sourceId,input.targetConversationId);
+      const originalChatFollowUp=primary&&input.targetConversationId&&assertPrimaryMessageTarget(sourceId,input.targetConversationId,humanEventId);
       let target=input.targetConversationId?chat(input.targetConversationId):undefined;
       if(target?.purpose==='mandala-main')throw new DomainError('primary_conversation',422,'Primary chat cannot execute messages');
       if(target&&(target.projectId!==targetProject||target.agentId!==input.targetAgentId))throw new DomainError('forbidden',403,'Target unavailable');
@@ -2732,6 +2830,7 @@ export function createSessionManager(
         }
         target??=store.createConversation({...(agent.systemRole==="mandala"?{purpose:"mandala-background" as const,...(!project.id?{cwd:agent.managedWorkspace}:{})}:{}),projectId:project.id,agentId:agent.id,...agentRunDefaults(agent),...location});
         const accepted=messages.create(sourceId,target.id,input,origin,key);
+        if(originalChatFollowUp)store.appendEvent(sourceId,'metadata',{originalChatFollowUp:accepted.id,originalChatGrant:originalChatFollowUp});
         if(input.targetConversationId&&messages.isDedicated(target.id))markConversationProgress(store,target.id,false);
         return {message:accepted,acceptedNew:true};
       });
@@ -2945,13 +3044,13 @@ export function createSessionManager(
       return input;
     },
     authorizeConversationRead,
-    authorizeConversationReference(id,recipientAgentId,recipientProjectId='') {
+    authorizeConversationReference(id,recipientAgentId,recipientProjectId='',includeSupersededMemory=false) {
       authorizeConversationRead(id);
       const source=chat(id);
       const actor={agentId:recipientAgentId,projectId:recipientProjectId};
       authorizeConversationRuns(store.listConversationTaskRuns(id),recipientAgentId);
       authorizeReceiptHistory(id,recipientAgentId,0,actor);
-      if(memoryRuntime)memoryRuntime.memory.history({...root,agentId:recipientAgentId},{projectId:source.projectId||null,items:memoryHistoryReferences(store,id)});
+      if(memoryRuntime)memoryRuntime.memory.history({...root,agentId:recipientAgentId},{projectId:source.projectId||null,items:memoryHistoryReferences(store,id,0,includeSupersededMemory)});
       return authorizeInquiryEvidence(id,0,actor).map(item=>item.messageId);
     },
     isDedicatedConversation: id => Boolean(store.database.prepare("SELECT id FROM task_runs WHERE json_extract(routing,'$.executionConversationId')=? AND json_extract(routing,'$.mode')='dedicated'").get(id)),
@@ -3062,7 +3161,11 @@ export function createSessionManager(
         if(!bound.agentId)throw new DomainError('forbidden',403,'An Agent is required to read an inquiry');
         if(Object.keys(args).some(k=>k!=='messageId')||typeof args.messageId!=='string')throw new DomainError('invalid_message',422,'Message ID required');
         const message=this.getAgentMessage(args.messageId,bound.agentId,bound.projectId);
-        if(message.reply)recordInquiryRead(message.targetConversationId);
+        if(message.reply){
+          if(message.sourceConversationId===bound.conversationId&&originalChatGrant(message.sourceConversationId,message.id))
+            store.appendEvent(bound.conversationId,'metadata',{receiptContext:true,collaborationScopes:[inquiryReplyScope(bound.conversationId,message.id)],invocationId:bound.invocationId});
+          recordInquiryRead(message.targetConversationId);
+        }
         return message;
       }
       if (name.startsWith('skill_')) {
@@ -3129,16 +3232,43 @@ export function createSessionManager(
           authorizeConversationRead(id,true,mandalaWriterBoundary(store,id)?.id??0,bound);
           return c;
         };
-        const listConversations=()=>store.listConversations().filter(c=>{try{canRead(c.id);return (!args.projectId||c.projectId===args.projectId)&&(!args.agentId||c.agentId===args.agentId)&&(!args.query||(c.title??'').toLowerCase().includes(String(args.query).toLowerCase()));}catch(error){if(error instanceof DomainError&&error.status===403)return false;throw error;}}).slice(0,100).map(({id,title,projectId,agentId,status})=>({id,title,projectId,agentId,status}));
+        const conversationInfo=({id,title,projectId,agentId,status}:Conversation)=>({id,title,projectId,agentId,status});
+        const query=String(args.query??'').trim().toLowerCase();
+        const shared=(target:Conversation)=>isSystemAgent(config,source.agentId)?requestedOriginalChat(source,target,runtime.humanEventId):undefined;
+        const listConversations=()=>store.listConversations().filter(c=>{
+          if(args.projectId&&c.projectId!==args.projectId||args.agentId&&c.agentId!==args.agentId||query&&!(c.title??'').toLowerCase().includes(query))return false;
+          try{
+            if(c.agentId===source.agentId)canRead(c.id);
+            else {
+              const original=query&&shared(c);
+              if(!original)return false;
+              assertPrimaryInquiryScope(config,source,c.agentId,c.projectId,false);
+              authorizeOriginalChat(source,c,original,bound);
+            }
+            return true;
+          }catch(error){if(error instanceof DomainError&&error.status===403)return false;throw error;}
+        }).slice(0,100).map(conversationInfo);
         if(name==='task_context')return {conversationId:source.id,project:config.projects.find(v=>v.id===source.projectId)?{id:source.projectId,name:config.projects.find(v=>v.id===source.projectId)!.name}:null,agent:config.agents.find(v=>v.id===source.agentId)?{id:source.agentId,name:config.agents.find(v=>v.id===source.agentId)!.name}:null};
         if(name==='conversation_list')return listConversations();
         if(name==='conversation_read'||name==='conversation_history'){
           if(typeof args.conversationId!=='string')throw new DomainError('invalid_tool_arguments',422,'Conversation ID required');
-          const c=canRead(args.conversationId),after=args.after??0;if(!Number.isSafeInteger(after)||Number(after)<0)throw new DomainError('invalid_tool_arguments',422,'Invalid event cursor');
-          const history=store.listAgentHistory(c.id,Math.max(Number(after),mandalaWriterBoundary(store,c.id)?.id??0),name==='conversation_read');
+          const after=args.after??0;if(!Number.isSafeInteger(after)||Number(after)<0)throw new DomainError('invalid_tool_arguments',422,'Invalid event cursor');
+          const c=chat(args.conversationId),boundary=mandalaWriterBoundary(store,c.id)?.id??0;
+          const crossAgent=c.agentId!==source.agentId;
+          const original=crossAgent?shared(c):undefined;
+          if(crossAgent){
+            if(!original)throw originalChatUnavailable();
+            assertPrimaryInquiryScope(config,source,c.agentId,c.projectId,false);
+            authorizeOriginalChat(source,c,original,bound);
+          }else canRead(c.id);
+          const history=store.listAgentHistory(c.id,Math.max(Number(after),boundary),name==='conversation_read',crossAgent);
+          if(original&&history.length){
+            const scope:CollaborationScope={targetConversationId:c.id,targetAgentId:c.agentId,targetProjectId:c.projectId||null,originalChat:original};
+            store.appendEvent(source.id,'metadata',{receiptContext:true,collaborationScopes:[scope],originalChatRead:runtime.humanEventId,invocationId:bound.invocationId});
+          }
           const events=c.id===source.id?messages.withOutgoingRoutes(c.id,history,mandalaContextBoundary(store,c.id)):history;
-          if(events.length)recordInquiryRead(c.id,mandalaWriterBoundary(store,c.id)?.id??0);
-          return name==='conversation_read'?{conversation:{id:c.id,title:c.title,projectId:c.projectId,agentId:c.agentId,status:c.status},events}:events;
+          if(events.length)recordInquiryRead(c.id,boundary);
+          return name==='conversation_read'?{conversation:conversationInfo(c),events}:events;
         }
         if(name==='task_list'&&isSystemAgent(config,source.agentId)){const observed=await tasks.observeTasks(p);return observed.filter(t=>(!args.projectId||t.projectIds.includes(String(args.projectId)))&&(!args.query||t.goal.toLowerCase().includes(String(args.query).toLowerCase()))&&(!args.conversationId||t.originConversationId===args.conversationId||tasks.listTasks(p).some(own=>own.id===t.id&&own.conversationIds.includes(String(args.conversationId))))).slice(0,100);}
         if(name==='task_read'&&isSystemAgent(config,source.agentId)){if(typeof args.taskId!=='string')throw new DomainError('invalid_tool_arguments',422,'Task ID required');const observed=await tasks.observeTasks(p);const task=observed.find(t=>t.id===args.taskId);if(!task)throw new DomainError('task_not_found',404,'task_not_found');return task;}

@@ -861,6 +861,89 @@ it('continues an earlier primary inquiry in the same worker thread',async()=>{
  expect(store.listConversations()).toHaveLength(2);
  expect(manager.taskService.listTasks({userId:store.ownerUserId})).toEqual([]);
 });
+it('finds an older task-origin conversation, reads its visible history, and delivers a reply from the same thread',async()=>{
+ const {manager,home,chat,store,entries,finish}=await setup(),owner={userId:store.ownerUserId};
+ const {config,revision}=await readConfig(home);
+ await writeConfig(home,{...config,projects:[{id:'render',name:'Rendering',cwd:home,agentIds:['worker'],resources:[],mcp:[],skills:[]}]},revision);
+ const original=await manager.create('render','worker');
+ store.renameConversation(original.id,'Staging rebuild','user');
+ await manager.send(original.id,'The known staging value is FRAME-31.');
+ const first=entries[0];
+ first.options.onEvent({method:'item/agentMessage/delta',params:{threadId:first.native,turnId:first.native+'-turn-1',itemId:'private-note',delta:'private unphased diagnostic'}});
+ first.options.onEvent({method:'item/completed',params:{threadId:first.native,turnId:first.native+'-turn-1',item:{id:'private-note',type:'agentMessage',phase:'analysis',text:'private completed diagnostic'}}});
+ first.options.onEvent({method:'item/completed',params:{threadId:first.native,turnId:first.native+'-turn-1',item:{id:'old-answer',type:'agentMessage',phase:'final_answer',text:'FRAME-31 was saved in the staging plan.'}}});
+ finish(first);
+ store.appendEvent(original.id,'text',{text:'private diagnostic reasoning',phase:'analysis'});
+ store.appendEvent(original.id,'user',{text:'Visible wording',nativeText:'private native prompt'});
+ for(const goal of ['Staging rebuild checklist','Staging verification report']){
+  const task=manager.taskService.createTask(owner,{goal,assigneeAgentId:'worker',originConversationId:original.id},goal);
+  if(goal==='Staging rebuild checklist')manager.taskService.attachExecution(owner,task.id,task.revision,original.id,'attach-existing');
+ }
+ await manager.send(chat.id,'请读取「Staging rebuild checklist」任务对应的原对话，核对之前的值。');
+ const main=entries.at(-1)!;
+ const matches=await manager.callBoundTool(main.token,'conversation_list',{query:'staging',agentId:'worker'},'find-origin');
+ expect(matches).toMatchObject([{id:original.id,projectId:'render',agentId:'worker',title:'Staging rebuild'}]);
+ const history=await manager.callBoundTool(main.token,'conversation_history',{conversationId:original.id},'read-origin');
+ expect(JSON.stringify(history)).toContain('FRAME-31 was saved');
+ expect(JSON.stringify(history)).not.toMatch(/private .*diagnostic|private native prompt/);
+ finish(main);
+ await manager.send(chat.id,'你测试一下追问。');
+ const next=entries.at(-1)!;
+ const request={targetAgentId:'worker',targetProjectId:'render',targetConversationId:original.id,text:'What was the saved staging value?',policy:'resume'};
+ const accepted=await manager.callBoundTool(next.token,'message_ask',request,'ask-origin') as import('../shared/agent-messages').AgentMessage;
+ expect(accepted).toMatchObject({targetConversationId:original.id,followUp:true});
+ finish(next);
+ await expect.poll(()=>entries.find(entry=>entry.input.includes(request.text))?.native).toBe(first.native);
+ const resumed=entries.find(entry=>entry.input.includes(request.text))!;
+ resumed.options.onEvent({method:'item/completed',params:{threadId:resumed.native,turnId:resumed.native+'-turn-'+resumed.turn,item:{id:'follow-up-answer',type:'agentMessage',phase:'final_answer',text:'Confirmed original FRAME-31'}}});
+ finish(resumed);
+ await expect.poll(()=>manager.getAgentMessage(accepted.id).reply).toBe('Confirmed original FRAME-31');
+ await expect.poll(()=>entries.some(entry=>entry.native===main.native&&entry.input.includes('Confirmed original FRAME-31'))).toBe(true);
+ expect(store.listConversations().map(c=>c.id).sort()).toEqual([chat.id,original.id].sort());
+ expect(manager.taskService.listTasks(owner)).toHaveLength(2);
+ finish(entries.at(-1)!);
+ await manager.send(chat.id,'今天你好。');
+ const unrelated=entries.at(-1)!;
+ await expect(manager.callBoundTool(unrelated.token,'conversation_history',{conversationId:original.id},'ambient-read')).rejects.toMatchObject({status:403});
+ await expect(manager.callBoundTool(unrelated.token,'message_ask',request,'ambient-send')).rejects.toMatchObject({status:403});
+ const originTask=manager.taskService.listTasks(owner).find(task=>task.goal==='Staging rebuild checklist')!;
+ manager.taskService.updateTask(owner,originTask.id,originTask.revision,{originConversationId:null},'detach-original-chat');
+ expect(()=>manager.getAgentMessage(accepted.id)).toThrow('Message unavailable');
+});
+
+it('uses a human-selected conversation on the current turn while keeping unrelated history private',async()=>{
+ const {manager,chat,store,entries}=await setup();
+ const original=await manager.create('','worker'),unrelated=await manager.create('','worker');
+ store.appendEvent(original.id,'user',{text:'Only this discussion is selected'});
+ const owner={userId:store.ownerUserId};
+ manager.taskService.createTask(owner,{goal:'Selected document review',originConversationId:original.id},'selected-task');
+ manager.taskService.createTask(owner,{goal:'Unrelated review',originConversationId:unrelated.id},'unrelated-task');
+ const item=(await manager.listComposerReferences(chat.id)).find(item=>item.objectId===original.id&&item.kind==='chat'&&!item.intent)!;
+ await manager.send(chat.id,'读一下我选的这段，再追问原对话',[],[{id:item.id}]);
+ const token=entries.at(-1)!.token;
+ const selected=await manager.callBoundTool(token,'conversation_read',{conversationId:original.id},'selected');
+ expect(JSON.stringify(selected)).toContain('Only this discussion is selected');
+ await expect(manager.callBoundTool(token,'conversation_history',{conversationId:unrelated.id},'unrelated')).rejects.toMatchObject({status:403});
+ const args={targetAgentId:'worker',targetProjectId:null,text:'Follow up',policy:'notify'};
+ await expect(manager.callBoundTool(token,'message_ask',{...args,targetConversationId:unrelated.id},'wrong-target')).rejects.toMatchObject({status:403});
+ expect(await manager.callBoundTool(token,'message_ask',{...args,targetConversationId:original.id},'selected-target')).toMatchObject({targetConversationId:original.id});
+});
+
+it('keeps unreadable file evidence out of a selected old conversation read and follow-up',async()=>{
+ const {manager,chat,store,entries}=await setup();
+ const original=await manager.create('','worker');
+ store.appendEvent(original.id,'user',{text:'Attached file',attachments:['old-file-without-readable-provenance']});
+ store.database.prepare("UPDATE events SET superseded=1 WHERE conversationId=? AND kind='user'").run(original.id);
+ store.appendEvent(original.id,'text',{text:'Result derived from file'});
+ const item=(await manager.listComposerReferences(chat.id)).find(item=>item.objectId===original.id&&item.kind==='chat'&&!item.intent)!;
+ await manager.send(chat.id,'Read this conversation and ask about the result',[],[{id:item.id}]);
+ const token=entries.at(-1)!.token;
+ await expect(manager.callBoundTool(token,'conversation_history',{conversationId:original.id},'protected-history')).rejects.toMatchObject({status:403});
+ await expect(manager.callBoundTool(token,'message_ask',{targetAgentId:'worker',targetProjectId:null,
+  targetConversationId:original.id,text:'Give me the result'},'protected-follow-up')).rejects.toMatchObject({status:403});
+ expect(manager.listUserInputs(original.id)).toEqual([]);
+});
+
 it('queues a primary clarification on its running delegated execution and preserves Task acceptance',async()=>{
  const {manager,chat,store,entries,finish}=await setup(),root={userId:store.ownerUserId};
  await manager.send(chat.id,'Track the report investigation');const token=entries[0].token;

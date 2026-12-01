@@ -37,7 +37,7 @@ export interface Store {
   listContextEvents(id: string, kind: 'user' | 'metadata', afterId: number): DisplayEvent[];
   historyWindowStart(id: string, before: number, turns: number): number | null;
   listEarlierEvents(id: string, from: number, before: number, compact?: boolean): DisplayEvent[];
-  listAgentHistory(id: string, afterId: number, latest: boolean): DisplayEvent[];
+  listAgentHistory(id: string, afterId: number, latest: boolean, visibleOnly?:boolean): DisplayEvent[];
   replaceHistory(id: string, fromEventId: number, nativeId: string | null): number;
   createTask(input: Pick<Task, "projectId" | "sourceConversationId" | "targetConversationId" | "kind" | "request"> & Pick<Task, "continuationEpoch" | "autoResume">): Task;
   getTask(id: string): Task | undefined;
@@ -382,23 +382,32 @@ export function openStore(home: string, maintenanceToken?:symbol): Store {
         WHERE conversationId=? AND id>=? AND id<? AND superseded=0 ${compact ? 'AND '+compactHistory : ''} ORDER BY id`)
         .all(id, from, before, ...(compact ? [before] : [])).map(decodeEvent);
     },
-    listAgentHistory(id, afterId, latest) {
+    listAgentHistory(id, afterId, latest, visibleOnly = false) {
+      // Apply visibility before the limit so a run with many internal events cannot hide the next message.
+      const visible = `AND (
+        kind='user' AND (json_type(data,'$.source') IS NULL OR json_extract(data,'$.source.kind')='telegram')
+          AND json_type(data,'$.agentMessage') IS NULL AND json_type(data,'$.task') IS NULL AND json_type(data,'$.text')='text'
+        OR kind='text' AND json_type(data,'$.itemId') IS NULL AND json_type(data,'$.text')='text'
+          AND coalesce(json_extract(data,'$.phase'),'') IN ('','final_answer','partial_answer','commentary')
+        OR kind='tool' AND coalesce(json_extract(data,'$.params.item.phase'),'') IN ('','final_answer','partial_answer','commentary')
+      )`;
       const rows = db.prepare(`SELECT id,conversationId,kind,data,createdAt FROM events
         WHERE conversationId=? AND id>? AND superseded=0 AND
           (kind IN ('user','text','status') OR (kind='metadata' AND json_extract(data,'$.inTurnQuestionReply')=1)
             OR (kind='tool' AND json_extract(data,'$.method')='item/completed'
             AND json_extract(data,'$.params.item.type')='agentMessage' AND json_type(data,'$.params.item.text')='text'))
-        ORDER BY id ${latest ? "DESC" : "ASC"} LIMIT 200`).all(id, afterId);
+        ${visibleOnly ? visible : ''} ORDER BY id ${latest ? "DESC" : "ASC"} LIMIT 200`).all(id, afterId);
       if (latest) rows.reverse();
       return rows.map(row => ({ ...row, data: JSON.parse(row.data as string) }) as DisplayEvent).flatMap(event => {
         if(event.kind==='metadata'){
           const {nativeText,...data}=event.data as {nativeText?:string};
           return [{...event,data}];
         }
-        if (["user", "text", "status"].includes(event.kind)) return [event];
+        if (event.kind==='user'||event.kind==='text')return [visibleOnly?{...event,data:{text:(event.data as {text:string}).text}}:event];
+        if(event.kind==='status')return [event];
         const data = event.data as { method?: string; runId?: string; params?: { item?: { id: string; type: string; text?: string; phase?: string } } }, item = data.params?.item;
         return event.kind === "tool" && data.method === "item/completed" && item?.type === "agentMessage" && typeof item.text === "string"
-          ? [{ ...event, kind: "text" as const, data: { text: item.text, itemId: item.id, phase: item.phase, runId: data.runId, snapshot: true } }] : [];
+          ? [{ ...event, kind: "text" as const, data: visibleOnly?{text:item.text}:{ text: item.text, itemId: item.id, phase: item.phase, runId: data.runId, snapshot: true } }] : [];
       });
     },
     replaceHistory(id, fromEventId, nativeId) {

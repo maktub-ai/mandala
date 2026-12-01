@@ -222,13 +222,13 @@ export function createAgentMessages(store:Store,enqueue:(conversationId:string,t
    return db.prepare(`WITH threads AS (
     SELECT c.id,min(m.rowid) AS first,max(m.rowid) AS latest,max(CASE WHEN m.reply IS NOT NULL THEN m.rowid END) AS answered
     ${currentOutgoing} GROUP BY c.id ORDER BY latest DESC LIMIT ?)
-    SELECT substr(first.text,1,400) AS topic,m.id AS messageId,
+    SELECT substr(first.text,1,400) AS topic,m.id AS messageId,first.id AS firstMessageId,answered.id AS replyMessageId,
      substr(m.text,1,400) AS request,m.state,m.created_at AS createdAt,
      CASE WHEN length(answered.reply)>640 THEN substr(answered.reply,1,280)||'…'||substr(answered.reply,-359) ELSE answered.reply END AS lastReply,
      c.id AS targetConversationId,json_extract(c.data,'$.agentId') AS targetAgentId,nullif(json_extract(c.data,'$.projectId'),'') AS targetProjectId
     FROM threads t JOIN conversations c ON c.id=t.id JOIN agent_messages first ON first.rowid=t.first
     JOIN agent_messages m ON m.rowid=t.latest LEFT JOIN agent_messages answered ON answered.rowid=t.answered ORDER BY t.latest DESC`)
-    .all(sourceId,boundary,limit) as {topic:string;messageId:string;request:string;state:string;createdAt:string;
+    .all(sourceId,boundary,limit) as {topic:string;messageId:string;firstMessageId:string;replyMessageId:string|null;request:string;state:string;createdAt:string;
       lastReply:string|null;targetConversationId:string;targetAgentId:string;targetProjectId:string|null}[];
   },
   withOutgoingRoutes(sourceId:string,events:DisplayEvent[],boundary:number):DisplayEvent[]{
