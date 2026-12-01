@@ -1,10 +1,11 @@
-import { createServer, request as httpRequest, type IncomingMessage, type ServerResponse } from 'node:http';
+import { createServer, type IncomingMessage, type ServerResponse } from 'node:http';
 import { createHmac, timingSafeEqual } from 'node:crypto';
 import { readFile, stat } from 'node:fs/promises';
 import { writeFileSync, renameSync, existsSync, unlinkSync, mkdirSync, statSync, readFileSync } from 'node:fs';
 import { join, resolve, sep, extname } from 'node:path';
 import type { IdleStopResult } from '../desktop/service-discovery';
 import { readJsonBody } from './http-body';
+import { fetchLoopback, requestLoopback } from '../desktop/loopback-http';
 import { validateControlUrl } from './computer-connector';
 import { systemComputerName } from './computer-name';
 import { openDesktopAccounts, desktopPartition, validateDesktopLease, type DesktopLease } from './desktop-accounts';
@@ -103,7 +104,7 @@ export function createDesktopGateway(options:{root:string;setupToken:string;cont
    if(path==='/auth/session'&&req.method==='GET'){
     if(changing)return json(res,409,{error:'Account transition in progress'});
     if(!signed)return json(res,200,{mode:'desktop',user:null,partition:'signin',setupAvailable:setup});
-    let connection=null;try{const w=await start();const r=await request(w.origin+'/auth/session',{headers:{Cookie:w.cookie,'X-Mandala-Gateway-Key':w.key},signal:AbortSignal.timeout(5000)});connection=(await r.json()).connection;}catch{return json(res,503,{error:'Account workspace could not start. Existing work may still be running; stop it before claiming its data.'});}
+    let connection=null;try{const w=await start();const r=await fetchLoopback(w.origin+'/auth/session',{headers:{Cookie:w.cookie,'X-Mandala-Gateway-Key':w.key},signal:AbortSignal.timeout(5000)});connection=(await r.json()).connection;}catch{return json(res,503,{error:'Account workspace could not start. Existing work may still be running; stop it before claiming its data.'});}
     if(!stillSigned())return json(res,401,{error:'Sign in required'});
     return json(res,200,{mode:'desktop',user:signed.user,partition:desktopPartition(signed.user.id),csrfToken:signed.csrfToken,expiresAt:signed.expiresAt,computerName,connection});
    }
@@ -172,7 +173,7 @@ export function createDesktopGateway(options:{root:string;setupToken:string;cont
     if(path==='/auth/connect'&&req.method==='POST'){
      if(linking)return json(res,409,{error:'Computer connection in progress'});
      linking=true;try {
-     const w=await start(),current=await request(w.origin+'/auth/session',{headers:{Cookie:w.cookie,'X-Mandala-Gateway-Key':w.key}}).then(r=>r.json());
+     const w=await start(),current=await fetchLoopback(w.origin+'/auth/session',{headers:{Cookie:w.cookie,'X-Mandala-Gateway-Key':w.key},signal:AbortSignal.timeout(5000)}).then(r=>r.json());
      if(!stillSigned())return json(res,401,{error:'Sign in required'});
      if(current.connection)return json(res,409,{error:'This account is already connected'});
      const b=await body();if(!stillSigned())return json(res,401,{error:'Sign in required'});
@@ -195,7 +196,7 @@ export function createDesktopGateway(options:{root:string;setupToken:string;cont
     // can remain open while idle and will close during normal shutdown.
     let awaitingReply = true;
     const replied = () => { if (awaitingReply) { awaitingReply = false; forwarding--; } };
-    const upstream=httpRequest(w.origin+(browserView?workerUrl.pathname+workerUrl.search:req.url??'/'),{method:req.method,headers},reply=>{if (!mutation) replied();const h={...reply.headers};delete h['set-cookie'];res.writeHead(reply.statusCode??502,h);reply.pipe(res);});
+    const upstream=requestLoopback(w.origin+(browserView?workerUrl.pathname+workerUrl.search:req.url??'/'),{method:req.method,headers},reply=>{if (!mutation) replied();const h={...reply.headers};delete h['set-cookie'];res.writeHead(reply.statusCode??502,h);reply.pipe(res);});
     forwarding++;
     streams.add(res);res.on('close',()=>{streams.delete(res);upstream.destroy();});upstream.once('close', replied);upstream.on('error',()=>{if(!res.headersSent)json(res,502,{error:'Workspace unavailable'});else res.destroy();});req.pipe(upstream);return;
    }

@@ -52,7 +52,7 @@ async function fixture(pending = false, platform = 'darwin', dark = false, initi
   (electron.session as any).fromPartition=()=>electron.session.defaultSession;
   const service = { home: '/private/tmp/synthetic-mandala-runtime', child, origin: 'http://127.0.0.1:54321' };
   const commandCalls:string[]=[];
-  const runtime = { backgroundLaunchArgument: '--mandala-background', registerMacLoginStartup() {},
+  const runtime = { fetchLoopback:gatewayFetch, backgroundLaunchArgument: '--mandala-background', registerMacLoginStartup() {},
     loginStartupPaused: () => loginStartupPaused, setLoginStartupPaused: (_home: string, paused: boolean) => { loginStartupPaused = paused; },
     claimServiceHome: () => ({release(){}}), RuntimeShutdownTimeout: Error, readRuntimeBuild: () => packaged ? { version: '1.0.0', commit: 'a'.repeat(40) } : undefined, desktopCliStatus:()=>{commandCalls.push('status');return {installed:false};},installDesktopCli:()=>{commandCalls.push('install');return {installed:true};},resolveDesktopHome: () => '/private/tmp/synthetic', desktopEnvironment: () => ({}), loginShellPath: async () => '', assertHomeAvailable() {}, prepareDesktopHome() {}, connectOrStartService: (_options: any) => { runtimeStarts++; return pending ? new Promise(r => resolveStart = r) : Promise.resolve(service); }, stopBackgroundServiceIfIdle: async () => { events.idleStop++; return startup.idleStop ?? 'accepted'; }, stopBackgroundService: async () => { events.stop++; child.exitCode = 0; child.emit('exit', 0); }, forceStopService: async () => {}, allowedNavigation: (url: string, origin: string) => url.startsWith(origin + '/'), readDesktopPreferences:()=>({...preferences}),writeDesktopPreference:(_home:string,key:string,value:string)=>{if(key==='unknown')throw Error('Invalid key');preferences[key]=value;},readDesktopAppearance: () => appearance, writeDesktopAppearance: (_home: string, value: string) => { if (value === 'invalid') throw Error('Invalid appearance'); appearance = value; } };
   vm.runInNewContext(source, { require: (p: string) => p === 'electron' ? electron : p === './runtime.cjs' ? runtime : p === './updates.cjs' ? require('../desktop/updates.cjs') : p === './local-update.cjs' ? { createLocalUpdate: () => localUpdate } : p === './public-mac-update.cjs' ? { createPublicMacUpdate: () => startup.publicUpdate ?? null } :
@@ -189,7 +189,7 @@ test('opens a library file with a scoped browser link from the signed-in gateway
   f.browserLinks.issuedUrl = view + '&grant=synthetic';
   f.externalLink(view); await tick();
   expect(f.browserLinks.requests).toEqual([{url:view, options:expect.objectContaining({
-    method:'POST', redirect:'error', headers:{Origin:origin, Cookie:'mandala_desktop=synthetic-desktop', 'X-Mandala-File-Link':'1'},
+    method:'POST', signal:expect.any(AbortSignal), headers:{Origin:origin, Cookie:'mandala_desktop=synthetic-desktop', 'X-Mandala-File-Link':'1'},
   })}]);
   expect(f.browserLinks.opened).toEqual([f.browserLinks.issuedUrl]);
   f.externalLink(view, {senderFrame:{url:origin + '/'}}); f.externalLink(origin + '/library'); await tick();

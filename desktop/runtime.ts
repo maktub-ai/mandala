@@ -1,3 +1,4 @@
+export { fetchLoopback } from './loopback-http';
 export { backgroundLaunchArgument, loginStartupPaused, setLoginStartupPaused, registerMacLoginStartup } from './login-startup';
 export { readRuntimeBuild } from './service-discovery';
 export { claimServiceHome } from '../server/service-home-lock';

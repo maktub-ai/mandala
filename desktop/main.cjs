@@ -2,7 +2,7 @@ const { app, BrowserWindow, Menu, Tray, Notification, nativeImage, nativeTheme, 
 const { homedir } = require('node:os');
 const { join, isAbsolute, resolve } = require('node:path');
 const { lstatSync, statSync, readFileSync, writeFileSync } = require('node:fs');
-const { resolveDesktopHome, desktopEnvironment, loginShellPath, prepareDesktopHome, connectOrStartService, claimServiceHome, stopBackgroundService, stopBackgroundServiceIfIdle, readRuntimeBuild, RuntimeShutdownTimeout, allowedNavigation, readDesktopAppearance, writeDesktopAppearance, readDesktopPreferences, writeDesktopPreference, desktopCliStatus, installDesktopCli, backgroundLaunchArgument, loginStartupPaused, setLoginStartupPaused, registerMacLoginStartup } = require('./runtime.cjs');
+const { fetchLoopback, resolveDesktopHome, desktopEnvironment, loginShellPath, prepareDesktopHome, connectOrStartService, claimServiceHome, stopBackgroundService, stopBackgroundServiceIfIdle, readRuntimeBuild, RuntimeShutdownTimeout, allowedNavigation, readDesktopAppearance, writeDesktopAppearance, readDesktopPreferences, writeDesktopPreference, desktopCliStatus, installDesktopCli, backgroundLaunchArgument, loginStartupPaused, setLoginStartupPaused, registerMacLoginStartup } = require('./runtime.cjs');
 const { createUpdateController } = require('./updates.cjs');
 const { createLocalUpdate } = require('./local-update.cjs');
 const { createPublicMacUpdate } = require('./public-mac-update.cjs');
@@ -150,7 +150,7 @@ async function start() {
   setLoginStartupPaused(home, false);
   try { registerLoginStartup(); }
   catch (error) { console.error('Mandala could not register startup at login', error.message); }
-  const bootstrapResponse=await fetch(service.origin+'/auth/desktop/bootstrap',{headers:{'X-Mandala-Launcher':service.setupToken}});
+  const bootstrapResponse=await fetchLoopback(service.origin+'/auth/desktop/bootstrap',{signal:AbortSignal.timeout(10000),headers:{'X-Mandala-Launcher':service.setupToken}});
   if(!bootstrapResponse.ok)throw Error('Could not verify desktop account');
   const bootstrap=await bootstrapResponse.json(), profileHome=bootstrap.home;
   const partition='persist:mandala-account-'+bootstrap.partition, browserSession=session.fromPartition(partition);
@@ -319,8 +319,8 @@ async function start() {
       if (url.origin !== service.origin) { await shell.openExternal(url.href); return; }
       if (!libraryViewPath.test(url.pathname)) return;
       if (!bootstrap.token) throw Error('No desktop account session');
-      const response = await fetch(url.href, {
-        method: 'POST', redirect: 'error', signal: AbortSignal.timeout(10_000),
+      const response = await fetchLoopback(url.href, {
+        method: 'POST', signal: AbortSignal.timeout(10_000),
         headers: { Origin: service.origin, Cookie: 'mandala_desktop=' + bootstrap.token, 'X-Mandala-File-Link': '1' },
       });
       if (!response.ok) throw Error('Library file unavailable');

@@ -1,6 +1,7 @@
 import { createHmac, randomBytes, timingSafeEqual } from 'node:crypto';
 import { lstatSync, readFileSync, writeFileSync, unlinkSync } from 'node:fs';
 import { join } from 'node:path';
+import { fetchLoopback } from './loopback-http';
 import type { IncomingMessage, ServerResponse } from 'node:http';
 import { ownedPrivatePath } from '../cli/private-path.mjs';
 
@@ -100,8 +101,7 @@ export function handleServiceControl(record: ServiceRecord, req: IncomingMessage
 export class ServiceStartingError extends Error {}
 export async function controlService(record: ServiceRecord, action: ServiceAction): Promise<ServiceReply> {
   const nonce = `${Date.now()}:${randomBytes(32).toString('hex')}`;
-  const response = await fetch(record.origin + serviceControlPath, { method: methods[action], redirect: 'error', signal: AbortSignal.timeout(10000), headers: { 'x-mandala-nonce': nonce, 'x-mandala-proof': serviceProof(record, `${action}:${nonce}`) } });
-  await response.body?.cancel();
+  const response = await fetchLoopback(record.origin + serviceControlPath, { method: methods[action], signal: AbortSignal.timeout(10000), headers: { 'x-mandala-nonce': nonce, 'x-mandala-proof': serviceProof(record, `${action}:${nonce}`) } });
   if (response.status === 503) throw new ServiceStartingError('The background runtime is still starting.');
   const signature = `reply:${action}:${nonce}`;
   const verify = (header: string, message: string) => matches(response.headers.get(header) ?? '', serviceProof(record, message));
