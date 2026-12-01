@@ -94,7 +94,7 @@ export default function MandalaCollabTab({conversationId,config,goals,tasks,rows
    <div className="mandala-collab-task-head">
     <button type="button" className="mandala-collab-task-toggle" aria-expanded={open} disabled={!chats.length} aria-label={(open?t('收起 ','Collapse '):t('展开 ','Expand '))+title} onClick={()=>toggleTask(task.id,!open)}><Icon name={open?'chevronDown':'chevronRight'} size={14}/></button>
     <Icon name="plan" size={14}/>
-    <a className="mandala-collab-task-title" href={href} title={title} onClick={follow(href)}>{title}</a>
+    <a className="mandala-collab-task-title" draggable={false} href={href} title={title} onClick={follow(href)}>{title}</a>
     {reference('task',task.id,title)}
    </div>
    {/* The second line carries everything about the Task, so its title keeps the whole first line. Review happens in the Task itself. */}

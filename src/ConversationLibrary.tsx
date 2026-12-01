@@ -91,12 +91,14 @@ export default function ConversationLibrary({ chats, projects, agents, selectedI
     const time = sort === "created" ? chat.createdAt : chat.updatedAt || chat.createdAt;
     const state = t(statuses[chat.status]);
     const notable = ["running", "approval", "error"].includes(chat.status);
+    const canDrag=referenceable(chat.id);
+    const tooltip=[title, agent, project, groupName, location?.machineName, location?.host, location?.cwd ?? environment.cwd, runtimeLabel(chat.cli), state].filter(Boolean).join(" · ");
     return <li key={chat.id} className={"library-item " + (selectedId === chat.id ? "active " : "") + ""}>
       <Button className={"chat-link library-open " + (selectedId === chat.id ? "active" : "")} onClick={() => onOpen(chat.id)}
-        draggable={referenceable(chat.id)} onDragStart={event=>{if(!referenceable(chat.id))return;event.stopPropagation();event.dataTransfer.setData(conversationDragType,chat.id);event.dataTransfer.effectAllowed='copy';}}
+        draggable={canDrag} onDragStart={event=>{if(!canDrag)return;event.stopPropagation();event.dataTransfer.setData(conversationDragType,chat.id);event.dataTransfer.effectAllowed='copy';}}
         onContextMenu={event=>{event.preventDefault();openMenu(chat,event.currentTarget,{x:event.clientX,y:event.clientY});}}
         aria-label={title} aria-describedby={"library-context-" + chat.id + " library-status-" + chat.id} aria-current={selectedId === chat.id ? "page" : undefined}
-        title={[title, agent, project, groupName, location?.machineName, location?.host, location?.cwd ?? environment.cwd, runtimeLabel(chat.cli), state].filter(Boolean).join(" · ")}>
+        title={canDrag ? tooltip+'\n'+localize('拖入输入框可引用此对话','Drag into the composer to reference this conversation') : tooltip}>
         <span className="library-avatar-slot" title={agent} aria-hidden="true">{agentIdentity ? <IdentityAvatar identity={agentIdentity} kind="agent" size={28} /> : <span className="library-avatar-placeholder"><Icon name="terminal" size={16} /></span>}</span>
         <span className="library-row-content"><span className="library-item-heading"><strong>{title}</strong>
           {notable && <span className={"library-status-icon " + chat.status} title={state}>{chat.status === "running" ? <span className="status-dot running" /> : <Icon name={chat.status === "approval" ? "approval" : "error"} size={13} />}</span>}

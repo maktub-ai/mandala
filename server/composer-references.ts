@@ -27,7 +27,7 @@ export function validateComposerReferenceSelections(value: unknown): ComposerRef
   return value;
 }
 
-async function catalog(input: Input): Promise<Entry[]> {
+async function catalog(input: Input, selectedIds?: ReadonlySet<string>): Promise<Entry[]> {
   const { store, manager, config, home } = input;
   if (input.conversationId) manager.authorizeConversationRead(input.conversationId);
   const conversation = input.conversationId ? store.getConversation(input.conversationId) : input.preview;
@@ -53,16 +53,28 @@ async function catalog(input: Input): Promise<Entry[]> {
     const data={projectId:target.id,name:target.name,agentIds:target.agentIds};
     entries.push({item:{id:identity('project',target.id),objectId:target.id,kind:'project',name:target.name,source:'Project',detail:`${target.agentIds.length} Agents`,status:'available'},context:`Project metadata only; this reference grants no resource, memory or artifact access and starts no work.\n${JSON.stringify(data)}`});
   }
-  for (const target of store.listConversations().filter(target=>!target.archivedAt && (main || target.agentId===agent.id || project.id && target.projectId===project.id))) {
+  for (const target of store.listConversations().filter(target=>!target.archivedAt)) {
     try {
       manager.authorizeConversationRead(target.id);
       const data={conversationId:target.id,title:target.title,projectId:target.projectId,agentId:target.agentId,status:target.status};
       const detail=[config.agents.find(peer=>peer.id===target.agentId)?.name,config.projects.find(peer=>peer.id===target.projectId)?.name].filter(Boolean).join(' · ')||target.id;
-      if(main || target.agentId===agent.id) {
+      let canReadHistory=main;
+      if(!main && target.agentId===agent.id) {
         try {
-          if(!main)manager.authorizeConversationReference(target.id,agent.id,project.id);
-          entries.push({item:{id:identity('chat',target.id),objectId:target.id,kind:'chat',name:target.title||'Untitled conversation',source:'Chat',detail,status:'available'},context:`Conversation metadata only. Use the exact conversationId to read accessible history when the user's request requires it. Full history retains its existing Agent and resource permissions. This reference does not grant access or start work.\n${JSON.stringify(data)}`});
+          manager.authorizeConversationReference(target.id,agent.id,project.id);
+          canReadHistory=true;
         }catch(error){if(!(error instanceof DomainError)||error.status!==403)throw error;}
+      }
+      if(canReadHistory) {
+        entries.push({item:{id:identity('chat',target.id),objectId:target.id,kind:'chat',name:target.title||'Untitled conversation',source:'Chat',detail,status:'available'},context:`Conversation metadata only. Use the exact conversationId to read accessible history when the user's request requires it. Full history retains its existing Agent and resource permissions. This reference does not grant access or start work.\n${JSON.stringify(data)}`});
+      }
+      if(target.purpose!=='mandala-main') {
+        const id=identity('chat',{id:target.id,intent:'link'});
+        // Keep an already selected link usable when history later becomes readable.
+        if(!canReadHistory || selectedIds?.has(id)) {
+          entries.push({item:{id,objectId:target.id,kind:'chat',intent:'link',name:target.title||'Untitled conversation',source:'Chat',detail,status:'available'},
+            context:`The user linked this conversation by identity. Use the metadata as context. Existing history, memory and artifact permissions apply, and the link alone authorizes no collaboration or task execution.\n${JSON.stringify(data)}`});
+        }
       }
       const recipient=config.agents.find(peer=>peer.id===target.agentId&&!peer.archivedAt);
       if(project.id&&!project.archivedAt&&agent.id&&!agent.archivedAt&&
@@ -171,7 +183,7 @@ export async function listComposerReferences(input: Input): Promise<ComposerRefe
 export async function resolveComposerReferences(input: Input, selection: ComposerReferenceSelection[]): Promise<{ items: ComposerReferenceItem[]; context: string; inquiryEvidenceIds?:string[] }> {
   const selected = validateComposerReferenceSelections(selection);
   if (!selected.length) return { items: [], context: "" };
-  const entries = await catalog(input);
+  const entries = await catalog(input, new Set(selected.map(item=>item.id)));
   const resolved = selected.map(({ id }) => {
     const entry = id.startsWith('message:') ? messageEntry(input,id) : entries.find(entry => entry.item.id === id);
     if (!entry || ["unavailable", "disabled"].includes(entry.item.status)) throw unavailable();

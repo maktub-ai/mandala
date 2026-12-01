@@ -26,7 +26,7 @@ function parseDraft(value: unknown, scope: DraftScope): ComposerDraft {
   const ref = fields(item,['id','kind','name','source','detail','status','objectId','intent']); text(ref.id,2000,false);
   for(const key of ['kind','name','source','detail','status','objectId'])if(ref[key]!==undefined)text(ref[key],key==='detail'&&ref.kind==='message'?64000:4000);
   if(ref.kind!==undefined && !['skill','mcp','task','agent','project','chat','message','command'].includes(ref.kind))invalid();
-  if(ref.intent!==undefined&&(ref.kind!=='chat'||ref.intent!=='inquiry'))invalid();
+  if(ref.intent!==undefined&&(ref.kind!=='chat'||!['inquiry','link'].includes(ref.intent)))invalid();
   return ref as ComposerDraft['references'] extends (infer T)[] | undefined ? T : never;
  });
  if(data.attachments !== undefined)result.attachments = list(data.attachments).map(item => {

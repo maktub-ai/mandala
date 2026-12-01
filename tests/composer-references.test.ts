@@ -115,7 +115,7 @@ it("offers an inquiry to a peer conversation without forwarding its private hist
   const input=args(source.id),items=await listComposerReferences(input);
   const inquiry=items.find(item=>item.kind==='chat'&&item.objectId===target.id&&item.intent==='inquiry');
   expect(inquiry).toBeDefined();
-  expect(items.some(item=>item.kind==='chat'&&item.objectId===target.id&&item.intent!=='inquiry')).toBe(false);
+  expect(items.filter(item=>item.kind==='chat'&&item.objectId===target.id).map(item=>item.intent)).toEqual(['link','inquiry']);
   const resolved=await resolveComposerReferences(input,[{id:inquiry!.id}]);
   expect(resolved.context).toContain('message_ask');
   expect(resolved.context).toContain(target.id);
@@ -137,13 +137,46 @@ it("keeps read and inquiry IDs distinct and rejects an archived inquiry target",
   await expect(resolveComposerReferences(input,[{id:inquiry.id}])).rejects.toThrow('Reference changed');
 });
 
-it("does not offer or resolve an inquiry to a conversation in another project",async()=>{
+it("references a conversation in another project by identity without granting history or inquiry",async()=>{
   config.agents.push({id:'b',name:'Reviewer',instructions:'',defaultCli:'codex',models:{},mcp:[],skills:[]});config.projects[0].agentIds.push('b');
   config.projects.push({...config.projects[0],id:'q',name:'Other project',agentIds:['b']});
   const source=await manager.create('p','a'),target=await manager.create('q','b'),input=args(source.id);
-  expect((await listComposerReferences(input)).some(item=>item.objectId===target.id&&item.intent==='inquiry')).toBe(false);
+  store.renameConversation(target.id,'Other project planning');
+  store.appendEvent(target.id,'user',{text:'PRIVATE OTHER PROJECT TRANSCRIPT'});
+  const visible=(await listComposerReferences(input)).filter(item=>item.objectId===target.id);
+  expect(visible).toHaveLength(1);
+  expect(visible[0]).toMatchObject({kind:'chat',intent:'link',name:'Other project planning'});
+  const resolved=await resolveComposerReferences(input,[{id:visible[0].id}]);
+  expect(resolved.context).toContain(target.id);
+  expect(resolved.context).toContain('Other project planning');
+  expect(resolved.context).not.toMatch(/message_ask|PRIVATE OTHER PROJECT TRANSCRIPT/);
   const forged='chat:'+createHash('sha256').update(JSON.stringify({id:target.id,intent:'inquiry'})).digest('hex');
   await expect(resolveComposerReferences(input,[{id:forged}])).rejects.toThrow('Reference changed');
+  const revoke=vi.spyOn(manager,'authorizeConversationRead').mockImplementation(id=>{
+    if(id===target.id)throw new DomainError('forbidden',403,'Conversation unavailable');
+  });
+  try {
+    expect((await listComposerReferences(input)).some(item=>item.objectId===target.id)).toBe(false);
+    await expect(resolveComposerReferences(input,[{id:visible[0].id}])).rejects.toThrow('Reference changed');
+  } finally {
+    revoke.mockRestore();
+  }
+});
+
+it("keeps an existing conversation link usable when history becomes readable",async()=>{
+  const source=await manager.create('p','a'),target=await manager.create('p','a'),input=args(source.id);
+  const restricted=vi.spyOn(manager,'authorizeConversationReference').mockImplementation(id=>{
+    if(id===target.id)throw new DomainError('forbidden',403,'History unavailable');
+    return [];
+  });
+  const link=(await listComposerReferences(input)).find(item=>item.objectId===target.id&&item.intent==='link');
+  restricted.mockRestore();
+  expect(link).toBeDefined();
+  const options=(await listComposerReferences(input)).filter(item=>item.objectId===target.id);
+  expect(options.map(item=>item.intent)).toEqual([undefined,'inquiry']);
+  const resolved=await resolveComposerReferences(input,[{id:link!.id}]);
+  expect(resolved.items).toEqual([link]);
+  expect(resolved.context).toContain('The user linked this conversation by identity');
 });
 
 it("passes exact reference content to the native turn while persisting readable user text and identity", async () => {

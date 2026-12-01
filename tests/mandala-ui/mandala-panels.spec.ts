@@ -95,3 +95,87 @@ test('Teams keeps missing and null lifecycle unknown while known idle stays non-
   await expect(panel.locator('.mandala-team-agent').filter({hasText:'独立测试 Agent'})).toContainText('空闲');
  }
 });
+
+test('references a newly linked collaboration chat and its task from the panel', async ({page, request}, info) => {
+ const catalog = page.waitForResponse(response =>
+  response.ok() && new URL(response.url()).pathname === `/api/conversations/${fixture.mainId}/references`);
+ await page.setViewportSize({width:1440,height:900});
+ await page.goto('/mandala?conversation='+fixture.mainId);
+ await catalog;
+ const input = page.getByRole('textbox',{name:'消息',exact:true});
+ await input.fill('保留当前协作草稿');
+ const title = '新加入的协作对话';
+ const created = await request.post('/api/conversations',{
+  data:{projectId:fixture.projectId,agentId:fixture.agentId,cli:'codex'},
+ });
+ expect(created.ok(),await created.text()).toBe(true);
+ const {id} = await created.json();
+ expect((await request.patch('/api/conversations/'+id,{data:{title}})).ok()).toBe(true);
+ const taskPath = '/api/v2/tasks/'+fixture.goalId;
+ const {task} = await (await request.get(taskPath)).json();
+ const linked = await request.post(taskPath+'/executions',{
+  headers:{'Idempotency-Key':crypto.randomUUID()},data:{conversationId:id,expectedRevision:task.revision},
+ });
+ expect(linked.ok(),await linked.text()).toBe(true);
+ const attached = await linked.json();
+ const execution = attached.executions.find((item:{conversationId:string})=>item.conversationId===id);
+ try {
+  const panel = page.locator('.mandala-panels');
+  const row = panel.locator('.mandala-collab-task').filter({has:page.locator(`a[href="/tasks/${fixture.goalId}"]`)});
+  const toggle = row.locator('.mandala-collab-task-toggle');
+  if (await toggle.getAttribute('aria-expanded')==='false') await toggle.click();
+  const chat = row.locator(`[data-chat-id="${id}"]`);
+  const chatLink = chat.getByRole('button',{name:'引用 '+title,exact:true});
+  await expect(chatLink).toBeEnabled({timeout:8000});
+  await chatLink.hover({timeout:5000});
+  await expect(chatLink).toHaveCSS('opacity','1');
+  const card = page.getByRole('group',{name:'对话引用 · '+title,exact:true});
+  await chatLink.click();
+  await expect(card).toBeVisible();
+  await card.getByRole('button',{name:'移除引用 '+title,exact:true}).click();
+  await chatLink.dragTo(input);
+  await expect(card).toBeVisible();
+  await page.screenshot({path:info.outputPath('collaboration-chat-reference.png')});
+
+  const taskTitle = task.goal.split('\n')[0];
+  const taskLink = row.getByRole('button',{name:'引用 '+taskTitle,exact:true});
+  await taskLink.click();
+  const removeTask = page.getByRole('button',{name:'移除引用 '+taskTitle,exact:true});
+  await removeTask.click();
+  await row.getByRole('link',{name:taskTitle,exact:true}).dragTo(input);
+  await expect(removeTask).toBeVisible();
+  await taskLink.dragTo(input);
+  await expect(removeTask).toHaveCount(1);
+  await expect(input).toHaveValue('保留当前协作草稿');
+  await expect(page).toHaveURL('/mandala?conversation='+fixture.mainId);
+ } finally {
+  const current = await (await request.get(taskPath)).json();
+  await request.post(taskPath+`/executions/${execution.id}/remove`,{
+   headers:{'Idempotency-Key':crypto.randomUUID()},data:{expectedRevision:current.task.revision},
+  });
+ }
+});
+
+test('refreshes task references on first opening the collaboration panel', async ({page,request}) => {
+ const {task} = await (await request.get('/api/v2/tasks/'+fixture.goalId)).json();
+ const title = task.goal.split('\n')[0];
+ // The composer received an earlier snapshot while the collaboration panel was closed.
+ await page.route(`**/api/conversations/${fixture.mainId}/references`, async route => {
+  const response = await route.fetch();
+  const {items} = await response.json();
+  await route.fulfill({response,json:{items:items.filter((item:{objectId?:string})=>item.objectId!==fixture.goalId)}});
+ }, {times:1});
+ const catalog = page.waitForResponse(response =>
+  response.ok() && new URL(response.url()).pathname === `/api/conversations/${fixture.mainId}/references`);
+ await page.setViewportSize({width:1024,height:900});
+ await page.goto('/mandala?conversation='+fixture.mainId);
+ await catalog;
+ const panel = page.locator('.mandala-panels');
+ await expect(panel).not.toBeVisible();
+ await page.getByRole('button',{name:'展开右侧栏',exact:true}).click();
+ const link = panel.getByRole('button',{name:'引用 '+title,exact:true});
+ await expect(link).toBeEnabled();
+ await link.click();
+ await expect(page.getByRole('button',{name:'移除引用 '+title,exact:true})).toBeVisible();
+ await expect(page.getByRole('textbox',{name:'消息',exact:true})).toBeFocused();
+});

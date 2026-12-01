@@ -2,7 +2,7 @@ export type ComposerReferenceItem = {
   id: string;
   kind: "skill" | "mcp" | "task" | "agent" | "project" | "chat" | "message" | "command";
   objectId?: string;
-  intent?: "inquiry";
+  intent?: "inquiry" | "link";
   name: string;
   source: string;
   detail: string;

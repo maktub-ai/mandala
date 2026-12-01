@@ -116,6 +116,9 @@ import "./chat-bubbles.css";
 import "./composer-redesign.css";
 import QuestionAnswers from "./QuestionAnswers";
 import { questionReplyPresenter } from "../shared/questions";
+const emptyReferenceItems: ComposerReferenceItem[] = [];
+const composerDragTypes = [quoteDragType, conversationDragType, referenceDragType];
+
 const labels = {
   idle: "就绪",
   running: "执行中",
@@ -292,7 +295,22 @@ export default function App({ account, userInitial, draftIdentity = "fixture" }:
   const runtimeRunning=pending||activeChat?.status==='running'||activeChat?.status==='approval';
   const statusCli=mandalaAgent&&!runtimeRunning?mandalaAgent.defaultCli:activeChat?.cli??cli;
   const runtimePending=mandalaAgent&&runtimeRunning&&(activeChat?.cli!==mandalaAgent.defaultCli||activeChat?.model!==(mandalaAgent.models[mandalaAgent.defaultCli]||null));
-  const [referenceItems, setReferenceItems] = useState<ComposerReferenceItem[]>([]);
+  const referencePath = selected ? `/conversations/${selected}/references` : '/composer-references?' + new URLSearchParams({
+    projectId, agentId, cli, ...(workspaceId !== undefined ? { workspaceId: workspaceId ?? '' } : {}), ...(!projectId && directory ? { cwd: directory } : {}),
+  });
+  const [referenceCatalog, setReferenceCatalog] = useState<{path:string;items:ComposerReferenceItem[]}>();
+  const referenceItems = referenceCatalog?.path === referencePath ? referenceCatalog.items : emptyReferenceItems;
+  const chatReferenceVersion = useMemo(() => JSON.stringify(chats
+    .filter(chat => !chat.archivedAt && chat.purpose !== 'mandala-main')
+    .map(({id,title,agentId,projectId}) => [id,title,agentId,projectId] as const)
+    .sort(([a],[b]) => a.localeCompare(b))), [chats]);
+  const conversationReferences = useMemo(() => {
+    const items = new Map<string, ComposerReferenceItem>();
+    for (const item of referenceItems) {
+      if (item.kind === 'chat' && item.objectId && item.intent !== 'inquiry' && selectableReference(item)) items.set(item.objectId, item);
+    }
+    return items;
+  }, [referenceItems]);
   const composerDraft = useComposerDraft({kind:'chat',conversationId:selected,...!selected?{projectId,agentId}:{}},draftIdentity,false,configLoaded);
   const composerDraftRef=useRef(composerDraft);composerDraftRef.current=composerDraft;
   const {text,files,references:selectedReferences}=composerDraft.value;
@@ -340,34 +358,51 @@ export default function App({ account, userInitial, draftIdentity = "fixture" }:
     requestAnimationFrame(() => { composerInput.current?.focus(); composerInput.current?.setSelectionRange(caret, caret); });
   };
   const addCatalogReference=(item:ComposerReferenceItem)=>{
-    if(!selectableReference(item)||!composerDraft.loaded)return;
+    if(!selectableReference(item)||quoteDisabled)return;
     setSelectedReferences(items=>items.some(value=>value.id===item.id||item.kind==='chat'&&value.kind==='chat'&&value.objectId===item.objectId)?items:[...items,item]);
     if(matchMedia('(max-width: 1100px)').matches)setEffectiveOpen(false);
     requestAnimationFrame(()=>composerInput.current?.focus());
   };
   const addConversationReference=(id:string)=>{
-    const items=referenceItems.filter(item=>item.kind==='chat'&&item.objectId===id&&selectableReference(item));
-    const item=items.find(item=>item.intent==='inquiry')??items[0];if(item)addCatalogReference(item);
+    const item=conversationReferences.get(id);
+    if(!item||id===selected||quoteDisabled)return;
+    addCatalogReference(item);
+    setMobileNav(false);
+  };
+  const addDraggedCatalogReference=(id:string)=>{
+    const item=referenceItems.find(item=>item.id===id);
+    if(item)addCatalogReference(item);
   };
   const changeConversationReference=(previousId:string,nextId:string)=>{
     const previous=selectedReferences.find(item=>item.id===previousId);
     const next=referenceItems.find(item=>item.id===nextId&&item.kind==='chat'&&item.objectId===previous?.objectId&&selectableReference(item));
     if(next)setSelectedReferences(items=>items.map(item=>item.id===previousId?next:item));
   };
-  const referencePath = selected ? `/conversations/${selected}/references` : '/composer-references?' + new URLSearchParams({
-    projectId, agentId, cli, ...(workspaceId !== undefined ? { workspaceId: workspaceId ?? '' } : {}), ...(!projectId && directory ? { cwd: directory } : {}),
-  });
   const refreshReferenceCatalog=useCallback(()=>setReferenceReload(value=>value+1),[]);
   const chatActive = location.pathname === '/' || location.pathname === '/mandala';
   useEffect(() => {
     if (!chatActive || !configLoaded || !historyReady) return;
     const controller = new AbortController();
-    let active = true; setReferenceItems([]); setReferencesLoading(true); setReferencesError('');
-    requestJson<{ items: ComposerReferenceItem[] }>('/api' + referencePath, {signal:controller.signal}, 10000)
-      .then(result => { if (active) setReferenceItems(result.items); })
-      .catch(reason => { if (active) setReferencesError(reason.message?.includes('timed out') ? localize('引用读取超时，请重试。', 'Loading references timed out. Please retry.') : reason.message); }).finally(() => { if (active) setReferencesLoading(false); });
-    return () => { active = false; controller.abort(); };
-  }, [referencePath, chatActive, configLoaded, historyReady, config, referenceReload]);
+    let retryTimer: ReturnType<typeof setTimeout> | undefined;
+    const load = async (canRetry: boolean) => {
+      setReferencesLoading(true);
+      setReferencesError('');
+      try {
+        const result = await requestJson<{items:ComposerReferenceItem[]}>('/api'+referencePath, {signal:controller.signal}, 10000);
+        if (!controller.signal.aborted) setReferenceCatalog({path:referencePath,items:result.items});
+      } catch (reason) {
+        if (controller.signal.aborted) return;
+        const {status,message} = reason as Error & {status?:number};
+        if (status && status >= 400 && status < 500) setReferenceCatalog(undefined);
+        else if (canRetry) retryTimer = setTimeout(() => void load(false), 1500);
+        setReferencesError(message?.includes('timed out') ? localize('引用读取超时，请重试。', 'Loading references timed out. Please retry.') : message);
+      } finally {
+        if (!controller.signal.aborted) setReferencesLoading(false);
+      }
+    };
+    void load(referenceCatalog?.path === referencePath);
+    return () => { controller.abort(); clearTimeout(retryTimer); };
+  }, [referencePath, chatActive, configLoaded, historyReady, config, referenceReload, chatReferenceVersion]);
   useEffect(() => { if (!selected && !pending) { setSelectedReferences([]); } }, [projectId, agentId, cli, workspaceId, directory]);
   useEffect(() => { if (!text) setReferenceQuery(null); }, [text]);
   const addReference = useCallback((reference: string) => {
@@ -1542,8 +1577,8 @@ export default function App({ account, userInitial, draftIdentity = "fixture" }:
   const withPalette = (content: React.ReactNode) => <TaskNotifications onOpen={openWorkspacePath}><ComposerDraftIdentity.Provider value={draftIdentity}><PageErrorBoundary key={marketOpen ? "/market" : location.pathname+'?'+pageQuery} onRecover={path=>{setNavigationLocked(false);if(path){history.pushState(null,'',path);dispatchEvent(new PopStateEvent('popstate'));}}}>{content}</PageErrorBoundary>{palette} {shortcutsOpen && <KeyboardShortcuts onClose={() => setShortcutsOpen(false)}/>}{taskDialog && !tasksOpen && <TaskDialog id={taskDialog} config={config} onNavigate={setTaskDialog} onClose={() => setTaskDialog(null)} onOpenPage={() => { const id = taskDialog; setTaskDialog(null); navigateAssetPage("/tasks/" + encodeURIComponent(id)); }}/>}</ComposerDraftIdentity.Provider></TaskNotifications>;
   const conversationLibrary = <fieldset className="library-loading-boundary" disabled={!configLoaded}><ConversationLibrary chats={chats.filter(c=>c.purpose!=="mandala-main")} projects={config.projects} agents={config.agents} selectedId={activeArea === "chat" ? selected : ""}
     projectId={projectId} search={search} onSearch={setSearch} onOpen={id => { if (!navigationLocked && (!settingsPath || closeSettings())) void openConversation(id, true); }} onArchive={(id, archived) => void archiveChat(id, archived)}
-    onReference={chatActive&&!settingsPath&&!navigationLocked&&composerDraft.loaded?addConversationReference:undefined}
-    canReference={id=>referenceItems.some(item=>item.kind==='chat'&&item.objectId===id&&selectableReference(item))}
+    onReference={chatActive&&!settingsPath&&!quoteDisabled?addConversationReference:undefined}
+    canReference={id=>conversationReferences.has(id)}
     draft={!selected && text.trim() ? { projectName: project?.name ?? workspaceLabel ?? (directory ? directory.split("/").filter(Boolean).at(-1) ?? directory : t("无工作目录")), agentName: agent?.name ?? (runtimeName(cli)), projectId, agentId } : undefined}
     draftCurrent={activeArea === "chat"} onOpenDraft={() => changeArea("chat")}
     view={libraryView} onView={value => { setLibraryView(value); devicePreferences.setItem("mana-view", value); }}
@@ -1596,7 +1631,7 @@ export default function App({ account, userInitial, draftIdentity = "fixture" }:
       <AppSidebar navigation={globalNavigation} open={mobileNav} onClose={() => setMobileNav(false)} chat={!workbench} />
       <main className={"workspace-main " + (!manaOpen && !workbench ? "theme-chat-surface " : "") + (selected && !workbench ? "has-content-panel " : "") + (!selected && !manaOpen && !workbench ? "is-new" : "")}
         onDragOver={e => { if (e.dataTransfer.types.includes(referenceDragType)) {e.preventDefault();return;} if (!workbench && !manaOpen && !tasksOpen && !assetsOpen && !marketOpen && e.dataTransfer.types.includes("Files")) e.preventDefault(); }}
-        onDrop={e => { if(e.dataTransfer.types.includes(referenceDragType)){e.preventDefault();const item=referenceItems.find(item=>item.id===e.dataTransfer.getData(referenceDragType));if(item)addCatalogReference(item);return;} if (!workbench && !manaOpen && !tasksOpen && !assetsOpen && !marketOpen && e.dataTransfer.types.includes("Files")) { e.preventDefault(); addFiles(Array.from(e.dataTransfer.files)); } }}>
+        onDrop={e => { if(e.dataTransfer.types.includes(referenceDragType)){e.preventDefault();if(chatActive)addDraggedCatalogReference(e.dataTransfer.getData(referenceDragType));return;} if (!workbench && !manaOpen && !tasksOpen && !assetsOpen && !marketOpen && e.dataTransfer.types.includes("Files")) { e.preventDefault(); addFiles(Array.from(e.dataTransfer.files)); } }}>
         {!workbench && <header className={"topbar"+(mandalaMain?" mandala-topbar":"")}>
           <SidebarToggle chat={!workbench} onClick={() => setMobileNav(true)} />
           <div className="context">
@@ -1902,8 +1937,7 @@ export default function App({ account, userInitial, draftIdentity = "fixture" }:
           }}/>
           <div className={'composer'+(composerDragOver?' is-composer-drop-target':'')}
             onDragOver={event=>{
-              const { types } = event.dataTransfer;
-              if (types.includes(quoteDragType) ? quoteDisabled : !types.includes(conversationDragType) || !composerDraft.loaded) return;
+              if (quoteDisabled || !composerDragTypes.some(type=>event.dataTransfer.types.includes(type))) return;
               event.preventDefault();
               event.stopPropagation();
               event.dataTransfer.dropEffect = 'copy';
@@ -1912,13 +1946,15 @@ export default function App({ account, userInitial, draftIdentity = "fixture" }:
             onDragLeave={event=>{if(!event.currentTarget.contains(event.relatedTarget as Node|null))setComposerDragOver(false);}}
             onDrop={event=>{
               const { dataTransfer } = event;
-              const type = dataTransfer.types.includes(quoteDragType) ? quoteDragType : conversationDragType;
-              if (!dataTransfer.types.includes(type)) return;
+              const type = composerDragTypes.find(type=>dataTransfer.types.includes(type));
+              if (!type) return;
               event.preventDefault();
               event.stopPropagation();
               setComposerDragOver(false);
-              if (type === quoteDragType) addQuote(dataTransfer.getData(type));
-              else addConversationReference(dataTransfer.getData(type));
+              const value = dataTransfer.getData(type);
+              if (type === quoteDragType) addQuote(value);
+              else if (type === conversationDragType) addConversationReference(value);
+              else addDraggedCatalogReference(value);
             }}>
             {!busy&&(waitingForMessages||waitingForTasks)&&<div className="composer-wait-strip" role="status">
               <span className="composer-wait-dot" aria-hidden="true" />
@@ -2031,7 +2067,7 @@ export default function App({ account, userInitial, draftIdentity = "fixture" }:
         </>}
       </main>
       <WorkspaceInspector returnFocusRef={selected && !workbench ? contentPanelTrigger : undefined} compact={!!selected && !workbench} id="chat-environment-panel" title={t(selected && !workbench ? "右侧栏" : "上下文与能力")} className={selected && !workbench ? "chat-workspace-inspector" : ""} preserveContent={!!selected && !workbench} resizable={!!selected && !workbench} open={!workbench && effectiveOpen && !preview} onClose={()=>setEffectiveOpen(false)}>
-        {mandalaMain ? <MandalaPanels conversationId={selected} config={config} onCatalogRefresh={refreshReferenceCatalog} references={referenceItems} onReference={addCatalogReference} onOpen={openWorkspacePath} visible={effectiveOpen && auxiliaryReady && !preview}/> : selected && !workbench ? chat && readerConversation.current === selected && <ConversationWorkspace key={selected} conversationId={selected} projectId={projectId} activityVersion={chat?.updatedAt} config={config} theme={theme} configuration={environmentPanel} subagents={historyReady&&chat.id===selected?<ConversationSubagents turns={turns} cli={chat.cli} conversationId={selected}/>:<LoadingState label={localize("正在读取对话…","Loading conversation…")}/>} contextSources={<><p className="effective-scope">{project?.name ?? t("不关联项目")} / {agent?.name ?? runtimeName(chat?.cli ?? cli)}</p><EffectivePanel visible={effectiveOpen && workspaceTab === "configuration"} view="sources" projectId={projectId} agentId={agentId} cli={chat!.cli} conversationId={selected} workspaceId={workspace?.id ?? null} cwd={!project ? directory : undefined}/></> } onCloseTerminal={() => { setEffectiveOpen(false); requestAnimationFrame(() => { if(document.activeElement===document.body||document.activeElement?.closest("#chat-environment-panel"))contentPanelTrigger.current?.focus(); }); }} onReference={addReference} initialTab={workspaceTab} onTabChange={setWorkspaceTab} requestedContent={contentRequest?.conversationId === selected ? contentRequest.target : null} /> : environmentPanel}
+        {mandalaMain ? <MandalaPanels conversationId={selected} config={config} onCatalogRefresh={refreshReferenceCatalog} references={quoteDisabled ? emptyReferenceItems : referenceItems} onReference={addCatalogReference} onOpen={openWorkspacePath} visible={effectiveOpen && auxiliaryReady && !preview}/> : selected && !workbench ? chat && readerConversation.current === selected && <ConversationWorkspace key={selected} conversationId={selected} projectId={projectId} activityVersion={chat?.updatedAt} config={config} theme={theme} configuration={environmentPanel} subagents={historyReady&&chat.id===selected?<ConversationSubagents turns={turns} cli={chat.cli} conversationId={selected}/>:<LoadingState label={localize("正在读取对话…","Loading conversation…")}/>} contextSources={<><p className="effective-scope">{project?.name ?? t("不关联项目")} / {agent?.name ?? runtimeName(chat?.cli ?? cli)}</p><EffectivePanel visible={effectiveOpen && workspaceTab === "configuration"} view="sources" projectId={projectId} agentId={agentId} cli={chat!.cli} conversationId={selected} workspaceId={workspace?.id ?? null} cwd={!project ? directory : undefined}/></> } onCloseTerminal={() => { setEffectiveOpen(false); requestAnimationFrame(() => { if(document.activeElement===document.body||document.activeElement?.closest("#chat-environment-panel"))contentPanelTrigger.current?.focus(); }); }} onReference={addReference} initialTab={workspaceTab} onTabChange={setWorkspaceTab} requestedContent={contentRequest?.conversationId === selected ? contentRequest.target : null} /> : environmentPanel}
       </WorkspaceInspector>
       {preview && <MandalaFilePreview conversationId={selected} target={preview} onClose={()=>{setMainPreview(null);requestAnimationFrame(()=>previewOpener.current?.focus({preventScroll:true}));}}/>}
       {folderOpen && <FolderPicker initialPath={directory} purpose="conversation" onClose={() => setFolderOpen(false)} onSelect={path => { setDirectory(path); setWorkspaceId(null); setFolderOpen(false); const query = new URLSearchParams({project: projectId, agent: agentId, cwd: path}); history.replaceState(null, "", "/?" + query); }} />}

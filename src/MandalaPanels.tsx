@@ -1,7 +1,7 @@
 import MandalaTeamsTab from './MandalaTeamsTab';
 import MandalaCollabTab from './MandalaCollabTab';
 import {collabFocusEvent} from './mandala-collab';
-import {useEffect,useRef,useState} from 'react';
+import {useEffect,useMemo,useRef,useState,type DragEvent} from 'react';
 import type {Config} from '../shared/types';
 import type {Task} from '../shared/tasks';
 import type {MandalaGoal} from '../shared/mandala-coordination';
@@ -33,9 +33,16 @@ export default function MandalaPanels({conversationId,config,references,onRefere
  const [focus,setFocus]=useState<{conversationId:string;at:number}|null>(null);
  useEffect(()=>{const show=(event:Event)=>{const id=(event as CustomEvent<{conversationId?:string}>).detail?.conversationId;if(!id)return;setTab('collab');setFocus({conversationId:id,at:Date.now()});};addEventListener(collabFocusEvent,show);return()=>removeEventListener(collabFocusEvent,show);},[]);
  const generation=useRef(0);
- const goalIdentity=goals.map(goal=>goal.taskId).join(',');
- const previousGoals=useRef<string|null>(null);
- useEffect(()=>{if(loading)return;if(previousGoals.current!==null&&previousGoals.current!==goalIdentity)onCatalogRefresh();previousGoals.current=goalIdentity;},[goalIdentity,loading,onCatalogRefresh]);
+ const taskCatalogVersion=useMemo(()=>{
+  const goalIds=new Set(goals.map(goal=>goal.taskId));
+  return tasks.filter(task=>goalIds.has(task.id)).map(task=>`${task.id}:${task.revision}`).sort().join(',');
+ },[goals,tasks]);
+ const previousTaskCatalog=useRef('');
+ useEffect(()=>{
+  if(loading||previousTaskCatalog.current===taskCatalogVersion)return;
+  previousTaskCatalog.current=taskCatalogVersion;
+  onCatalogRefresh();
+ },[taskCatalogVersion,loading,onCatalogRefresh]);
  useEffect(()=>{
   if(!visible)return;const version=++generation.current,controller=new AbortController();let pending=false;
   const reload=async()=>{if(pending||document.hidden)return;pending=true;try{
@@ -50,9 +57,24 @@ export default function MandalaPanels({conversationId,config,references,onRefere
  const maintainedRows=rows.filter(row=>agents.some(agent=>agent.id===row.agentId));
  // Every schedule belongs to the Agent that runs it; the Agents tab shows them in that place.
  const rules=schedules.automations;
- const itemFor=(kind:ComposerReferenceItem['kind'],id:string)=>references.find(item=>item.kind===kind&&item.objectId===id);
- const drag=(kind:ComposerReferenceItem['kind'],id:string)=>({draggable:!!itemFor(kind,id),onDragStart:(event:React.DragEvent)=>{const item=itemFor(kind,id);if(item){event.stopPropagation();event.dataTransfer.setData(referenceDragType,item.id);event.dataTransfer.effectAllowed='copy';}}});
- const reference=(kind:ComposerReferenceItem['kind'],id:string,name:string)=>{const item=itemFor(kind,id);return <Button className="mandala-reference" disabled={!item} aria-label={say('引用 ','Reference ')+name} onClick={()=>item&&onReference(item)}><Icon name="link" size={15}/><span>{say('引用','Reference')}</span></Button>;};
+ const itemFor=(kind:ComposerReferenceItem['kind'],id:string)=>references.find(item=>item.kind===kind&&item.objectId===id&&item.intent!=='inquiry');
+ const dragReference=(item:ComposerReferenceItem|undefined)=>({
+  draggable:!!item,
+  onDragStart:(event:DragEvent)=>{
+   if(!item)return;
+   event.stopPropagation();
+   event.dataTransfer.setData(referenceDragType,item.id);
+   event.dataTransfer.effectAllowed='copy';
+  },
+ });
+ const drag=(kind:ComposerReferenceItem['kind'],id:string)=>dragReference(itemFor(kind,id));
+ const reference=(kind:ComposerReferenceItem['kind'],id:string,name:string)=>{
+  const item=itemFor(kind,id),label=say('引用 ','Reference ')+name;
+  return <Button className="mandala-reference" {...dragReference(item)} disabled={!item} aria-label={label}
+   title={label+say('（点击或拖入输入框）',' (click or drag into the composer)')} onClick={()=>item&&onReference(item)}>
+   <Icon name="link" size={15}/><span>{say('引用','Reference')}</span>
+  </Button>;
+ };
  const mandalaName=config.agents.find(agent=>agent.id===config.mandala?.agentId)?.name||'Mandala';
  return <div className="mandala-panels"><MandalaPetCard name={mandalaName} onOpen={onOpen} active={visible}/><Tabs id="mandala-panel" label={say('Mandala 工作','Mandala work')} value={tab} onChange={setTab} options={[{value:'collab',label:say('协作','Collaboration')},{value:'teams',label:say('智能体','Agents')}]}/>
   <TabPanel id="mandala-panel" value={tab} className="mandala-panel-body">
