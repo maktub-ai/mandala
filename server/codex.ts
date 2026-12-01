@@ -1,6 +1,6 @@
 import { codexMailboxErrors, isCodexMailboxErrorCode, type CodexMailboxErrorCode } from '../shared/codex-mailbox-errors';
 import type { TurnOptions } from "../shared/chat-input";
-import type { ExecutionClient, RuntimeOptions } from './execution-client';
+import { matchesNativeForkInput, type ExecutionClient, type RuntimeOptions } from './execution-client';
 import { spawn } from "./native-spawn";
 import { createHash } from "node:crypto";
 import { lstat, mkdtemp } from "node:fs/promises";
@@ -342,15 +342,15 @@ export async function connectCodex(rpc: RpcClient, cwd?: string, fullAccess = tr
       return thread?.id === threadId && thread.name === name && thread.ephemeral === false &&
         ['notLoaded', 'idle'].includes(thread.status?.type) && Array.isArray(thread.turns) && thread.turns.length === 0;
     },
-    async forkThread(threadId, userTexts, beforeIndex, model) {
+    async forkThread(threadId, userInputs, beforeIndex, model) {
       const readMessages = (thread: any) => (thread.turns ?? []).flatMap((turn: any) =>
         (turn.items ?? []).filter((item: any) => item.type === "userMessage")
           .map((item: any) => ({ turnId: turn.id, text: item.content
             .filter((part: any) => part.type === "text").map((part: any) => part.text).join("\n") })));
       const originalThread = (await rpc.request("thread/read", { threadId, includeTurns: true })).thread;
       const original = readMessages(originalThread);
-      if (beforeIndex < 0 || beforeIndex > userTexts.length || original.length !== userTexts.length ||
-          original.some((message: any, index: number) => message.text !== userTexts[index]))
+      if (beforeIndex < 0 || beforeIndex > userInputs.length || original.length !== userInputs.length ||
+          original.some((message: any, index: number) => !matchesNativeForkInput(message.text, userInputs[index])))
         throw new Error("Native message history does not match; branching unavailable");
       const result = await rpc.request("thread/fork", {
         threadId, ...(beforeIndex < original.length ? { beforeTurnId: original[beforeIndex].turnId } : {}), deferGoalContinuation: true,
@@ -361,7 +361,7 @@ export async function connectCodex(rpc: RpcClient, cwd?: string, fullAccess = tr
       onUsageEvent({method:'mandala/usageBaseline',params:{threadId:forkId,fresh:false,model:result.model??model}});
       const forkThread = (await rpc.request("thread/read", { threadId: forkId, includeTurns: true })).thread;
       const prefix = readMessages(forkThread);
-      if (prefix.length !== beforeIndex || prefix.some((message: any, index: number) => message.text !== userTexts[index]))
+      if (prefix.length !== beforeIndex || prefix.some((message: any, index: number) => message.text !== original[index].text))
         throw new Error("Native branch prefix could not be verified");
       const boundary = beforeIndex < original.length ? originalThread.turns.findIndex((turn: any) => turn.id === original[beforeIndex].turnId) : originalThread.turns.length;
       const messages = (turns: any[]) => turns.flatMap(turn => (turn.items ?? []).filter((item: any) => ["userMessage", "agentMessage"].includes(item.type))

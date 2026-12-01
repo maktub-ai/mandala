@@ -86,7 +86,7 @@ import { codexMailboxFailure, startCodex } from './codex';
 import { startOmp, prepareCapabilityRuntime, type OmpOptions } from "./omp";
 import { workspaceExecutionLocation } from '../shared/execution-machines';
 import { connectSshExecution, type SshExecution } from './ssh-execution';
-import { isSystemAgent, assertExecutionAvailable, conversationContext, hostContextInstructions, agentRequestText, collaborationInstructions, sessionContextInstructions, turnContextBlock } from "./conversation-context";
+import { isSystemAgent, assertExecutionAvailable, conversationContext, hostContextInstructions, agentRequestText, collaborationInstructions, sessionContextInstructions, turnContextBlock, matchesLegacyTurnText } from "./conversation-context";
 import { join, isAbsolute, resolve } from "node:path";
 import { mkdirSync, readFileSync, realpathSync } from "node:fs";
 import { stat, mkdir, mkdtemp, rm } from "node:fs/promises";
@@ -1464,7 +1464,7 @@ export function createSessionManager(
         if(acceptedUserEvent)store.database.prepare("UPDATE events SET data=json_set(data,'$.nativeText',?) WHERE id=? AND conversationId=?").run(text,acceptedUserEvent.id,id);
       }
       const claimed = task ? store.database.prepare("SELECT id,source_run_id FROM task_receipts WHERE claimed_by_run_id=? LIMIT 1").get(task.id) : null;
-      if (task) appendEvent(id, "user", { ...(task.snapshot?.rule?{source:{kind:'schedule',automationId:task.snapshot.rule.automationId}}:{}), text: originalText, ...(attachments.length ? { attachments } : {}), ...(references.length ? { references, referenceItems: selectedReferences.items } : {}), ...(attachments.length || references.length ? { nativeText: text } : {}), invocationId: current.runId, task: { id: claimed?.id ?? task.taskId, kind: claimed ? "return" : "dispatch", ...(claimed?.source_run_id ? {sourceConversationId:tasks.getRun(root,claimed.source_run_id as string).routing?.executionConversationId} : {}) } });
+      if (task) acceptedUserEvent = appendEvent(id, "user", { ...(task.snapshot?.rule?{source:{kind:'schedule',automationId:task.snapshot.rule.automationId}}:{}), text: originalText, ...(attachments.length ? { attachments } : {}), ...(references.length ? { references, referenceItems: selectedReferences.items } : {}), ...(attachments.length || references.length ? { nativeText: text } : {}), invocationId: current.runId, task: { id: claimed?.id ?? task.taskId, kind: claimed ? "return" : "dispatch", ...(claimed?.source_run_id ? {sourceConversationId:tasks.getRun(root,claimed.source_run_id as string).routing?.executionConversationId} : {}) } });
       // Local transcript persistence is not native submission acknowledgment.
       if (before.completedAt) store.updateConversation(id,{completedAt:before.completedAt});
       onMessage?.(id);
@@ -1520,12 +1520,19 @@ export function createSessionManager(
         appendEvent(id,'metadata',{actualUse:'acknowledged',sourceVersions:receiptSources,receiptContext:true,receiptIds:contextReceipts,
           ...(collaborationScopes.length?{collaborationScopes}:{}),queuedInputId,invocationId});
       }
+      const submittedText = text + turnContext;
+      // Verify the exact submitted input on a later edit without copying recalled context into the display event.
+      if (acceptedUserEvent && (submittedText !== originalText || "nativeText" in (acceptedUserEvent.data as object) ||
+          "nativeTextSha256" in (acceptedUserEvent.data as object))) {
+        store.database.prepare("UPDATE events SET data=json_set(data,'$.nativeTextSha256',?) WHERE id=? AND conversationId=?")
+          .run(createHash("sha256").update(submittedText).digest("hex"), acceptedUserEvent.id, id);
+      }
       resources.submitted(owner.kind,owner.id,invocation.invocationId,invocation.nativeSessionId);
       if(owner.kind!=='invocation')retainNativeOccupancy(store,owner.kind,owner.id,id);
       current.preparing = false;
       turnSubmitted = true;
       if(queuedInputId)messages.submitting(queuedInputId);
-      const turnId = await current.client.startTurn(invocation.nativeSessionId, turnContext?text+turnContext:text,
+      const turnId = await current.client.startTurn(invocation.nativeSessionId, submittedText,
         before.cli === "codex" ? approvalMode === "strict" ? "strict" : approvalMode === "auto" ? "auto" : previousMode?.approvalMode === "auto" || previousMode?.approvalMode === "strict" ? "default" : undefined : before.cli === "omp" ? undefined : approvalMode,
         before.cli === "codex" ? nativeRoots : undefined,
         turnOptions);
@@ -1879,8 +1886,29 @@ export function createSessionManager(
       },context,id,config,'fork');
       authorizeConversationRead(id,true);
       if (!client?.forkThread) throw new Error("Native message branching unavailable");
-      nativeId = await client.forkThread(source.nativeId!,
-        nativeUsers.map((event) => (event.data as { text: string; nativeText?: string }).nativeText ?? (event.data as { text: string }).text),
+      // Older Codex turns may have a transcript of the native user item from the same invocation.
+      // Use it for previously sent context blocks and relayed requests, then compare the full input exactly.
+      const observedInputs = new Map<string, string>();
+      if (source.cli === "codex") for (const event of events) {
+        if (event.kind !== "tool") continue;
+        const { method, params, runId } = event.data as RpcMessage & { runId?: string };
+        const item = params?.item;
+        if (method !== "item/completed" || item?.type !== "userMessage" || item.clientId != null ||
+            !runId || observedInputs.has(runId) || !Array.isArray(item.content)) continue;
+        const text = item.content.filter((part: { type: string }) => part.type === "text").map((part: { text: string }) => part.text).join("\n");
+        observedInputs.set(runId, text);
+      }
+      const nativeInputs = nativeUsers.map(event => {
+        const { text, nativeText, nativeTextSha256, runId, agentMessage } = event.data as {
+          text: string; nativeText?: string; nativeTextSha256?: string; runId?: string; agentMessage?: { id: string; direction: string };
+        };
+        if (nativeTextSha256) return { sha256: nativeTextSha256 };
+        const expected = nativeText ?? text;
+        const observed = event.kind === "user" && runId ? observedInputs.get(runId) : undefined;
+        const relay = agentMessage?.direction === "request" ? { id: agentMessage.id, text } : undefined;
+        return observed && matchesLegacyTurnText(observed, expected, relay) ? observed : expected;
+      });
+      nativeId = await client.forkThread(source.nativeId!, nativeInputs,
         nativeUsers.filter(event=>chatEventPosition(event)<(afterReply?eventId:target!.id)).length, source.model ?? undefined);
       await client?.close();
       client = undefined;

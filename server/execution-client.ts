@@ -1,8 +1,16 @@
+import { createHash } from 'node:crypto';
 import type { TurnOptions } from '../shared/chat-input';
 import type { RunIdentity } from '../shared/tasks';
 import type { ApprovalMode, CliStatus, McpServer, ModelChoice } from '../shared/types';
 import type { RpcMessage } from './rpc';
 import { bindLocalCatalogLauncher } from './runtime';
+
+export type NativeForkInput = string | { sha256: string };
+
+export function matchesNativeForkInput(text: unknown, expected: NativeForkInput): boolean {
+  if (typeof text !== 'string') return false;
+  return typeof expected === 'string' ? text === expected : createHash('sha256').update(text).digest('hex') === expected.sha256;
+}
 
 export type RuntimeOptions = {
   signal?: AbortSignal;
@@ -43,7 +51,7 @@ export interface ExecutionClient {
   resumeThread(nativeId: string, mcp?: McpServer[], instructions?: string, model?: string, runtimeWorkspaceRoots?: string[], runtimeMailboxPath?: string): Promise<void>;
   nameEmptyThread?(nativeId: string, name: string): Promise<void>;
   readEmptyNamedThread?(nativeId: string, name: string): Promise<boolean>;
-  forkThread?(nativeId: string, userTexts: string[], beforeIndex: number, model?: string): Promise<string>;
+  forkThread?(nativeId: string, userInputs: NativeForkInput[], beforeIndex: number, model?: string): Promise<string>;
   setSkillRoots?(roots: string[]): Promise<void>;
   listMcpStatus?(nativeId: string): Promise<Record<string, string | null>>;
   listSkills?(cwd: string): Promise<{ name: string; path: string }[]>;

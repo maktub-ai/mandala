@@ -6,7 +6,7 @@ import { readFile, cp, mkdir, rm, writeFile } from "node:fs/promises";
 import { dirname, join } from "node:path";
 import { createRequire } from "node:module";
 import { pathToFileURL } from "node:url";
-import type { ExecutionClient, RuntimeOptions } from './execution-client';
+import { matchesNativeForkInput, type ExecutionClient, type RuntimeOptions } from './execution-client';
 import type { McpServer, Skill, ApprovalMode } from "../shared/types";
 import { bindLocalCatalogLauncher, rpcModelContextWindow, runtimeError } from "./runtime";
 import { createRpcClient } from "./rpc";
@@ -329,13 +329,13 @@ export async function startOmp(options: OmpOptions): Promise<ExecutionClient> {
     },
     async startThread() { return sessionId; },
     async resumeThread() {},
-    async forkThread(nativeId, userTexts, beforeIndex) {
+    async forkThread(nativeId, userInputs, beforeIndex) {
       if (nativeId !== sessionId) throw new Error("Native session does not match");
       const { messages } = await request("get_branch_messages");
-      if (beforeIndex < 0 || beforeIndex > userTexts.length || !Array.isArray(messages) ||
-          messages.length !== userTexts.length || messages.some((message: any, index: number) => message.text !== userTexts[index]))
+      if (beforeIndex < 0 || beforeIndex > userInputs.length || !Array.isArray(messages) ||
+          messages.length !== userInputs.length || messages.some((message: any, index: number) => !matchesNativeForkInput(message.text, userInputs[index])))
         throw new Error("Native message history does not match; branching unavailable");
-      if (beforeIndex === userTexts.length) {
+      if (beforeIndex === userInputs.length) {
         const original = await request("get_messages");
         const source = await request("get_state");
         const acp = createRpcClient(spawn("omp", ["acp", ...args.filter(arg =>
@@ -379,7 +379,7 @@ export async function startOmp(options: OmpOptions): Promise<ExecutionClient> {
       const prefix = (active.messages ?? []).filter((message: any) => message.role === "user")
         .map((message: any) => typeof message.content === "string" ? message.content :
           message.content.filter((part: any) => part.type === "text").map((part: any) => part.text).join("\n"));
-      if (prefix.length !== beforeIndex || prefix.some((text: string, index: number) => text !== userTexts[index]))
+      if (prefix.length !== beforeIndex || prefix.some((text: string, index: number) => text !== messages[index].text))
         throw new Error("Native branch prefix could not be verified");
       sessionId = state.sessionFile;
       return sessionId;

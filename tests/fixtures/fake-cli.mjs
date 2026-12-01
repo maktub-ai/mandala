@@ -188,6 +188,11 @@ if (process.argv.includes("--chat")) {
           turn: { id: activeTurn, status: "inProgress" },
         },
       });
+      if (process.argv.includes("--report-user-item")) send({
+        method: "item/completed",
+        params: { threadId: activeThread, turnId: activeTurn,
+          item: { id: "fixture-user-" + activeTurn, type: "userMessage", content: r.params.input } },
+      });
       if (text === "async-question-running") {
         send({method:"item/completed",params:{threadId:activeThread,turnId:activeTurn,
           item:{id:"fixture-live-choice",type:"agentMessage",phase:"final_answer",delivery:"async",text:"Where should the live preview open?",
@@ -424,7 +429,7 @@ if (process.argv.includes("--chat")) {
             delta: "Fixture reply: " + text,
           },
         });
-        if (text !== "hold" && text !== "ignore-stop" && !text.includes("message-hold:") && !text.startsWith("fixture-delegate:")) setTimeout(() => complete("completed"), 30);
+        if (scenario !== "hold" && text !== "ignore-stop" && !text.includes("message-hold:") && !text.startsWith("fixture-delegate:")) setTimeout(() => complete("completed"), 30);
       }
     }, 10);
   });

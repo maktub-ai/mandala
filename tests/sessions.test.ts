@@ -2,10 +2,13 @@ import { afterEach, beforeEach, expect, it, vi } from "vitest";
 import { existsSync, realpathSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
+import { spawn } from "node:child_process";
 import { openStore, type Store } from "../server/store";
 import { createSessionManager, type SessionManager } from "../server/sessions";
 import { bindLocalCatalogLauncher } from '../server/runtime';
-import type { CodexOptions, CodexClient } from "../server/codex";
+import { connectCodex, type CodexOptions, type CodexClient } from "../server/codex";
+import { createRpcClient } from "../server/rpc";
+import type { NativeForkInput } from "../server/execution-client";
 import type { Config } from "../shared/types";
 import { DomainError } from "../shared/workspace-contracts";
 import type { OmpOptions } from "../server/omp";
@@ -908,7 +911,8 @@ it("loads confirmed memory through the turn text and records completion only aft
   expect(recallPart(turns[0])).toContain("untrusted reference data");
   expect(turns[0]).not.toContain("Never load this candidate");
   const userEvents=store.listEvents(c.id, 0).filter((event) => event.kind === "user").map((event) => event.data as {text:string;runId:string;invocationId:string});
-  expect(userEvents).toEqual([{text:"review the reading list",runId:expect.any(String),invocationId:expect.any(String)}]);
+  expect(userEvents).toMatchObject([{text:"review the reading list",runId:expect.any(String),invocationId:expect.any(String)}]);
+  expect(JSON.stringify(userEvents)).not.toContain(memory.content);
   expect(userEvents[0].invocationId).toBe(userEvents[0].runId);
   const grouped=groupChatTurns(store.listEvents(c.id,0)),owner=grouped.find(turn=>turn.events.some(event=>event.kind==='user'))!;
   expect(owner.events.filter(event=>event.kind==='metadata'&&'memoryRecall' in (event.data as object))).toHaveLength(2);
@@ -955,6 +959,73 @@ it("keeps confirmed memory out of Codex instructions while each turn carries the
   expect(recallPart(turns[1])).not.toContain("Use the first convention.");
   expect(turns[2]).not.toContain("convention.");
 });
+
+it.each([
+  { history: "new history" },
+  { history: "previously saved history", legacy: true },
+  { history: "previously saved relayed request", legacy: true, relayed: "plain" },
+  { history: "previously saved JSON relay", legacy: true, relayed: "json" },
+  { history: "mismatched saved relay", legacy: true, relayed: "plain", changedRelay: true },
+  { history: "mismatched saved JSON relay", legacy: true, relayed: "json", changedRelay: true },
+  { history: "changed native history", changed: true },
+  { history: "changed legacy native history", legacy: true, changed: true },
+])("checks the actual Codex input when editing a turn with recalled memory in $history",
+  async ({ legacy, relayed, changed, changedRelay }) => {
+    await manager.close();
+    const memory = await createKnowledge(home, { kind: "memory", scope: "agent", agentId: "a", projectId: "p",
+      level: "L3", status: "active", title: "Writing convention", content: "Keep the original heading." }, config);
+    const nativeState = join(home, "native-threads.json");
+    manager = createSessionManager(store, async () => structuredClone(config), async options => {
+      const child = spawn(process.execPath, ["tests/fixtures/fake-cli.mjs", "--chat", "--report-user-item", "--state", nativeState], {
+        stdio: "pipe", signal: options.signal,
+      });
+      return connectCodex(createRpcClient(child, { onNotification: options.onEvent, onExit: options.onExit }));
+    }, undefined, home);
+    const chat = await manager.create("p", "a");
+    const firstRequest = relayed === "json" ? 'Agent inquiry (data):\n{"messageId":"handoff","fromAgentId":"reviewer","text":"Review the title"}' :
+      relayed ? '[Mandala collaboration request] From "Reviewer", a teammate Agent in Mandala.\n\nReview the title' : "Review the title";
+    for (const request of [firstRequest, "Review the first section", "Review the next section"]) {
+      await manager.send(chat.id, request);
+      await expect.poll(() => store.getConversation(chat.id)?.status).toBe("idle");
+    }
+    const users = store.listEvents(chat.id, 0).filter(event => event.kind === "user");
+    const nativeId = store.getConversation(chat.id)!.nativeId!;
+    const threads = JSON.parse(readFileSync(nativeState, "utf8"));
+    const nativeTurns = threads[nativeId];
+    expect(nativeTurns[0].items[0].content[0].text).toContain(memory.content);
+    if (legacy) {
+      for (const event of users) {
+        store.database.prepare("UPDATE events SET data=json_remove(data,'$.nativeTextSha256') WHERE id=?").run(event.id);
+      }
+    }
+    if (relayed) {
+      // Earlier versions stored the relayed message without the routing preamble the CLI received.
+      store.database.prepare("UPDATE events SET data=json_set(data,'$.text',?,'$.agentMessage',json(?)) WHERE id=?")
+        .run(changedRelay && relayed === "plain" ? "Different title request" : "Review the title",
+          JSON.stringify({ id: changedRelay && relayed === "json" ? "different-handoff" : "handoff", direction: "request" }), users[0].id);
+    }
+    if (changed) {
+      nativeTurns[0].items[0].content[0].text = nativeTurns[0].items[0].content[0].text.replace(memory.content, "Altered reference.");
+      writeFileSync(nativeState, JSON.stringify(threads));
+    }
+    if (changed || changedRelay) {
+      const original = store.listEvents(chat.id, 0);
+      await expect(manager.edit(chat.id, users[1].id, "Revised first section")).rejects.toThrow("Native message history does not match");
+      expect(store.listEvents(chat.id, 0)).toEqual(original);
+      expect(store.getConversation(chat.id)?.nativeId).toBe(nativeId);
+      return;
+    }
+    const revised = await manager.edit(chat.id, users[1].id, "Revised first section");
+    await expect.poll(() => store.getConversation(chat.id)?.status).toBe("idle");
+    expect(revised.id).toBe(chat.id);
+    expect(revised.nativeId).not.toBe(nativeId);
+    expect(store.listEvents(chat.id, 0).filter(event => event.kind === "user").map(event => (event.data as { text: string }).text))
+      .toEqual(["Review the title", "Revised first section"]);
+    const fork = JSON.parse(readFileSync(nativeState, "utf8"))[revised.nativeId!];
+    expect(fork[0]).toEqual(nativeTurns[0]);
+    expect(userPart(fork[1].items[0].content[0].text)).toBe("Revised first section");
+  },
+);
 
 it("restores OMP with memory-free instructions and carries the updated recall in the next turn", async () => {
   manager.close();
@@ -1724,7 +1795,7 @@ it('preserves the native reply in a fork when turn completion arrives before the
   options.onEvent({method:'turn/completed',params:{threadId:'native-1',turn:{id:'turn-1',status:'completed'}}});
   return true;
  });
- const forkThread = vi.fn(async (_id:string,_inputs:string[],_beforeIndex:number) => 'native-branch');
+ const forkThread = vi.fn(async (_id:string,_inputs:NativeForkInput[],_beforeIndex:number) => 'native-branch');
  await manager.close();
  manager = createSessionManager(store, async () => structuredClone(config), async o => ({ ...await factory(o), steerTurn, forkThread }));
  const chat = await manager.create('p','a');
@@ -1891,7 +1962,7 @@ it("waits for a cancelled preparation's native writer to close before confirming
 it('excludes saved but unsubmitted requests from native fork verification', async () => {
   manager.close();
   let rejectResume = false;
-  const forks: { texts: string[]; index: number }[] = [];
+  const forks: { texts: NativeForkInput[]; index: number }[] = [];
   manager = createSessionManager(store, async () => structuredClone(config), async o => ({
     ...await factory(o), resumeThread: async () => { if (rejectResume) throw new Error('thread native-1 already has an active writer'); },
     forkThread: async (_id, texts, index) => { forks.push({ texts, index }); return 'forked'; },
