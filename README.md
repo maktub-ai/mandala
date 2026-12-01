@@ -82,7 +82,7 @@ Mandala runs on your computer and keeps your data there. When you're away, open 
 
 <img src="docs/assets/readme/remote.png" alt="The same Mandala workspace on a Mac and on a phone" width="100%">
 
-The official connection is coming with our hosted relay. Today you can [self-host the relay](docs/personal-connection.md). A native mobile app is on the [roadmap](docs/roadmap.md).
+The official connection is live via Mandala's hosted relay. You can also [self-host the relay](docs/personal-connection.md). A native mobile app is on the [roadmap](docs/roadmap.md).
 
 ## Make it yours, build it together
 

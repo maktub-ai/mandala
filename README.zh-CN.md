@@ -82,7 +82,7 @@ Mandala 运行在你的电脑上，数据也留在那里。出门在外时，用
 
 <img src="docs/assets/readme/remote.png" alt="同一个 Mandala 工作台在 Mac 和手机上" width="100%">
 
-官方连接会随官方中继一起上线，目前可以[自托管中继](docs/personal-connection.md)。原生手机 App 已列入[路线图](docs/roadmap.md)。
+Mandala 官方中继已上线，支持官方连接。你也可以[自托管中继](docs/personal-connection.md)。原生手机 App 已列入[路线图](docs/roadmap.md)。
 
 ## 按你的喜好，一起共建
 
