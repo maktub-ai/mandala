@@ -79,7 +79,19 @@ for (const mandala of [false, true]) {
     const before = await history();
     const replyText = before.filter(event => event.kind === 'text').map(event => event.data.text).join('\n\n');
     const quote = async (name: string, value: string) => {
-      await page.getByRole('button', { name, exact: true }).dragTo(input);
+      const button = page.getByRole('button', { name, exact: true });
+      await button.scrollIntoViewIfNeeded();
+      await button.hover();
+      const from = (await button.boundingBox())!, to = (await input.boundingBox())!;
+      const x = from.x + from.width / 2, y = from.y + from.height / 2;
+      const dropX = to.x + to.width / 2, dropY = to.y + to.height / 2;
+      await page.mouse.down();
+      try {
+        // Allow Chromium to start a native drag before moving away from the control.
+        await page.mouse.move(x + (dropX > x ? 9 : -9), y + 4, { steps: 3 });
+        await page.mouse.move(dropX, dropY, { steps: 15 });
+        await page.mouse.move(dropX + 4, dropY + 4);
+      } finally { await page.mouse.up(); }
       await expect(input).toHaveValue('existing draft');
       const preview = page.getByRole('button', { name: 'Preview text Quoted text.txt', exact: true });
       await expect(preview).toBeVisible();
@@ -87,6 +99,7 @@ for (const mandala of [false, true]) {
       expect(await page.getByRole('dialog', { name: 'Text preview', exact: true }).locator('pre').textContent()).toBe(value);
       await page.keyboard.press('Escape');
       await page.getByRole('button', { name: 'Remove attachment Quoted text.txt', exact: true }).click();
+      await expect(preview).toHaveCount(0);
     };
     await turn.getByRole('article', { name: 'Your message', exact: true }).hover();
     await quote('Quote message', prompt);

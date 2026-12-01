@@ -711,16 +711,19 @@ export function createSessionManager(
     const selectedChats=referenced.filter(item=>item.kind==='chat');
     if(selectedChats.length)return selectedChats.some(item=>item.objectId===target.id)?{eventId}:undefined;
     if(namesChat(text,target.id))return {eventId};
+    const selectedTasks=referenced.filter(item=>item.kind==='task');
     const followUp=/追问|继续问|再问|follow[ -]?up|ask again/.test(text);
-    if(!followUp&&!/读|原对话|原会话|历史|之前的对话|旧对话|read|history|original chat|original conversation/.test(text)&&
-       !referenced.some(item=>item.kind==='task'))return;
+    if(!followUp&&!/读|原对话|原会话|历史|之前的对话|旧对话|read|history|original chat|original conversation/.test(text)&&!selectedTasks.length)return;
     const candidates=store.listConversations().filter(c=>c.agentId!==source.agentId&&isOrdinaryChat(c));
-    const matchingTasks=candidates.flatMap(c=>tasksFromChat(c).filter(task=>namesChat(text,task.id)||namesChat(text,task.goal)||
-      referenced.some(item=>item.kind==='task'&&item.objectId===task.id)).map(task=>({targetId:c.id,taskId:task.id})));
-    if(matchingTasks.length)return matchingTasks.every(item=>item.targetId===target.id)?{eventId,taskId:matchingTasks[0].taskId}:undefined;
-    if(referenced.some(item=>item.kind==='task'))return;
+    const origins=candidates.flatMap(c=>tasksFromChat(c).map(task=>({...task,targetId:c.id})));
+    const exactTasks=origins.filter(task=>selectedTasks.length?selectedTasks.some(item=>item.objectId===task.id):namesChat(text,task.id));
+    if(exactTasks.length||selectedTasks.length)
+      return exactTasks.length&&exactTasks.every(task=>task.targetId===target.id)?{eventId,taskId:exactTasks[0].id}:undefined;
     const named=candidates.filter(c=>c.title&&namesChat(text,c.title));
-    if(named.length)return named.length===1&&named[0].id===target.id?{eventId}:undefined;
+    const namedTasks=origins.filter(task=>namesChat(text,task.goal));
+    const namedTargets=new Set([...named.map(c=>c.id),...namedTasks.map(task=>task.targetId)]);
+    if(namedTargets.size)return namedTargets.size===1&&namedTargets.has(target.id)
+      ?{eventId,...(namedTasks[0]?{taskId:namedTasks[0].id}:{})}:undefined;
     if(!followUp)return;
     // A bare follow-up can reuse one exact original addressed on the immediately preceding human turn.
     const previous=store.database.prepare(`SELECT id FROM events WHERE conversationId=? AND id<? AND kind='user' AND superseded=0

@@ -929,6 +929,27 @@ it('uses a human-selected conversation on the current turn while keeping unrelat
  expect(await manager.callBoundTool(token,'message_ask',{...args,targetConversationId:original.id},'selected-target')).toMatchObject({targetConversationId:original.id});
 });
 
+it('requires an exact selection when a chat title and a Task title point to different chats',async()=>{
+ const {manager,chat,store,entries,finish}=await setup(),owner={userId:store.ownerUserId};
+ const named=await manager.create('','worker'),origin=await manager.create('','worker');
+ store.renameConversation(named.id,'Staging rebuild','user');
+ store.appendEvent(origin.id,'user',{text:'Secret from the other chat'});
+ const task=manager.taskService.createTask(owner,{goal:'Staging rebuild',originConversationId:origin.id},'ambiguous-title');
+ const taskItem=(await manager.listComposerReferences(chat.id)).find(item=>item.kind==='task'&&item.objectId===task.id)!;
+ await manager.send(chat.id,'请读取「Staging rebuild」原对话。');
+ const token=entries.at(-1)!.token;
+ for(const c of [named,origin])
+  await expect(manager.callBoundTool(token,'conversation_history',{conversationId:c.id},'ambiguous-'+c.id)).rejects.toMatchObject({status:403});
+ await expect(manager.callBoundTool(token,'message_ask',{targetAgentId:'worker',targetProjectId:null,
+  targetConversationId:origin.id,text:'Confirm the original'},'ambiguous-follow-up')).rejects.toMatchObject({status:403});
+ finish(entries.at(-1)!);
+ await manager.send(chat.id,'读一下这项任务的原对话。',[],[{id:taskItem.id}]);
+ const scoped=entries.at(-1)!.token;
+ await expect(manager.callBoundTool(scoped,'conversation_history',{conversationId:named.id},'different-chat')).rejects.toMatchObject({status:403});
+ const history=await manager.callBoundTool(scoped,'conversation_history',{conversationId:origin.id},'selected-task-origin');
+ expect(JSON.stringify(history)).toContain('Secret from the other chat');
+});
+
 it('keeps unreadable file evidence out of a selected old conversation read and follow-up',async()=>{
  const {manager,chat,store,entries}=await setup();
  const original=await manager.create('','worker');

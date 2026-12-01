@@ -43,7 +43,8 @@
 
 .product-frame .mandala-messages .chat-turn:has(.mandala-typing) > .message.user { margin-bottom:32px; }
 .product-frame .mandala-messages .agent-reply > .chat-reply-bubble:has(.bubble-copy) { position:relative; }
-.product-frame .mandala-messages .bubble-copy { position:absolute; left:100%; bottom:0; padding-left:2px; }
+/* The actions sit outside the bubble, so they need to receive hover at their own coordinates. */
+.product-frame .mandala-messages .bubble-copy { position:absolute; left:100%; bottom:0; padding-left:2px; pointer-events:auto; }
 .product-frame .mandala-messages .agent-reply:has(.bubble-copy) { max-width:min(92%,calc(100% - 32px)); }
 .mandala-typing { width:fit-content; display:flex; align-items:center; gap:9px; min-height:38px; padding:0 15px; border-radius:20px; color:var(--muted); background:var(--chat-reply-background); font-size:var(--type-meta); }
 .typing-dots { display:flex; align-items:center; gap:4px; }
@@ -56,4 +57,4 @@
 @keyframes mandala-typing { 0%,65%,100% { opacity:.35; } 30% { opacity:1; } }
 .product-frame .mandala-messages .unsent-recovery { color:var(--text); font-size:var(--type-meta); }
 
-.product-frame .mandala-messages .chat-reply-bubble:is(:hover,:focus-within) > .bubble-copy { opacity:1; pointer-events:auto; }
+.product-frame .mandala-messages .chat-reply-bubble:is(:hover,:focus-within) > .bubble-copy { opacity:1; }
