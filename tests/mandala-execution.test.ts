@@ -13,6 +13,7 @@ import type {CodexClient,CodexOptions} from '../server/codex';
 import {DomainError} from '../shared/workspace-contracts';
 import {businessCliContext} from './business-cli-context';
 import {createTaskScheduler} from '../server/task-scheduler';
+import {createAgentMessages} from '../server/agent-messages';
 const cleanup:(()=>Promise<void>)[]=[];
 afterEach(async()=>{for(const c of cleanup.splice(0).reverse())await c();vi.unstubAllEnvs();});
 const criteria=[{id:'ok',text:'Deliver answer',checkRef:null}];
@@ -989,6 +990,27 @@ it('requires an exact selection when a chat title and a Task title point to diff
  await expect(manager.callBoundTool(scoped,'conversation_history',{conversationId:named.id},'different-chat')).rejects.toMatchObject({status:403});
  const history=await manager.callBoundTool(scoped,'conversation_history',{conversationId:origin.id},'selected-task-origin');
  expect(JSON.stringify(history)).toContain('Secret from the other chat');
+});
+
+it('recovers a saved worker reply when the source has no owned Task or queued continuation',async()=>{
+ const {manager,home,chat,store,entries,factory}=await setup();
+ const target=await manager.create('','worker');
+ const request=store.appendEvent(chat.id,'user',{text:'Follow up on the previous invoice'});
+ const persisted=createAgentMessages(store,(conversationId,text,key)=>manager.enqueueUserInput(conversationId,text,key));
+ const message=persisted.create(chat.id,target.id,{targetAgentId:'worker',targetConversationId:target.id,targetProjectId:null,
+  text:'Confirm the old invoice number',policy:'resume'},{eventId:request.id,invocationId:'original-request'},'previous-inquiry');
+ const [delivery]=manager.listUserInputs(target.id);
+ store.database.prepare("UPDATE task_user_inputs SET state='completed' WHERE id=?").run(delivery.id);
+ persisted.finish(delivery.id,'succeeded','Confirmed invoice FRAME-81');
+ expect(manager.listUserInputs(chat.id)).toHaveLength(0);
+ await manager.close();
+
+ const reopened=createSessionManager(store,async()=>(await readConfig(home)).config,factory,undefined,home);
+ cleanup.push(()=>reopened.close());
+ await reopened.reconcileRuns('local');
+ await expect.poll(()=>entries.at(-1)?.input??'').toContain('Confirmed invoice FRAME-81');
+ expect(reopened.getAgentMessage(message.id).reply).toBe('Confirmed invoice FRAME-81');
+ expect(reopened.listUserInputs(chat.id)).toHaveLength(1);
 });
 
 it('keeps unreadable file evidence out of a selected old conversation read and follow-up',async()=>{

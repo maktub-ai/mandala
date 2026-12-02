@@ -2482,7 +2482,12 @@ export function createSessionManager(
             if(latest?.runId===identity.runId&&!hasUnprovenNativeOccupancy(store,id)&&!store.database.prepare('SELECT owner_id FROM task_directory_claims WHERE conversation_id=?').get(id)&&chat(id).status==='interrupted')store.updateConversation(id,{status:'idle',turnId:null});
           }
           await handoffs.resume();
-          await wakeDirectories();for(const id of new Set(coordination.list().map(own=>own.conversationId)))await pump(id);return report;
+          await wakeDirectories();
+          const awaitingReplies=store.database.prepare(`SELECT DISTINCT m.source_conversation_id AS id FROM agent_messages m
+            JOIN conversations c ON c.id=m.source_conversation_id
+            WHERE m.state IN ('succeeded','failed') AND m.reply_state='pending' AND m.auto_resume_allowed=1`).all();
+          for(const id of new Set([...coordination.list().map(own=>own.conversationId),...awaitingReplies.map(row=>row.id as string)]))await pump(id);
+          return report;
         });
       }
       return recovery;
