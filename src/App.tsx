@@ -299,7 +299,12 @@ export default function App({ account, userInitial, draftIdentity = "fixture" }:
     projectId, agentId, cli, ...(workspaceId !== undefined ? { workspaceId: workspaceId ?? '' } : {}), ...(!projectId && directory ? { cwd: directory } : {}),
   });
   const [referenceCatalog, setReferenceCatalog] = useState<{path:string;items:ComposerReferenceItem[]}>();
-  const referenceItems = referenceCatalog?.path === referencePath ? referenceCatalog.items : emptyReferenceItems;
+  const [workspaceReferenceCatalog, setWorkspaceReferenceCatalog] = useState<{path:string;items:ComposerReferenceItem[]}>();
+  const fullReferences = referenceCatalog?.path === referencePath ? referenceCatalog.items : emptyReferenceItems;
+  const workspaceReferences = workspaceReferenceCatalog?.path === referencePath ? workspaceReferenceCatalog.items : undefined;
+  const referenceItems = useMemo(()=>workspaceReferences
+    ? [...workspaceReferences,...fullReferences.filter(item=>item.kind==='skill'||item.kind==='mcp')]
+    : fullReferences,[workspaceReferences,fullReferences]);
   const chatReferenceVersion = useMemo(() => JSON.stringify(chats
     .filter(chat => !chat.archivedAt && chat.purpose !== 'mandala-main')
     .map(({id,title,agentId,projectId}) => [id,title,agentId,projectId] as const)
@@ -314,6 +319,8 @@ export default function App({ account, userInitial, draftIdentity = "fixture" }:
   const composerDraft = useComposerDraft({kind:'chat',conversationId:selected,...!selected?{projectId,agentId}:{}},draftIdentity,false,configLoaded);
   const composerDraftRef=useRef(composerDraft);composerDraftRef.current=composerDraft;
   const {text,files,references:selectedReferences}=composerDraft.value;
+  const directInquirySelected=mandalaMain&&selectedReferences.some(item=>item.intent==='inquiry');
+  const directInquiryHasOtherContext=directInquirySelected&&(selectedReferences.length>1||files.length>0);
   const [voiceBusy,setVoiceBusy]=useState(false);
   const compactSelected = selectedReferences.some(item => item.kind === 'command' && item.id === '/compact');
   const compactCommand = mandalaMain && (compactSelected || text.trim() === '/compact') && !composerDraft.pending;
@@ -376,7 +383,11 @@ export default function App({ account, userInitial, draftIdentity = "fixture" }:
   const changeConversationReference=(previousId:string,nextId:string)=>{
     const previous=selectedReferences.find(item=>item.id===previousId);
     const next=referenceItems.find(item=>item.id===nextId&&item.kind==='chat'&&item.objectId===previous?.objectId&&selectableReference(item));
-    if(next)setSelectedReferences(items=>items.map(item=>item.id===previousId?next:item));
+    if(next)setSelectedReferences(items=>items.map(item=>{
+      if(item.id===previousId)return next;
+      if(!mandalaMain||next.intent!=='inquiry'||item.intent!=='inquiry')return item;
+      return conversationReferences.get(item.objectId??'')??item;
+    }));
   };
   const refreshReferenceCatalog=useCallback(()=>setReferenceReload(value=>value+1),[]);
   const chatActive = location.pathname === '/' || location.pathname === '/mandala';
@@ -384,6 +395,19 @@ export default function App({ account, userInitial, draftIdentity = "fixture" }:
     if (!chatActive || !configLoaded || !historyReady) return;
     const controller = new AbortController();
     let retryTimer: ReturnType<typeof setTimeout> | undefined;
+    let workspaceRetry: ReturnType<typeof setTimeout> | undefined;
+    const loadWorkspace = async (canRetry:boolean) => {
+      const path=referencePath+(referencePath.includes('?')?'&':'?')+'scope=workspace';
+      try {
+        const result=await requestJson<{items:ComposerReferenceItem[]}>('/api'+path,{signal:controller.signal},10000);
+        if(!controller.signal.aborted)setWorkspaceReferenceCatalog({path:referencePath,items:result.items});
+      } catch (reason) {
+        if(controller.signal.aborted)return;
+        const status=(reason as {status?:number}).status;
+        if(status&&status>=400&&status<500)setWorkspaceReferenceCatalog({path:referencePath,items:emptyReferenceItems});
+        else if(canRetry)workspaceRetry=setTimeout(()=>void loadWorkspace(false),1500);
+      }
+    };
     const load = async (canRetry: boolean) => {
       setReferencesLoading(true);
       setReferencesError('');
@@ -400,8 +424,9 @@ export default function App({ account, userInitial, draftIdentity = "fixture" }:
         if (!controller.signal.aborted) setReferencesLoading(false);
       }
     };
-    void load(referenceCatalog?.path === referencePath);
-    return () => { controller.abort(); clearTimeout(retryTimer); };
+    void loadWorkspace(true);
+    void load(true);
+    return () => { controller.abort(); clearTimeout(retryTimer); clearTimeout(workspaceRetry); };
   }, [referencePath, chatActive, configLoaded, historyReady, config, referenceReload, chatReferenceVersion]);
   useEffect(() => { if (!selected && !pending) { setSelectedReferences([]); } }, [projectId, agentId, cli, workspaceId, directory]);
   useEffect(() => { if (!text) setReferenceQuery(null); }, [text]);
@@ -1052,6 +1077,7 @@ export default function App({ account, userInitial, draftIdentity = "fixture" }:
   const composerReadyToSend = composerDraft.loaded && (!selected || chat?.id === selected && historyReady);
   const send = async (interrupt = false) => {
     if(voiceBusy || writerRecoveryBusy || compactWorking)return;
+    if(directInquirySelected&&(!text.trim()||directInquiryHasOtherContext)&&!composerDraft.pending)return;
     if (!composerReadyToSend) {
       if (mandalaMain && (text.trim() || files.length || selectedReferences.length)) {
         earlyMainSend.current = {id:selected,view:navigationVersion.current,fingerprint:composerDraftFingerprint(composerDraft.value)};
@@ -1966,6 +1992,7 @@ export default function App({ account, userInitial, draftIdentity = "fixture" }:
               conversationItems={referenceItems.filter(item=>item.kind==='chat')} onChangeConversation={changeConversationReference}
               loading={referencesLoading} error={referencesError} onRetry={() => setReferenceReload(value => value + 1)} activeIndex={referenceIndex} onChoose={chooseReference}
               onRemove={id => { setSelectedReferences(items => items.filter(item => item.id !== id)); composerInput.current?.focus(); }} />
+            {directInquiryHasOtherContext&&<p className="form-error" role="alert">{localize('直接提问时请只保留接收对话。可以把需要的内容写进问题。','Keep only the receiving chat for a direct follow-up. Include any needed context in the question.')}</p>}
             <Input ref={fileInput} type="file" multiple hidden aria-label={t("上传附件")} onChange={e => { addFiles(Array.from(e.target.files ?? [])); e.target.value = ""; }} />
             {files.length > 0 && <div className="composer-attachments">{files.map((file, index) => <AttachmentItem key={index} item={file} disabled={pending || branchPending}
               onChange={async updated => { setFiles(current => current.map((item, i) => i === index ? updated : item)); await composerDraft.flush(); }}
@@ -2059,7 +2086,7 @@ export default function App({ account, userInitial, draftIdentity = "fixture" }:
               </ComposerSettings>}
               <VoiceInput key={JSON.stringify([draftIdentity,selected,projectId,agentId])} disabled={!composerDraft.loaded||pending||stopping||branchPending||!!composerDraft.pending} onBusyChange={setVoiceBusy} onText={value=>{setText(current=>appendVoiceText(current,value));composerInput.current?.focus();}}/>
               <ComposerActions mainChat={mandalaMain} recovering={!!composerDraft.pending} busy={busy} waiting={false} stopping={stopping} stopDisabled={!chat || stopping || pending}
-                disabled={voiceBusy || writerRecoveryBusy || compactWorking || !composerDraft.loaded || !!(composerDraft.value.missingAttachments.length && !composerDraft.pending && !compactCommand) || !configLoaded || !!selected && (chat?.id !== selected || !historyReady) || (!text.trim() && !files.length && !selectedReferences.length && !composerDraft.pending) || pending || stopping || modeSaving || branchPending || approvalPreferenceLoading || approvalPreferenceError || (!selected && (!cli || !runtimes.includes(cli)))}
+                disabled={voiceBusy || writerRecoveryBusy || compactWorking || !composerDraft.loaded || !!(composerDraft.value.missingAttachments.length && !composerDraft.pending && !compactCommand) || !configLoaded || !!selected && (chat?.id !== selected || !historyReady) || !composerDraft.pending&&(directInquiryHasOtherContext||!text.trim()&&(!files.length&&!selectedReferences.length||directInquirySelected)) || pending || stopping || modeSaving || branchPending || approvalPreferenceLoading || approvalPreferenceError || (!selected && (!cli || !runtimes.includes(cli)))}
                 continuing={chat?.status === 'interrupted' || chat?.status === 'error'} onStop={() => void control('stop',{expectedExecutionId:executionId,continueQueued:busy && !mandalaMain})} onSend={() => void send()} onInterrupt={() => void send(true)} />
             </div>
           </div>

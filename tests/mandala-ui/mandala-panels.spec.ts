@@ -156,6 +156,47 @@ test('references a newly linked collaboration chat and its task from the panel',
  }
 });
 
+test('clicks, drags and selects a follow-up from Collaboration while native capabilities are still loading',async({page,request})=>{
+ let resume!:()=>void;
+ const waiting=new Promise<void>(resolve=>{resume=resolve;});
+ await page.route(url=>url.pathname===`/api/conversations/${fixture.mainId}/references`&&!url.search,async route=>{await waiting;await route.continue();});
+ try{
+  await page.setViewportSize({width:1440,height:900});
+  await page.goto('/mandala?conversation='+fixture.mainId);
+  const panel=page.locator('.mandala-panels');
+  const {task}=await (await request.get('/api/v2/tasks/'+fixture.goalId)).json();
+  const taskName=task.goal.split('\n')[0];
+  const row=panel.locator('.mandala-collab-task').filter({has:page.locator(`a[href="/tasks/${fixture.goalId}"]`)});
+  const taskLink=row.getByRole('button',{name:'引用 '+taskName,exact:true});
+  const composer=page.getByRole('textbox',{name:'消息',exact:true});
+  await composer.fill('请核对原记录');
+  await row.locator('.mandala-collab-task-head').hover();
+  await expect(taskLink).toBeEnabled({timeout:3500});
+  await taskLink.click();
+  const removeTask=page.getByRole('button',{name:'移除引用 '+taskName,exact:true});
+  await expect(removeTask).toBeVisible();
+  await removeTask.click();
+  const toggle=row.locator('.mandala-collab-task-toggle');
+  if(await toggle.getAttribute('aria-expanded')==='false')await toggle.click();
+  const chat=row.locator(`[data-chat-id="${fixture.chatId}"]`);
+  const {conversation}=await (await request.get('/api/conversations/'+fixture.chatId)).json();
+  const chatLink=chat.getByRole('button',{name:'引用 '+conversation.title,exact:true});
+  await expect(chatLink).toBeEnabled();
+  await chatLink.dragTo(composer);
+  const reference=page.getByRole('group',{name:'对话引用 · '+conversation.title,exact:true});
+  await expect(reference).toBeVisible();
+  await reference.getByRole('combobox',{name:'对话引用方式'}).click();
+  await page.getByRole('option',{name:'向此对话提问',exact:true}).click();
+  await expect(reference).toContainText('发送后向此对话提问，回复回到这里');
+  await taskLink.click();
+  await expect(page.getByRole('button',{name:'发送消息',exact:true})).toBeDisabled();
+  await expect(removeTask).toBeVisible();
+  await removeTask.click();
+  await expect(page.getByRole('button',{name:'发送消息',exact:true})).toBeEnabled();
+  await expect(composer).toHaveValue('请核对原记录');
+ }finally{resume();}
+});
+
 test('refreshes task references on first opening the collaboration panel', async ({page,request}) => {
  const {task} = await (await request.get('/api/v2/tasks/'+fixture.goalId)).json();
  const title = task.goal.split('\n')[0];

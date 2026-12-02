@@ -224,7 +224,7 @@ export function createHttpServer({
       if (path === '/api/composer-references' && method === 'GET') {
         const projectId=url.searchParams.get('projectId')??'', agentId=url.searchParams.get('agentId')??'', cli=url.searchParams.get('cli');
         if (!isCli(cli)) throw new Error('invalid CLI');
-        return json(res,200,{items:await manager.listComposerReferences(undefined,{projectId,agentId,cli:cli as Cli,workspaceId:url.searchParams.has('workspaceId')?(url.searchParams.get('workspaceId')||null):undefined,cwd:url.searchParams.get('cwd')??undefined})});
+        return json(res,200,{items:await manager.listComposerReferences(undefined,{projectId,agentId,cli:cli as Cli,workspaceId:url.searchParams.has('workspaceId')?(url.searchParams.get('workspaceId')||null):undefined,cwd:url.searchParams.get('cwd')??undefined},url.searchParams.get('scope')==='workspace'?'workspace':undefined)});
       }
       if (path === '/api/cli/invoke' && method === 'POST')
         return json(res,200,await invokeBusinessCli(manager,req,await requestBody(req),name=>findCommand(name)?.boundTool));
@@ -892,6 +892,7 @@ export function createHttpServer({
             const b=await requestBody(req),text=b.text === "" ? "" : string(b.text),key=string(b.commandKey);
             const attachments=(await loadAttachments(home,id,b.attachments??[])).map(item=>item.id);
             assertSameNativeAssociation();
+            if(b.references?.length&&conversation.purpose==='mandala-main')await manager.validateComposerInquiry(id,text,!!attachments.length,b.references,key);
             if(b.steer===true)return json(res,202,manager.interject(id,text,key,attachments,b.references));
             if(b.expectedExecutionId===undefined)return json(res,202,manager.enqueueUserInput(id,text,key,attachments,b.references));
             if(typeof b.expectedExecutionId!=='string'||!b.expectedExecutionId)throw new DomainError('invalid_execution_id',400,'Invalid execution identity');
@@ -928,7 +929,7 @@ export function createHttpServer({
           return json(res, 200, { conversation: store.getConversation(id) });
         }
         if (action === "references" && method === "POST") return json(res,200,await createMessageReference({home,store,manager,config:(await readConfig(home)).config,principal:workspacePrincipal(store),conversationId:id},await requestBody(req)));
-        if (action === "references" && method === "GET") return json(res,200,{items:await manager.listComposerReferences(id)});
+        if (action === "references" && method === "GET") return json(res,200,{items:await manager.listComposerReferences(id,undefined,url.searchParams.get('scope')==='workspace'?'workspace':undefined)});
         if (action === "events" && method === "GET") {
           const recent = url.searchParams.has('recent') ? recentTurns() : null;
           const after = recent === null
@@ -1015,6 +1016,7 @@ export function createHttpServer({
             const attachments = await loadAttachments(home, id, b.attachments ?? []);
             assertSameNativeAssociation();
             const text = b.text === "" ? "" : string(b.text);
+            if(b.references?.length&&conversation.purpose==='mandala-main')await manager.validateComposerInquiry(id,text,!!attachments.length,b.references,b.commandKey);
             if (action === "messages") await manager.send(id, text, attachments, b.references);
             else await manager.continue(id, text, attachments, b.references, b.commandKey);
           }

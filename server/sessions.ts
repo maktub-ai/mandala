@@ -39,7 +39,7 @@ import type {AgentMessage,AgentMessageInput} from '../shared/agent-messages';
 import { workspacePrincipal } from "./workspace-identity";
 import { attachmentText, loadAttachments } from "./attachments";
 import type { ComposerReferenceItem, ComposerReferenceSelection } from "../shared/composer-references";
-import { listComposerReferences, resolveComposerReferences, type ComposerReferencePreview } from "./composer-references";
+import { conversationInquiryReferenceId, listComposerReferences, resolveComposerReferences, validateComposerReferenceSelections, type ComposerReferencePreview } from "./composer-references";
 import { createBusinessCliRuntime, businessCliInstructions, type BusinessCliRuntime } from "./business-cli-runtime";
 import { invokeBusinessCli } from "./business-cli-http";
 import { hasReceiptConversationHistory, registerSkillConversationRead } from './skill-evidence';
@@ -154,7 +154,9 @@ export interface SessionManager {
   enqueueUserInput(id: string, text: string, commandKey: string, attachments?: string[], references?: ComposerReferenceSelection[]): QueuedInput;
   interject(id:string,text:string,commandKey:string,attachments?:string[],references?:ComposerReferenceSelection[]):QueuedInput;
   enqueueTelegramInput(id:string,text:string,requestId:string,attachments:string[]):QueuedInput;
-  listComposerReferences(id?: string, preview?: ComposerReferencePreview): Promise<ComposerReferenceItem[]>;
+  listComposerReferences(id?: string, preview?: ComposerReferencePreview, scope?: 'workspace'): Promise<ComposerReferenceItem[]>;
+  canSelectPrimaryFollowUp(sourceId:string,targetId:string):boolean;
+  validateComposerInquiry(id:string,text:string,withAttachments:boolean,references:unknown,commandKey?:string):Promise<void>;
   listUserInputs(id: string): QueuedInput[];
   cancelUserInput(id: string): QueuedInput;
   interruptAndSend(id:string,text:string,commandKey:string,expectedExecutionId:string,attachments?:string[],references?:ComposerReferenceSelection[]):Promise<QueuedInput>;
@@ -712,7 +714,7 @@ export function createSessionManager(
     if(selectedChats.length)return selectedChats.some(item=>item.objectId===target.id)?{eventId}:undefined;
     if(namesChat(text,target.id))return {eventId};
     const selectedTasks=referenced.filter(item=>item.kind==='task');
-    const followUp=/追问|继续问|再问|follow[ -]?up|ask again/.test(text);
+    const followUp=/追问|继续问|接着问|再问|follow[ -]?up|ask again/.test(text);
     if(!followUp&&!/读|原对话|原会话|历史|之前的对话|旧对话|read|history|original chat|original conversation/.test(text)&&!selectedTasks.length)return;
     const candidates=store.listConversations().filter(c=>c.agentId!==source.agentId&&isOrdinaryChat(c));
     const origins=candidates.flatMap(c=>tasksFromChat(c).map(task=>({...task,targetId:c.id})));
@@ -738,13 +740,16 @@ export function createSessionManager(
     if(targets.size!==1||!targets.has(target.id))return;
     return scopes[0]?.originalChat??(sent.length?originalChatGrant(source.id,sent.at(-1)!.messageId as string):undefined);
   }
+  const hasPriorPrimaryRoute=(sourceId:string,targetId:string)=>{
+    const prior=messages.outgoingRoutes(sourceId,mandalaContextBoundary(store,sourceId),{conversationId:targetId})
+      .find(row=>!handoffs.retiring('message',row.messageId as string));
+    return prior?!originalChatGrant(sourceId,prior.messageId as string):coordination.delegatedChats(sourceId,{conversationId:targetId})
+      .some(row=>!handoffs.retiring('execution',row.executionId));
+  };
   const assertPrimaryMessageTarget=(sourceId:string,targetId:string,humanEventId?:number)=>{
     const source=chat(sourceId),target=store.getConversation(targetId);
     if(!target||target.archivedAt)throw originalChatUnavailable();
-    const prior=messages.outgoingRoutes(sourceId,mandalaContextBoundary(store,sourceId),{conversationId:targetId})
-      .find(row=>!handoffs.retiring('message',row.messageId as string));
-    const delegated=!prior&&coordination.delegatedChats(sourceId,{conversationId:targetId}).some(row=>!handoffs.retiring('execution',row.executionId));
-    const legacy=prior&&!originalChatGrant(sourceId,prior.messageId as string)||delegated;
+    const legacy=hasPriorPrimaryRoute(sourceId,targetId);
     const original=legacy?undefined:requestedOriginalChat(source,target,humanEventId);
     if(!legacy&&!original)throw originalChatUnavailable();
     if(original)authorizeOriginalChat(source,target,original);
@@ -752,8 +757,12 @@ export function createSessionManager(
     return original;
   };
   function authorizeOriginalChat(source:Conversation,target:Conversation,grant:OriginalChatGrant,reader:InquiryReader=source){
-    if(!isOrdinaryChat(target)||!originalChatInput(source,grant.eventId)||
+    if(!originalChatInput(source,grant.eventId)||
        grant.taskId&&!tasksFromChat(target).some(task=>task.id===grant.taskId))throw originalChatUnavailable();
+    authorizeOriginalChatEvidence(source,target,reader);
+  }
+  function authorizeOriginalChatEvidence(source:Conversation,target:Conversation,reader:InquiryReader=source){
+    if(!isOrdinaryChat(target))throw originalChatUnavailable();
     authorizeFollowUpReceiver(source,target.id);
     try{manager.authorizeConversationReference(target.id,reader.agentId,reader.projectId,true);}
     catch(error){if(error instanceof DomainError&&error.code==='legacy_memory_history_unverified')throw originalChatUnavailable();throw error;}
@@ -763,6 +772,10 @@ export function createSessionManager(
       (json_array_length(data,'$.sourceVersions')>0 OR json_array_length(data,'$.attachmentFiles')>0
         OR kind='user' AND json_array_length(data,'$.attachments')>0) LIMIT 1`).get(target.id))
       throw new DomainError('forbidden',403,'This conversation contains file-backed context. Share the specific file or message using its own reference.');
+  }
+  function assertComposerInquiryBody(text:string,withAttachments:boolean,referenceCount:number){
+    if(!text.trim()||withAttachments||referenceCount!==1)
+      throw new DomainError('reference_changed',409,'Write a question and keep only its receiving conversation selected. Remove other references and attachments before sending.');
   }
   const validateMessageInput=async(input:QueuedInput)=>{
     const marker=input.agentMessage;if(!marker)return;
@@ -1083,9 +1096,38 @@ export function createSessionManager(
         if (!ownsPreparation()) return;
       }
       const selectedReferences = await resolveComposerReferences({ home, store, manager, config, principal: root, conversationId: id }, references);
-      if (selectedReferences.context) text = [text, selectedReferences.context].filter(Boolean).join("\n\n");
+      if(!ownsPreparation())return;
+      const inquiries=primaryAgent&&current.humanEventId?selectedReferences.items.filter(item=>item.kind==='chat'&&item.intent==='inquiry'):[];
+      if (!inquiries.length && selectedReferences.context) text = [text, selectedReferences.context].filter(Boolean).join("\n\n");
       if(acceptedUserEvent&&selectedReferences.inquiryEvidenceIds)messages.recordEvidence(id,acceptedUserEvent.id,selectedReferences.inquiryEvidenceIds);
       if(acceptedUserEvent){const data={runId:invocationId,invocationId,...(references.length?{referenceItems:selectedReferences.items}:{}),...(text!==originalText?{nativeText:text}:{})};store.database.prepare('UPDATE events SET data=json_patch(data,?) WHERE id=? AND conversationId=?').run(JSON.stringify(data),acceptedUserEvent.id,id);}
+      if(current.humanEventId&&inquiries.length){
+        assertComposerInquiryBody(originalText,!!attachments.length,references.length);
+        const target=chat(inquiries[0].objectId!),eventId=current.humanEventId;
+        let original:OriginalChatGrant|undefined;
+        try{
+          assertPrimaryInquiryScope(config,before,target.agentId,target.projectId);
+          original=assertPrimaryMessageTarget(id,target.id,eventId);
+        }catch(error){
+          if(error instanceof DomainError&&[403,404,409,422].includes(error.status))throw new DomainError('reference_changed',409,error.message);
+          throw error;
+        }
+        const input:AgentMessageInput={targetConversationId:target.id,targetAgentId:target.agentId,targetProjectId:target.projectId||null,text:originalText,policy:'resume'};
+        // Commit the receipt and complete the source input before waking the receiving chat.
+        store.transaction(()=>{
+          const accepted=messages.create(id,target.id,input,{eventId,invocationId},`handoff:composer-inquiry:${eventId}`);
+          if(original)store.appendEvent(id,'metadata',{originalChatFollowUp:accepted.id,originalChatGrant:original});
+          if(messages.isDedicated(target.id))markConversationProgress(store,target.id,false);
+          if(queuedInputId)scheduler.completeUserInput(queuedInputId);
+          resources.releaseUnsubmitted(owner.kind,owner.id);
+          store.updateConversation(id,{status:'idle'});
+          appendEvent(id,'status',{status:'idle'});
+        });
+        revokeBusinessCli(current);
+        current.queuedInputId=undefined;current.humanEventId=undefined;current.preparing=false;current.admitted=false;current.directoryOwner=undefined;
+        setImmediate(()=>{if(!closed){void pump(id);void pump(target.id);void wakeDirectories();}});
+        return;
+      }
       const skillConfig=skillCatalog?.resolve(config,before.agentId,before.projectId)??config;
       const executionContext=conversationContext(skillConfig,before,join(home||tmpdir(),'workspaces','conversations',id));
       if(!ownsPreparation())return;
@@ -2902,8 +2944,30 @@ export function createSessionManager(
       });
       return [...projected,...receipts];
     },
-    async listComposerReferences(id, preview) {
-      return listComposerReferences({ home, store, manager, config: await loadConfig(), principal: root, conversationId: id, preview });
+    async listComposerReferences(id, preview, scope) {
+      return listComposerReferences({ home, store, manager, config: await loadConfig(), principal: root, conversationId: id, preview },scope);
+    },
+    canSelectPrimaryFollowUp(sourceId,targetId){
+      const source=chat(sourceId),target=chat(targetId);
+      if(source.purpose!=='mandala-main'||target.archivedAt)return false;
+      try {
+        if(hasPriorPrimaryRoute(source.id,target.id))authorizeFollowUpReceiver(source,target.id);
+        else authorizeOriginalChatEvidence(source,target);
+        return true;
+      }catch(error){if(error instanceof DomainError&&[403,404,409,422].includes(error.status))return false;throw error;}
+    },
+    async validateComposerInquiry(id,text,withAttachments,references,commandKey){
+      const source=chat(id);
+      if(source.purpose!=='mandala-main'||references===undefined)return;
+      const selections=validateComposerReferenceSelections(references);
+      if(!selections.some(item=>item.id.startsWith('chat:'))||
+        commandKey&&scheduler.listUserInputs(id).some(input=>input.commandKey===commandKey))return;
+      const target=store.listConversations().find(c=>selections.some(item=>item.id===conversationInquiryReferenceId(c.id)));
+      if(!target)return;
+      assertComposerInquiryBody(text,withAttachments,selections.length);
+      const config=await loadConfig();
+      assertPrimaryInquiryScope(config,source,target.agentId,target.projectId);
+      if(!manager.canSelectPrimaryFollowUp(id,target.id))throw originalChatUnavailable();
     },
     enqueueUserInput(id, text, commandKey, attachments = [], references = []) {
       authorizeHumanContinuation(id);

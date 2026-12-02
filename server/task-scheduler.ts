@@ -366,12 +366,13 @@ export function createTaskScheduler(store: Store, tasks: ReturnType<typeof creat
   },
   completeUserInput(id: string) {
    root();
-   store.transaction(() => {
+   const complete=()=>{
     const input = loadInput(id);
     if (input.state !== 'running') fail('input_not_running', 409);
     db.prepare("UPDATE task_user_inputs SET state='completed' WHERE id=?").run(id);
     event('task.user_input_completed', id, { inputId: id });
-   });
+   };
+   if(db.isTransaction)complete();else store.transaction(complete);
   },
   didDispatch(run:Run){return dispatchedRuns.has(run);},
   async dispatchTask(taskId: string, commandKey = `dispatch:${taskId}`, expectedRevision?: number, execution?:Parameters<typeof tasks.prepareStart>[5]): Promise<Run> {

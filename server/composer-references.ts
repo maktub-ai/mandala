@@ -12,11 +12,13 @@ import { DomainError } from "../shared/workspace-contracts";
 import { workspacePrincipal } from "./workspace-identity";
 import { conversationContext } from "./conversation-context";
 import { discoverNative, resolveCapabilities } from "./capabilities";
+import { enabledRuntimes } from '../shared/runtimes';
 
 export type ComposerReferencePreview = { projectId: string; agentId: string; cli: Cli; workspaceId?: string | null; cwd?: string };
 type Input = { home: string; store: Store; manager: SessionManager; config: Config; principal: Principal; conversationId?: string; preview?: ComposerReferencePreview };
 type Entry = { item: ComposerReferenceItem; context: string; inquiryEvidenceIds?:string[] };
 const identity = (kind: ComposerReferenceItem["kind"], value: unknown) => `${kind}:${createHash("sha256").update(JSON.stringify(value)).digest("hex")}`;
+export const conversationInquiryReferenceId=(id:string)=>identity('chat',{id,intent:'inquiry'});
 const unavailable = () => new DomainError("reference_changed", 409, "Reference changed or is unavailable; choose it again.");
 
 export function validateComposerReferenceSelections(value: unknown): ComposerReferenceSelection[] {
@@ -27,7 +29,7 @@ export function validateComposerReferenceSelections(value: unknown): ComposerRef
   return value;
 }
 
-async function catalog(input: Input, selectedIds?: ReadonlySet<string>): Promise<Entry[]> {
+async function catalog(input: Input, selectedIds?: ReadonlySet<string>, scope?: 'workspace'): Promise<Entry[]> {
   const { store, manager, config, home } = input;
   if (input.conversationId) manager.authorizeConversationRead(input.conversationId);
   const conversation = input.conversationId ? store.getConversation(input.conversationId) : input.preview;
@@ -36,9 +38,7 @@ async function catalog(input: Input, selectedIds?: ReadonlySet<string>): Promise
   const principal = { ...input.principal, ...(agent.id ? { agentId: agent.id } : {}) };
   if (input.principal.userId !== workspacePrincipal(store).userId) throw new DomainError("forbidden", 403, "Reference owner unavailable");
   const main = agent.systemRole === 'mandala' && config.mandala?.agentId === agent.id && !project.id;
-  const capabilities = resolveCapabilities(project, agent, await discoverNative(conversation.cli, project.cwd));
-  const verification = input.conversationId ? manager.getVerification(input.conversationId) : null;
-  const sourceLabel = (source: "project" | "agent" | "native") => source === "project" ? `Project · ${project.name}` : source === "agent" ? `Agent · ${agent.name}` : `Native · ${conversation.cli}`;
+  const primary = main && 'purpose' in conversation && conversation.purpose === 'mandala-main';
   const entries: Entry[] = [{
     item: {id:identity('command', {name:'task',version:1}),kind:'command',name:'task',source:'/task',detail:'Create a task from this request',status:'available'},
     context: `Create a Mandala task from the user's accompanying request using the available task tools. Keep the title concise and preserve the request in its details. Associate it with the current project and conversation when available. Ask for missing essential information in chat. This reference alone does not authorize starting execution.\nCurrent context: ${JSON.stringify({projectId:project.id||null,conversationId:input.conversationId??null})}`,
@@ -63,7 +63,7 @@ async function catalog(input: Input, selectedIds?: ReadonlySet<string>): Promise
         try {
           manager.authorizeConversationReference(target.id,agent.id,project.id);
           canReadHistory=true;
-        }catch(error){if(!(error instanceof DomainError)||error.status!==403)throw error;}
+        }catch(error){if(!(error instanceof DomainError)||error.status!==403&&error.code!=='legacy_memory_history_unverified')throw error;}
       }
       if(canReadHistory) {
         entries.push({item:{id:identity('chat',target.id),objectId:target.id,kind:'chat',name:target.title||'Untitled conversation',source:'Chat',detail,status:'available'},context:`Conversation metadata only. Use the exact conversationId to read accessible history when the user's request requires it. Full history retains its existing Agent and resource permissions. This reference does not grant access or start work.\n${JSON.stringify(data)}`});
@@ -77,38 +77,49 @@ async function catalog(input: Input, selectedIds?: ReadonlySet<string>): Promise
         }
       }
       const recipient=config.agents.find(peer=>peer.id===target.agentId&&!peer.archivedAt);
-      if(project.id&&!project.archivedAt&&agent.id&&!agent.archivedAt&&
+      const targetProject=config.projects.find(peer=>peer.id===target.projectId&&!peer.archivedAt);
+      const primaryRecipient=primary&&recipient&&!recipient.systemRole&&!recipient.temporary&&
+        enabledRuntimes(config).includes(recipient.defaultCli)&&(!target.projectId||targetProject?.agentIds.includes(recipient.id))&&
+        !target.purpose&&manager.canSelectPrimaryFollowUp(input.conversationId!,target.id);
+      const projectRecipient=project.id&&!project.archivedAt&&agent.id&&!agent.archivedAt&&
         (project.agentIds.includes(agent.id)||agent.systemRole==='mandala'&&config.mandala?.agentId===agent.id)&&
-        target.id!==input.conversationId&&target.purpose!=='mandala-main'&&target.projectId===project.id&&recipient&&project.agentIds.includes(recipient.id)) {
-        entries.push({item:{id:identity('chat',{id:target.id,intent:'inquiry'}),objectId:target.id,kind:'chat',intent:'inquiry',name:target.title||'Untitled conversation',source:'Chat',detail,status:'available'},
+        target.projectId===project.id&&recipient&&project.agentIds.includes(recipient.id);
+      if(recipient&&target.id!==input.conversationId&&target.purpose!=='mandala-main'&&(primaryRecipient||projectRecipient)) {
+        entries.push({item:{id:conversationInquiryReferenceId(target.id),objectId:target.id,kind:'chat',intent:'inquiry',name:target.title||'Untitled conversation',source:'Chat',detail,status:'available'},
           context:`The user selected this conversation as the recipient of an inquiry for this turn. After the user sends, use message_ask with the exact targetAgentId and targetConversationId below and policy="resume". Form the inquiry from the user's accompanying request. Replies return to the current conversation through the existing collaboration flow. Forward only the intended inquiry; do not copy private source history, other references or attachments without the user's request. The recipient's history is not provided or made readable by this selection. This does not authorize unrelated task execution or permission changes.\n${JSON.stringify({targetAgentId:recipient.id,targetConversationId:target.id,...data})}`});
       }
-    } catch(error) {if (!(error instanceof DomainError) || error.status!==403) throw error;}
+    } catch(error) {if (!(error instanceof DomainError) || ![403,404].includes(error.status)) throw error;}
   }
-  for (const skill of capabilities.skills) {
-    const configured = skill.definition.path;
-    let path: string, body: string | null;
-    if ("content" in skill.definition && skill.definition.content !== undefined) {
-      path = "System skill library";
-      body = skill.definition.content;
-    } else {
-      const base = isAbsolute(configured) ? configured : resolve(project.cwd, configured);
-      path = await realpath((await stat(base).catch(() => null))?.isDirectory() ? join(base, "SKILL.md") : base).catch(() => base);
-      body = await readFile(path, "utf8").catch(() => null);
+  // Current chats and Tasks are independent of slower scans of the native runtime and its Skills.
+  if (scope !== 'workspace' && (!selectedIds || [...selectedIds].some(id => /^(skill|mcp):/.test(id)))) {
+    const capabilities = resolveCapabilities(project, agent, await discoverNative(conversation.cli, project.cwd));
+    const verification = input.conversationId ? manager.getVerification(input.conversationId) : null;
+    const sourceLabel = (source: "project" | "agent" | "native") => source === "project" ? `Project · ${project.name}` : source === "agent" ? `Agent · ${agent.name}` : `Native · ${conversation.cli}`;
+    for (const skill of capabilities.skills) {
+      const configured = skill.definition.path;
+      let path: string, body: string | null;
+      if ("content" in skill.definition && skill.definition.content !== undefined) {
+        path = "System skill library";
+        body = skill.definition.content;
+      } else {
+        const base = isAbsolute(configured) ? configured : resolve(project.cwd, configured);
+        path = await realpath((await stat(base).catch(() => null))?.isDirectory() ? join(base, "SKILL.md") : base).catch(() => base);
+        body = await readFile(path, "utf8").catch(() => null);
+      }
+      const id = identity("skill", { name: skill.name, source: skill.source, path, body });
+      const item: ComposerReferenceItem = { id, kind: "skill", name: skill.name, source: sourceLabel(skill.source), detail: path, status: body?.trim() ? "available" : "unavailable" };
+      entries.push({ item, context: `The user explicitly requested this Skill for this turn. Follow its actual instructions below; this selection does not grant tools, filesystem access or approval.\nSkill identity: ${JSON.stringify({ id, name: skill.name, source: item.source, path })}\n${body ?? ""}` });
     }
-    const id = identity("skill", { name: skill.name, source: skill.source, path, body });
-    const item: ComposerReferenceItem = { id, kind: "skill", name: skill.name, source: sourceLabel(skill.source), detail: path, status: body?.trim() ? "available" : "unavailable" };
-    entries.push({ item, context: `The user explicitly requested this Skill for this turn. Follow its actual instructions below; this selection does not grant tools, filesystem access or approval.\nSkill identity: ${JSON.stringify({ id, name: skill.name, source: item.source, path })}\n${body ?? ""}` });
-  }
-  for (const mcp of capabilities.mcp) {
-    const id = identity("mcp", { name: mcp.name, source: mcp.source, definition: mcp.definition });
-    const definition = mcp.definition;
-    const native = mcp.source === "native";
-    const state = verification?.mcp[mcp.name];
-    const configured = "transport" in definition && (definition.transport === "stdio" ? !!definition.command : !!definition.url);
-    const status = native && "enabled" in definition && definition.enabled === false ? "disabled" : state === "failed" || !native && !configured ? "unavailable" : state === "connected" ? "effective" : "unverified";
-    const item: ComposerReferenceItem = { id, kind: "mcp", name: mcp.name, source: sourceLabel(mcp.source), detail: native ? "CLI native configuration" : "transport" in definition ? definition.transport : "", status };
-    entries.push({ item, context: `The user references this exact MCP server. Discover its currently available native tools by server identity. A reference does not grant permissions, connect a disabled server or bypass tool approval. Configuration secrets are not provided in context.\nMCP identity: ${JSON.stringify({ id, serverName: mcp.name, source: item.source, configurationFingerprint: "configurationFingerprint" in definition ? definition.configurationFingerprint : id.slice(4), status })}` });
+    for (const mcp of capabilities.mcp) {
+      const id = identity("mcp", { name: mcp.name, source: mcp.source, definition: mcp.definition });
+      const definition = mcp.definition;
+      const native = mcp.source === "native";
+      const state = verification?.mcp[mcp.name];
+      const configured = "transport" in definition && (definition.transport === "stdio" ? !!definition.command : !!definition.url);
+      const status = native && "enabled" in definition && definition.enabled === false ? "disabled" : state === "failed" || !native && !configured ? "unavailable" : state === "connected" ? "effective" : "unverified";
+      const item: ComposerReferenceItem = { id, kind: "mcp", name: mcp.name, source: sourceLabel(mcp.source), detail: native ? "CLI native configuration" : "transport" in definition ? definition.transport : "", status };
+      entries.push({ item, context: `The user references this exact MCP server. Discover its currently available native tools by server identity. A reference does not grant permissions, connect a disabled server or bypass tool approval. Configuration secrets are not provided in context.\nMCP identity: ${JSON.stringify({ id, serverName: mcp.name, source: item.source, configurationFingerprint: "configurationFingerprint" in definition ? definition.configurationFingerprint : id.slice(4), status })}` });
+    }
   }
   for (const task of manager.taskService.listTasks(main ? input.principal : principal)) {
     if (!main && task.projectId !== (project.id || null)) continue;
@@ -176,8 +187,8 @@ export async function createMessageReference(input:Input,value:unknown):Promise<
   return messageEntry(input,id).item;
 }
 
-export async function listComposerReferences(input: Input): Promise<ComposerReferenceItem[]> {
-  return (await catalog(input)).map(entry => entry.item);
+export async function listComposerReferences(input: Input, scope?: 'workspace'): Promise<ComposerReferenceItem[]> {
+  return (await catalog(input,undefined,scope)).map(entry => entry.item);
 }
 
 export async function resolveComposerReferences(input: Input, selection: ComposerReferenceSelection[]): Promise<{ items: ComposerReferenceItem[]; context: string; inquiryEvidenceIds?:string[] }> {

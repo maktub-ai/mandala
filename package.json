@@ -39,6 +39,7 @@
     "postinstall": "node scripts/prepare-terminal.mjs",
     "account:admin": "tsx scripts/account-admin.ts",
     "smoke:references": "node --import tsx scripts/reference-smoke.ts",
+    "smoke:collaboration": "node --import tsx scripts/desktop-collaboration-smoke.ts",
     "desktop:build": "node scripts/build-desktop.mjs",
     "desktop:start": "npm --prefix desktop start",
     "test:ui": "playwright test --config ui.playwright.config.ts",

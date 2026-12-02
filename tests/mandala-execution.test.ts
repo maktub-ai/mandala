@@ -929,6 +929,47 @@ it('uses a human-selected conversation on the current turn while keeping unrelat
  expect(await manager.callBoundTool(token,'message_ask',{...args,targetConversationId:original.id},'selected-target')).toMatchObject({targetConversationId:original.id});
 });
 
+it('sends a composer-selected follow-up to its original worker without a routing turn in Mandala',async()=>{
+ const {manager,home,chat,store,entries,finish}=await setup(), owner={userId:store.ownerUserId};
+ const {config,revision}=await readConfig(home);
+ await writeConfig(home,{...config,projects:[{id:'render',name:'Rendering',cwd:home,agentIds:['worker'],resources:[],mcp:[],skills:[]}]},revision);
+ const original=await manager.create('render','worker');
+ store.renameConversation(original.id,'Previous rendering review','user');
+ await manager.send(original.id,'Remember the report number FRAME-81');
+ const worker=entries[0];
+ finish(worker);
+ const task=manager.taskService.createTask(owner,{goal:'Rendering check',originConversationId:original.id},'original-review');
+ manager.taskService.attachExecution(owner,task.id,task.revision,original.id,'existing-chat');
+ const item=(await manager.listComposerReferences(chat.id)).find(item=>item.objectId===original.id&&item.intent==='inquiry');
+ expect(item).toBeDefined();
+ const text='Could you confirm the previous number?';
+ const selections=[{id:item!.id}];
+ const taskRef=(await manager.listComposerReferences(chat.id)).find(item=>item.kind==='task'&&item.objectId===task.id)!;
+ await expect(manager.validateComposerInquiry(chat.id,text,true,selections)).rejects.toMatchObject({code:'reference_changed'});
+ await expect(manager.validateComposerInquiry(chat.id,text,false,[...selections,{id:taskRef.id}])).rejects.toMatchObject({code:'reference_changed'});
+ expect(manager.listUserInputs(chat.id)).toHaveLength(0);
+ const input=manager.interject(chat.id,text,'ask-from-composer',[],selections);
+ expect(manager.interject(chat.id,text,'ask-from-composer',[],selections).id).toBe(input.id);
+ const read=()=>store.database.prepare('SELECT id,target_conversation_id FROM agent_messages WHERE source_conversation_id=?').all(chat.id);
+ await expect.poll(()=>({errors:store.listEvents(chat.id,0).filter(e=>e.kind==='error').map(e=>e.data),messages:read()}))
+  .toEqual({errors:[],messages:[expect.objectContaining({target_conversation_id:original.id})]});
+ await expect.poll(()=>entries.find(e=>e.input.includes(text))?.native).toBe(worker.native);
+ expect(entries.every(e=>e.native===worker.native)).toBe(true);
+ const resumed=entries.find(e=>e.input.includes(text))!;
+ resumed.options.onEvent({method:'item/completed',params:{threadId:resumed.native,turnId:resumed.native+'-turn-'+resumed.turn,item:{id:'dialog-answer',type:'agentMessage',phase:'final_answer',text:'Confirmed FRAME-81'}}});
+ finish(resumed);
+ await expect.poll(()=>manager.getAgentMessage(read()[0].id as string).reply).toBe('Confirmed FRAME-81');
+ await expect.poll(()=>entries.some(e=>e.native!==worker.native&&e.input.includes('Confirmed FRAME-81'))).toBe(true);
+ expect(store.getConversation(original.id)?.nativeId).toBe(worker.native);
+ expect(store.listConversations().map(c=>c.id).sort()).toEqual([chat.id,original.id].sort());
+ expect(manager.taskService.listTasks(owner)).toHaveLength(1);
+ finish(entries.at(-1)!);
+ await manager.send(chat.id,'帮我接着问一下刚才那条对话。');
+ const token=entries.at(-1)!.token;
+ await expect(manager.callBoundTool(token,'message_ask',{targetConversationId:original.id,targetAgentId:'worker',targetProjectId:'render',text:'Confirm that number once more.'},'next-question'))
+  .resolves.toMatchObject({targetConversationId:original.id,followUp:true});
+});
+
 it('requires an exact selection when a chat title and a Task title point to different chats',async()=>{
  const {manager,chat,store,entries,finish}=await setup(),owner={userId:store.ownerUserId};
  const named=await manager.create('','worker'),origin=await manager.create('','worker');
@@ -957,6 +998,7 @@ it('keeps unreadable file evidence out of a selected old conversation read and f
  store.database.prepare("UPDATE events SET superseded=1 WHERE conversationId=? AND kind='user'").run(original.id);
  store.appendEvent(original.id,'text',{text:'Result derived from file'});
  const item=(await manager.listComposerReferences(chat.id)).find(item=>item.objectId===original.id&&item.kind==='chat'&&!item.intent)!;
+ expect((await manager.listComposerReferences(chat.id,undefined,'workspace')).some(item=>item.objectId===original.id&&item.intent==='inquiry')).toBe(false);
  await manager.send(chat.id,'Read this conversation and ask about the result',[],[{id:item.id}]);
  const token=entries.at(-1)!.token;
  await expect(manager.callBoundTool(token,'conversation_history',{conversationId:original.id},'protected-history')).rejects.toMatchObject({status:403});
