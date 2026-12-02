@@ -744,9 +744,9 @@ export function createSessionManager(
     if(linked&&(linked.state==='cancelled'||handoffs.retiring('execution',linked.id as string)))throw new DomainError('forbidden',403,'The dispatch was withdrawn');
     authorizeInquiryHistory(source.agentId,targetId,linked,source);
   };
-  const originalChatUnavailable=()=>new DomainError('forbidden',403,'Original conversation unavailable: the current request does not describe this conversation. Search conversations list with the distinctive words from the request; ask the user only if several conversations fit equally.');
-  const isOrdinaryChat=(target:Conversation)=>Boolean(target.agentId&&!target.purpose&&!target.archivedAt&&
-    !messages.isDedicated(target.id)&&!manager.isDedicatedConversation(target.id)&&!store.database.prepare(
+  const originalChatUnavailable=()=>new DomainError('forbidden',403,'Conversation unavailable: it is archived, outside your Agent scope, or not readable. Search conversations list for another conversation that fits the request.');
+  // Chats Mandala created for earlier inquiries or Tasks are the person's conversations too.
+  const isOrdinaryChat=(target:Conversation)=>Boolean(target.agentId&&!target.purpose&&!target.archivedAt&&!store.database.prepare(
       'SELECT 1 FROM task_executions WHERE conversation_id=? AND superseded_by_execution_id IS NOT NULL LIMIT 1'
     ).get(target.id));
   const tasksFromChat=(target:Conversation)=>store.database.prepare(`SELECT id,goal FROM work_tasks
@@ -800,7 +800,12 @@ export function createSessionManager(
     }
     return new Set([...scores].filter(([,score])=>score>=best-1e-9).map(([id])=>id));
   };
-  function requestedOriginalChat(source:Conversation,target:Conversation,eventId?:number):OriginalChatGrant|undefined{
+  /**
+   * Reading a conversation's raw history needs the person's current turn to point at it: a selection,
+   * its title or Task, their own description of it, or the original already in use when they ask
+   * to keep following up. Sending a follow-up does not need this (see requestedOriginalChat).
+   */
+  function requestedOriginalRead(source:Conversation,target:Conversation,eventId?:number):OriginalChatGrant|undefined{
     const input=originalChatInput(source,eventId);
     if(!input||eventId===undefined||!isOrdinaryChat(target))return;
     const referenced=input.referenceItems??[],text=originalChatKey(input.text??'');
@@ -855,6 +860,20 @@ export function createSessionManager(
     }
     return addressed;
   };
+  /**
+   * Following up: Mandala decides which saved conversation the person means, from their words and the
+   * context; the person never has to select one or use special wording. Sending a follow-up is therefore
+   * limited only by real access: a current human turn in the primary chat, a conversation that can
+   * take a follow-up (not archived, not the primary chat, not a replaced execution), Mandala's
+   * configured Agent and Project scope, and read permission (checked by authorizeOriginalChat).
+   * A Task the person selected that started this conversation is kept with the grant.
+   */
+  function requestedOriginalChat(source:Conversation,target:Conversation,eventId?:number):OriginalChatGrant|undefined{
+    const input=originalChatInput(source,eventId);
+    if(!input||eventId===undefined||!isOrdinaryChat(target))return;
+    const selectedTask=(input.referenceItems??[]).find(item=>item.kind==='task'&&tasksFromChat(target).some(task=>task.id===item.objectId));
+    return {eventId,...(selectedTask?.objectId?{taskId:selectedTask.objectId}:{})};
+  }
   const hasPriorPrimaryRoute=(sourceId:string,targetId:string)=>{
     const prior=messages.outgoingRoutes(sourceId,mandalaContextBoundary(store,sourceId),{conversationId:targetId})
       .find(row=>!handoffs.retiring('message',row.messageId as string));
@@ -864,25 +883,31 @@ export function createSessionManager(
   const assertPrimaryMessageTarget=(sourceId:string,targetId:string,humanEventId?:number)=>{
     const source=chat(sourceId),target=store.getConversation(targetId);
     if(!target||target.archivedAt)throw originalChatUnavailable();
-    const legacy=hasPriorPrimaryRoute(sourceId,targetId);
-    const original=legacy?undefined:requestedOriginalChat(source,target,humanEventId);
-    if(!legacy&&!original)throw originalChatUnavailable();
-    if(original)authorizeOriginalChat(source,target,original);
-    else authorizeFollowUpReceiver(source,targetId);
+    // A live delegation keeps its own address; anything else is reached as a saved conversation.
+    if(hasPriorPrimaryRoute(sourceId,targetId))try{authorizeFollowUpReceiver(source,targetId);return undefined;}
+    catch(error){if(!(error instanceof DomainError&&error.status===403))throw error;}
+    const original=requestedOriginalChat(source,target,humanEventId);
+    if(!original)throw originalChatUnavailable();
+    authorizeOriginalChat(source,target,original);
     return original;
   };
-  function authorizeOriginalChat(source:Conversation,target:Conversation,grant:OriginalChatGrant,reader:InquiryReader=source){
+  /** `shareText` is true when the conversation's own text is handed to the reader (history reads). */
+  function authorizeOriginalChat(source:Conversation,target:Conversation,grant:OriginalChatGrant,reader:InquiryReader=source,shareText=false){
     if(!originalChatInput(source,grant.eventId)||
        grant.taskId&&!tasksFromChat(target).some(task=>task.id===grant.taskId))throw originalChatUnavailable();
-    authorizeOriginalChatEvidence(source,target,reader);
+    authorizeOriginalChatEvidence(source,target,reader,shareText);
   }
-  function authorizeOriginalChatEvidence(source:Conversation,target:Conversation,reader:InquiryReader=source){
+  function authorizeOriginalChatEvidence(source:Conversation,target:Conversation,reader:InquiryReader=source,shareText=false){
     if(!isOrdinaryChat(target))throw originalChatUnavailable();
-    authorizeFollowUpReceiver(source,target.id);
+    // A finished or withdrawn Task does not close its conversation; only a transfer in progress does.
+    const linked=inquiryExecution(target.id);
+    if(linked&&handoffs.retiring('execution',linked.id as string))throw new DomainError('forbidden',403,'This conversation is being handed over; wait for the transfer to finish');
+    authorizeInquiryHistory(source.agentId,target.id,linked,source);
     try{manager.authorizeConversationReference(target.id,reader.agentId,reader.projectId,true);}
     catch(error){if(error instanceof DomainError&&error.code==='legacy_memory_history_unverified')throw originalChatUnavailable();throw error;}
-    // This path shares conversation text. File-backed context has its own versioned sharing flow.
-    // A later edit cannot make earlier file-derived text safe for a cached read or reply.
+    if(!shareText)return;
+    // A history read shares conversation text. File-backed context has its own versioned sharing flow.
+    // A later edit cannot make earlier file-derived text safe for a cached read.
     if(store.database.prepare(`SELECT 1 FROM events WHERE conversationId=? AND
       (json_array_length(data,'$.sourceVersions')>0 OR json_array_length(data,'$.attachmentFiles')>0
         OR kind='user' AND json_array_length(data,'$.attachments')>0) LIMIT 1`).get(target.id))
@@ -2159,7 +2184,7 @@ export function createSessionManager(
           const reader={...root,agentId};
           tasks.getContextSnapshot(reader,scope.runId);tasks.getRun(reader,scope.runId);
         }
-        if(scope.originalChat)authorizeOriginalChat(source,target,scope.originalChat,reader??source);
+        if(scope.originalChat)authorizeOriginalChat(source,target,scope.originalChat,reader??source,true);
         else authorizeInquiryHistory(agentId,target.id,linked,reader);
         verified.add(key);
       }
@@ -3081,8 +3106,9 @@ export function createSessionManager(
       const source=chat(sourceId),target=chat(targetId);
       if(source.purpose!=='mandala-main'||target.archivedAt)return false;
       try {
-        if(hasPriorPrimaryRoute(source.id,target.id))authorizeFollowUpReceiver(source,target.id);
-        else authorizeOriginalChatEvidence(source,target);
+        if(hasPriorPrimaryRoute(source.id,target.id))try{authorizeFollowUpReceiver(source,target.id);return true;}
+        catch(error){if(!(error instanceof DomainError&&error.status===403))throw error;}
+        authorizeOriginalChatEvidence(source,target);
         return true;
       }catch(error){if(error instanceof DomainError&&[403,404,409,422].includes(error.status))return false;throw error;}
     },
@@ -3443,13 +3469,13 @@ export function createSessionManager(
         };
         const conversationInfo=({id,title,projectId,agentId,status,lastOutcome}:Conversation)=>({id,title,projectId,agentId,status,lastOutcome:lastOutcome??null,origin:manager.isDedicatedConversation(id)?'task' as const:'chat' as const,queueWait:queueWaits.get(id)});
         const query=String(args.query??'').trim().toLowerCase();
-        const shared=(target:Conversation)=>isSystemAgent(config,source.agentId)?requestedOriginalChat(source,target,runtime.humanEventId):undefined;
+        const shared=(target:Conversation,read=false)=>isSystemAgent(config,source.agentId)?(read?requestedOriginalRead:requestedOriginalChat)(source,target,runtime.humanEventId):undefined;
         const listConversations=()=>store.listConversations().filter(c=>{
           if(args.projectId&&c.projectId!==args.projectId||args.agentId&&c.agentId!==args.agentId||query&&!`${c.title??''}\n${c.id}`.toLowerCase().includes(query))return false;
           try{
             if(c.agentId===source.agentId)canRead(c.id);
             else {
-              const original=query&&shared(c);
+              const original=shared(c);
               if(!original)return false;
               assertPrimaryInquiryScope(config,source,c.agentId,c.projectId,false);
               authorizeOriginalChat(source,c,original,bound);
@@ -3464,11 +3490,11 @@ export function createSessionManager(
           const after=args.after??0;if(!Number.isSafeInteger(after)||Number(after)<0)throw new DomainError('invalid_tool_arguments',422,'Invalid event cursor');
           const c=chat(args.conversationId),boundary=mandalaWriterBoundary(store,c.id)?.id??0;
           const crossAgent=c.agentId!==source.agentId;
-          const original=crossAgent?shared(c):undefined;
+          const original=crossAgent?shared(c,true):undefined;
           if(crossAgent){
             if(!original)throw originalChatUnavailable();
             assertPrimaryInquiryScope(config,source,c.agentId,c.projectId,false);
-            authorizeOriginalChat(source,c,original,bound);
+            authorizeOriginalChat(source,c,original,bound,true);
           }else canRead(c.id);
           const history=store.listAgentHistory(c.id,Math.max(Number(after),boundary),name==='conversation_read',crossAgent);
           if(original&&history.length){
