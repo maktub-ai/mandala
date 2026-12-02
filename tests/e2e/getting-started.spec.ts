@@ -22,18 +22,23 @@ test('first use finds ready CLIs, adopts the choice for Mandala and opens Mandal
   await page.goto('/');
   const guide = page.getByRole('region', { name: '开始使用 Mandala', exact: true });
   await expect(guide).toBeVisible();
-  await expect(guide.getByRole('button', { name: '开始使用', exact: true })).toBeEnabled();
+  await expect(guide.getByRole('button', { name: '下一步', exact: true })).toBeEnabled();
   expect(new Set(seen).size).toBeGreaterThanOrEqual(14);
-  // The ready CLI is suggested even though it is not enabled yet; the signed-out one explains how to sign in.
-  await expect(guide.getByRole('radio', { name: /^Claude Code/ })).toHaveAttribute('aria-checked', 'true');
-  const codex = guide.getByRole('radio', { name: /^Codex/ });
+  // The ready CLI is checked even though it is not enabled yet; the signed-out one explains how to sign in.
+  await expect(guide.getByRole('checkbox', { name: /^Claude Code/ })).toHaveAttribute('aria-checked', 'true');
+  await expect(guide.getByRole('checkbox', { name: /^Claude Code/ })).toContainText('claude 1');
+  const codex = guide.getByRole('checkbox', { name: /^Codex/ });
   await expect(codex).toHaveAttribute('aria-disabled', 'true');
   await expect(codex).toContainText('codex login');
-  await expect(guide.getByRole('radio', { name: /^Claude Code/ })).toContainText('推荐');
-  await expect(guide.getByRole('button', { name: '直接对话', exact: true })).toHaveCount(0);
-  await expect(guide.getByRole('button', { name: '创建 Agent', exact: true })).toHaveCount(0);
   await codex.click({ force: true });
   await expect(codex).toHaveAttribute('aria-checked', 'false');
+  // One connected tool: the role step is skipped and memory/titles come next.
+  await guide.getByRole('button', { name: '下一步', exact: true }).click();
+  await expect(guide.getByRole('heading', { name: '记忆和后台任务', exact: true })).toBeVisible();
+  await expect(guide).toContainText('用「Claude Code」运行');
+  await expect(guide.getByRole('switch', { name: /^记忆/ })).toBeChecked();
+  await expect(guide.getByRole('switch', { name: /^自动给对话起标题/ })).not.toBeChecked();
+  await guide.getByRole('switch', { name: /^自动给对话起标题/ }).check();
   await guide.getByRole('button', { name: '开始使用', exact: true }).click();
   await expect(page).toHaveURL(/\/mandala\?conversation=/);
   await expect(page.getByRole('region', { name: 'Mandala 开场白', exact: true })).toContainText('最后由你来验收');
@@ -41,6 +46,7 @@ test('first use finds ready CLIs, adopts the choice for Mandala and opens Mandal
   const saved = (await (await request.get('/api/config')).json()).config;
   expect(saved.runtimes).toContain('claude');
   expect(saved.agents.find((agent: any) => agent.id === saved.mandala.agentId).defaultCli).toBe('claude');
+  expect(saved.system).toMatchObject({ cli: 'claude', automaticTitles: true, memory: { language: 'zh-CN', request: { generate: true, read: true } } });
   expect(posts).toEqual([]);
   await page.goto('/');
   await expect(page.getByRole('region', { name: '开始使用 Mandala', exact: true })).toHaveCount(0);
@@ -52,11 +58,11 @@ test('a CLI that finishes signing in becomes selectable after checking again', a
   await probes(page, () => ({ codex: { status: signedIn ? 'ready' : 'login-required', version: 'codex 1' } }));
   await page.goto('/');
   const guide = page.getByRole('region', { name: '开始使用 Mandala', exact: true });
-  await expect(guide.getByRole('button', { name: '先选一个工具', exact: true })).toBeDisabled();
+  await expect(guide.getByRole('button', { name: '先勾选一个工具', exact: true })).toBeDisabled();
   signedIn = true;
   await guide.getByRole('button', { name: '处理好了，重新检测', exact: true }).click();
-  await expect(guide.getByRole('radio', { name: /^Codex/ })).toHaveAttribute('aria-checked', 'true');
-  await expect(guide.getByRole('button', { name: '开始使用', exact: true })).toBeEnabled();
+  await expect(guide.getByRole('checkbox', { name: /^Codex/ })).toHaveAttribute('aria-checked', 'true');
+  await expect(guide.getByRole('button', { name: '下一步', exact: true })).toBeEnabled();
 });
 
 for (const theme of ['light', 'dark']) test('failed checks stay visible and the guide fits a narrow ' + theme + ' viewport', async ({ page, request }) => {
@@ -95,24 +101,53 @@ test('settings reopen the guide on a workspace that already has data', async ({ 
   const guide = page.getByRole('region', { name: '开始使用 Mandala', exact: true });
   await expect(guide).toBeVisible();
   await expect(page).toHaveURL(/\/\?welcome=1$/);
-  await guide.getByRole('radio', { name: /^Codex/ }).click();
-  await guide.getByRole('button', { name: '开始使用', exact: true }).click();
+  await guide.getByRole('button', { name: '按推荐设置直接开始', exact: true }).click();
   await expect(guide).toHaveCount(0);
   await expect(page).toHaveURL(/\/mandala\?conversation=/);
   await expect(page.getByRole('textbox', { name: '消息', exact: true })).toBeVisible();
 });
 
-test('multiple ready tools recommend Claude Code, then Codex, and keep the user\'s own choice',async({page,request})=>{
+test('several ready tools: connect them, then choose Mandala\'s tool and the background tool separately',async({page,request})=>{
  await emptyWorkspace(page,request);
- await probes(page,()=>Object.fromEntries(['codex','omp','gemini'].map(cli=>[cli,{status:'ready',version:'fixture'}])));
+ await probes(page,()=>Object.fromEntries(['codex','omp','gemini','cursor'].map(cli=>[cli,{status:'ready',version:'fixture'}])));
  await page.goto('/?welcome=1');
  const guide=page.getByRole('region',{name:'开始使用 Mandala',exact:true});
- await expect(guide.getByRole('radio',{checked:true})).toHaveCount(1);
- await expect(guide.getByRole('radio',{name:/^Codex/})).toHaveAttribute('aria-checked','true');
- await expect(guide.getByRole('radio',{name:/^Codex/})).toContainText('推荐');
- await guide.getByRole('radio',{name:/^Gemini CLI/}).click();
- await expect(guide.getByRole('radio',{name:/^Gemini CLI/})).toHaveAttribute('aria-checked','true');
- await expect(guide.getByRole('button',{name:'开始使用',exact:true})).toBeEnabled();
+ // Registered tools stay connected; newly found ready ones are checked and can be unchecked.
+ await expect(guide.getByRole('checkbox',{name:/^Codex/})).toContainText('已接入');
+ await expect(guide.getByRole('checkbox',{name:/^Gemini CLI/})).toHaveAttribute('aria-checked','true');
+ await guide.getByRole('checkbox',{name:/^Cursor/}).click();
+ await expect(guide.getByRole('checkbox',{name:/^Cursor/})).toHaveAttribute('aria-checked','false');
+ await guide.getByRole('button',{name:'下一步',exact:true}).click();
+ await expect(guide.getByRole('heading',{name:'谁用哪个工具',exact:true})).toBeVisible();
+ await expect(guide.getByRole('combobox',{name:'Mandala 使用的工具',exact:true})).toHaveAttribute('data-value','codex');
+ const system=guide.getByRole('combobox',{name:'后台系统任务使用的工具',exact:true});
+ await expect(system).toHaveAttribute('data-value','');
+ await system.click();
+ await expect(page.getByRole('listbox').locator('[role="option"][data-value="cursor"]')).toHaveCount(0);
+ await page.getByRole('listbox').locator('[role="option"][data-value="gemini"]').click();
+ await guide.getByRole('button',{name:'下一步',exact:true}).click();
+ await expect(guide).toContainText('用「Gemini CLI」运行');
+ await guide.getByRole('switch',{name:/^记忆/}).uncheck();
+ await guide.getByRole('switch',{name:/^自动给对话起标题/}).uncheck();
+ await guide.getByRole('button',{name:'开始使用',exact:true}).click();
+ await expect(page).toHaveURL(/\/mandala\?conversation=/);
+ const saved=(await(await request.get('/api/config')).json()).config;
+ expect(saved.runtimes).toEqual(expect.arrayContaining(['codex','omp','gemini']));
+ expect(saved.runtimes).not.toContain('cursor');
+ expect(saved.system).toMatchObject({cli:'gemini',automaticTitles:false,memory:{request:{generate:false,read:false}}});
+});
+
+test('language can be switched on the first step and is used for memory',async({page,request})=>{
+ await emptyWorkspace(page,request);
+ await probes(page,()=>({codex:{status:'ready',version:'fixture'}}));
+ await page.goto('/?welcome=1');
+ await page.getByRole('radio',{name:'English',exact:true}).click();
+ const guide=page.getByRole('region',{name:'Get started with Mandala',exact:true});
+ await expect(guide.getByRole('heading',{name:'Which AI coding tools to connect',exact:true})).toBeVisible();
+ await guide.getByRole('button',{name:'Start with recommended settings',exact:true}).click();
+ await expect(page).toHaveURL(/\/mandala\?conversation=/);
+ expect((await(await request.get('/api/config')).json()).config.system.memory.language).toBe('en');
+ await page.evaluate(()=>localStorage.setItem('mana-language','zh-CN'));
 });
 
 test('a fresh Mandala entry offers runtime selection without creating a guessed chat',async({page})=>{
@@ -156,15 +191,14 @@ test('onboarding distinguishes runtime evidence without claiming first-task read
  const posts=submissions(page);
  await page.goto('/?welcome=1');
  const guide=page.getByRole('region',{name:'开始使用 Mandala',exact:true});
- await expect(guide.getByRole('button',{name:'开始使用',exact:true})).toBeEnabled();
+ await expect(guide.getByRole('button',{name:'下一步',exact:true})).toBeEnabled();
  for(const [runtime,evidence] of [
    ['Codex','账户检查通过'], ['Gemini CLI','连接检查通过'], ['Cursor','仅检查了版本'],
    ['OMP','检测详情不可用'], ['Hermes','需要配置'],
- ]) await expect(guide.getByRole('radio',{name:new RegExp('^'+runtime)}).locator('.workspace-status')).toHaveText(evidence);
- // Only a verified account is recommended; Codex leads because Claude Code is absent here.
- await expect(guide.getByRole('radio',{name:/^Codex/})).toHaveAttribute('aria-checked','true');
- await guide.getByRole('radio',{name:/^Gemini CLI/}).click();
- await expect(guide.getByRole('button',{name:'开始使用',exact:true})).toBeEnabled();
+ ]) await expect(guide.getByRole('checkbox',{name:new RegExp('^'+runtime)}).locator('.workspace-status')).toHaveText(evidence);
+ // Only a verified account is recommended for Mandala; Codex leads because Claude Code is absent here.
+ await guide.getByRole('button',{name:'下一步',exact:true}).click();
+ await expect(guide.getByRole('combobox',{name:'Mandala 使用的工具',exact:true})).toHaveAttribute('data-value','codex');
  expect(posts).toEqual([]);
 });
 
@@ -177,11 +211,11 @@ test('an installed tool that fails a check stays listed with its reason instead 
   }));
   await page.goto('/?welcome=1');
   const guide = page.getByRole('region', { name: '开始使用 Mandala', exact: true });
-  const claude = guide.getByRole('radio', { name: /^Claude Code/ });
+  const claude = guide.getByRole('checkbox', { name: /^Claude Code/ });
   await expect(claude).toHaveAttribute('aria-disabled', 'true');
   await expect(claude).toContainText('版本不兼容');
   await expect(claude).toContainText('更新原生 Claude Code');
-  await expect(guide.getByRole('radio', { name: /^Codex/ })).toContainText('codex-cli 0.9.0');
-  await expect(guide.getByRole('radio', { name: /^Codex/ })).toHaveAttribute('aria-checked', 'true');
+  await expect(guide.getByRole('checkbox', { name: /^Codex/ })).toContainText('codex-cli 0.9.0');
+  await expect(guide.getByRole('checkbox', { name: /^Codex/ })).toHaveAttribute('aria-checked', 'true');
   await expect(guide.getByRole('button', { name: '处理好了，重新检测', exact: true })).toBeVisible();
 });

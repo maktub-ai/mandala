@@ -10,7 +10,7 @@ test('progressive first-use App and legacy memory/draft frames fit both themes a
  await page.goto('/');const guide=page.getByRole('region',{name:'开始使用 Mandala',exact:true});
  for(const theme of ['light','dark'] as const){await setAppearanceMode(page,theme);
   for(const width of [1440,1024,768,390]){await page.setViewportSize({width,height:950});
-   await expect(guide.getByRole('radio',{name:/^Codex/})).toHaveAttribute('aria-checked','true');await expect(guide.getByRole('button',{name:'用 Codex 开始',exact:true})).toBeEnabled();
+   await expect(guide.getByRole('checkbox',{name:/^Codex/})).toHaveAttribute('aria-checked','true');await expect(guide.getByRole('button',{name:'下一步',exact:true})).toBeEnabled();
    await page.screenshot({path:`/tmp/own-onboarding-${theme}-${width}-selected.png`});const box=await guide.boundingBox();if(width===390){expect(box!.x).toBeGreaterThanOrEqual(15);expect(box!.width).toBeLessThanOrEqual(360);}expect(await page.evaluate(()=>document.documentElement.scrollWidth<=innerWidth)).toBe(true);
   }
  }

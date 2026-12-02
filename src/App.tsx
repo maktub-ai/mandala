@@ -101,7 +101,7 @@ import SettingsPage, { settingsPageIds, settingsSection, settingsUrl, type Setti
 import ProjectWorkbench from "./ProjectWorkbench";
 import GettingStarted from "./GettingStarted";
 import MandalaWelcome from "./MandalaWelcome";
-import { adoptRuntime, loginCommand, welcomeRequested } from "./onboarding";
+import { completeSetup, loginCommand, welcomeRequested, type SetupChoices } from "./onboarding";
 import TaskNotifications from "./TaskNotifications";
 import UsagePanel from "./UsagePanel";
 import {WorkspacePage,PageHeader} from "./ui/WorkspacePage";
@@ -1532,8 +1532,8 @@ export default function App({ account, userInitial, draftIdentity = "fixture" }:
     } catch(reason){setError((reason as Error).message);} finally{setMandalaLoading(false);}
   };
   // First use ends by adopting the chosen CLI for Mandala, then opening its main chat; nothing is sent.
-  const finishOnboarding = async (chosen: Cli) => {
-    const saved = await adoptRuntime(chosen, true);
+  const finishOnboarding = async (choices: SetupChoices) => {
+    const chosen = choices.mandala, saved = await completeSetup(choices);
     settingsSaved.current = saved.config; configRevision.current = saved.revision; latestDraft.current = structuredClone(saved.config);
     setConfig(saved.config); setDraft(latestDraft.current); setSettingsRevision(saved.revision);
     devicePreferences.setItem("mana-chat-preferences", JSON.stringify({ projectId, agentId: "", cli: chosen, model: "", effort: "", onboardingCompleted: true }));

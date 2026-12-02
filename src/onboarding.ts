@@ -53,3 +53,36 @@ export async function adoptRuntime(cli: Cli, forMandala: boolean): Promise<Saved
 
 /** Legacy probes have no evidence projection. New probes must establish account readiness before suggestion. */
 export const canSuggestRuntime = (probe:RuntimeProbe) => probe?.status==='ready' && (!probe.diagnostics || probe.diagnostics.auth==='native-account-ready');
+
+export type SetupChoices = {
+  runtimes: Cli[]; mandala: Cli; system: Cli | null;
+  memory: boolean; titles: boolean; language?: 'zh-CN' | 'en';
+};
+
+/** Registered runtimes, not counting the automatically created coordinator's default. */
+export function registeredRuntimes(config: Config): Cli[] {
+  return enabledRuntimes({...config,agents:config.agents.filter(agent => !agent.systemRole || agent.id === config.mandala?.agentId)});
+}
+
+/**
+ * First-use setup saves everything at once: which tools are connected, which one Mandala and
+ * background system tasks use, whether memory and automatic titles run, and the memory language.
+ * Existing registrations are kept; setup only adds.
+ */
+export async function completeSetup(choices: SetupChoices): Promise<Saved> {
+  let current = await api<Saved>('/config');
+  const runtimes = [...new Set([...registeredRuntimes(current.config), ...choices.runtimes, choices.mandala, ...(choices.system ? [choices.system] : [])])];
+  const previous = current.config.system ?? {}, memory = previous.memory ?? {};
+  const { cli: _cli, model: _model, ...rest } = previous;
+  const system = {
+    ...rest, ...(choices.system ? { cli: choices.system, ...(previous.cli === choices.system && previous.model ? { model: previous.model } : {}) } : {}),
+    automaticTitles: choices.titles,
+    memory: { ...memory, ...(choices.language ? { language: choices.language } : {}), request: { ...memory.request, generate: choices.memory, read: choices.memory } },
+  };
+  await api('/config', 'PUT', { revision: current.revision, config: { ...current.config, runtimes, system } });
+  current = await api<Saved>('/config');
+  const mandala = current.config.agents.find(agent => agent.id === current.config.mandala?.agentId);
+  if (current.config.mandala && mandala && mandala.defaultCli !== choices.mandala)
+    current = await api<Saved>('/mandala', 'PUT', { revision: current.revision, settings: { name: mandala.name, soul: current.config.mandala.soul, cli: choices.mandala, models: mandala.models, maxParallel: current.config.mandala.maxParallel } });
+  return current;
+}
