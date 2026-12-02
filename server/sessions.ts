@@ -4,6 +4,8 @@ import { createConversationApprovals, type ConversationApprovalScope } from './c
 import { supportsConversationApproval } from '../shared/approvals';
 import {isRoutingSpecialist,mandalaDirectory,mandalaRoutingDirectory,mandalaTeamContext} from './mandala-directory';
 import {mandalaCollaborationContext,type CollaborationScope,type OriginalChatGrant} from './mandala-collaborations';
+import {assertAccess,decideAccess,type AccessSubject,type AccessTarget} from './access';
+import {matchesConversationSearch,searchTerms} from './conversation-search';
 import {boundTaskCriteria} from './task-criteria';
 import {hasOperationOutcome,projectOperationOutcome} from './operation-results';
 import {isDeepStrictEqual} from 'node:util';
@@ -647,11 +649,17 @@ export function createSessionManager(
     messages.queueReplies(source);
     queueMicrotask(()=>{if(!closed){void pump(input.conversationId);if(source!==input.conversationId)void pump(source);}});
   };
-  function assertPrimaryInquiryScope(config:Config,source:Conversation,targetAgentId:string,projectId:string,requireRuntime=true){
+  /**
+   * Mandala may ask any active specialist in any Project it belongs to (or none). An existing conversation
+   * also reaches a temporary Agent Mandala created for earlier work.
+   */
+  function assertPrimaryInquiryScope(config:Config,source:Conversation,targetAgentId:string,projectId:string,requireRuntime=true,existing=false){
     const target=config.agents.find(a=>a.id===targetAgentId),project=config.projects.find(p=>p.id===projectId);
-    if(!isSystemAgent(config,source.agentId)||!target||target.systemRole||target.temporary||target.archivedAt||
-      projectId&&(!project||project.archivedAt||!project.agentIds.includes(target.id)))
-      throw new DomainError('forbidden',403,'Specialist or Project unavailable');
+    if(!isSystemAgent(config,source.agentId))throw new DomainError('forbidden',403,'Only Mandala reaches Agents across Projects');
+    if(!target||target.systemRole||target.archivedAt||target.temporary&&!existing)
+      throw new DomainError('agent_unavailable',403,'This Agent is archived, removed or not reachable this way. Use mandala directory to pick an available Agent.');
+    if(projectId&&(!project||project.archivedAt||!project.agentIds.includes(target.id)))
+      throw new DomainError('project_unavailable',403,'The Project is archived or this Agent is no longer its member. Use mandala directory to pick a current Agent and Project.');
     if(requireRuntime&&!enabledRuntimes(config).includes(target.defaultCli))throw new DomainError('runtime_disabled',422,'Specialist runtime disabled');
   }
   type InquiryReader=Pick<Conversation,'agentId'|'projectId'>;
@@ -711,7 +719,7 @@ export function createSessionManager(
       // Delivery may happen from a synchronous native callback or recovery.
       // Use persisted authorization, not the config retained when work began.
       const config=JSON.parse(readFileSync(join(home,'config.json'),'utf8')) as Config;
-      assertPrimaryInquiryScope(config,source,target.agentId,target.projectId);
+      assertPrimaryInquiryScope(config,source,target.agentId,target.projectId,true,true);
       if(sourceEventId!==undefined&&sourceEventId<=mandalaContextBoundary(store,source.id))return false;
       const original=messageId?originalChatGrant(source.id,messageId):undefined;
       if(original){
@@ -744,11 +752,17 @@ export function createSessionManager(
     if(linked&&(linked.state==='cancelled'||handoffs.retiring('execution',linked.id as string)))throw new DomainError('forbidden',403,'The dispatch was withdrawn');
     authorizeInquiryHistory(source.agentId,targetId,linked,source);
   };
-  const originalChatUnavailable=()=>new DomainError('forbidden',403,'Original conversation unavailable: the current request does not describe this conversation. Search conversations list with the distinctive words from the request; ask the user only if several conversations fit equally.');
-  const isOrdinaryChat=(target:Conversation)=>Boolean(target.agentId&&!target.purpose&&!target.archivedAt&&
-    !messages.isDedicated(target.id)&&!manager.isDedicatedConversation(target.id)&&!store.database.prepare(
-      'SELECT 1 FROM task_executions WHERE conversation_id=? AND superseded_by_execution_id IS NOT NULL LIMIT 1'
-    ).get(target.id));
+  const isReplacedExecution=(id:string)=>Boolean(store.database.prepare(
+    'SELECT 1 FROM task_executions WHERE conversation_id=? AND superseded_by_execution_id IS NOT NULL LIMIT 1').get(id));
+  /** The facts about a conversation that the access rule (server/access.ts) decides on. */
+  const accessTarget=(target:Conversation):AccessTarget=>{
+    const linked=inquiryExecution(target.id);
+    return {id:target.id,agentId:target.agentId,projectId:target.projectId,purpose:target.purpose,archivedAt:target.archivedAt,
+      replaced:isReplacedExecution(target.id),handingOver:Boolean(linked&&handoffs.retiring('execution',linked.id as string))};
+  };
+  /** Mandala acting from its primary chat is the coordinator; anyone else reading through it is themselves. */
+  const accessSubject=(source:Conversation,reader:InquiryReader=source):AccessSubject=>
+    ({coordinator:source.purpose==='mandala-main'&&reader.agentId===source.agentId,agentId:reader.agentId,projectId:reader.projectId});
   const tasksFromChat=(target:Conversation)=>store.database.prepare(`SELECT id,goal FROM work_tasks
     WHERE owner_user_id=? AND origin_conversation_id=? AND state<>'cancelled'`).all(root.userId,target.id) as {id:string;goal:string}[];
   const humanInputPredicate=`(json_type(data,'$.source') IS NULL OR json_extract(data,'$.source.kind')='telegram')
@@ -759,102 +773,18 @@ export function createSessionManager(
       AND superseded=0 AND ${humanInputPredicate}`).get(eventId,source.id);
     return row?JSON.parse(row.data as string) as {text?:string;referenceItems?:ComposerReferenceItem[]}:undefined;
   };
-  const originalChatKey=(text:string)=>text.normalize('NFKC').toLowerCase().trim().replace(/\s+/g,' ');
-  const namesChat=(text:string,name:string)=>{
-    const key=originalChatKey(name);
-    if(!key)return false;
-    if([['「','」'],['“','”'],['"','"'],['《','》']].some(([open,close])=>text.includes(open+key+close)))return true;
-    if(key.length<4)return false;
-    for(let at=text.indexOf(key);at>=0;at=text.indexOf(key,at+key.length)){
-      if((!/^[a-z0-9]/.test(key)||!/[a-z0-9]/.test(text.charAt(at-1)))&&
-         (!/[a-z0-9]$/.test(key)||!/[a-z0-9]/.test(text.charAt(at+key.length))))return true;
-    }
-    return false;
-  };
-  // Words that say what to do rather than which chat; they never identify an original.
-  const describeStop=new Set(['追问','继续','接着','再问','问问','问一','一下','看看','看一','测试','试一','情况','进展','现在','之前','这个','那个','一个',
-    '原对','对话','原会','会话','历史','读一','读读','帮我','我们','你们','怎么','什么','是否','已经','还有','功能','一些','有没','没有','的话','然后',
-    'follow','up','ask','again','read','history','original','chat','conversation','please','check','test','the','and','for','with','about','status']);
-  const describeTerms=(text:string)=>{
-    const terms=new Set<string>();
-    for(const run of text.match(/\p{Script=Han}+/gu)??[])for(let i=0;i+1<run.length;i++)terms.add(run.slice(i,i+2));
-    for(const word of text.match(/[\p{L}\p{N}]{3,}/gu)??[])if(!/\p{Script=Han}/u.test(word))terms.add(word);
-    for(const term of describeStop)terms.delete(term);
-    return terms;
-  };
   /**
-   * The chats the user's words point at: each chat scores the rarity-weighted overlap between the
-   * words and its title or Task goals, and the best scorers are the described originals. Empty when
-   * the words share nothing distinctive with any chat.
+   * Mandala decides which saved conversation the person means from their words and the context; the
+   * person never has to select one or use special wording. The grant records the human turn it acted
+   * on, and the Task the person selected when that Task started this conversation.
    */
-  const describedOriginals=(text:string,candidates:Conversation[],origins:{goal:string;targetId:string}[])=>{
-    const asked=describeTerms(text);
-    if(!asked.size)return new Set<string>();
-    const names=new Map(candidates.map(c=>[c.id,describeTerms(originalChatKey([c.title??'',...origins.filter(o=>o.targetId===c.id).map(o=>o.goal)].join(' ')))]));
-    const df=new Map<string,number>();
-    for(const terms of names.values())for(const term of terms)df.set(term,(df.get(term)??0)+1);
-    let best=0;const scores=new Map<string,number>();
-    for(const [id,terms] of names){
-      let score=0;for(const term of terms)if(asked.has(term))score+=Math.log((names.size+1)/df.get(term)!);
-      if(score>0){scores.set(id,score);best=Math.max(best,score);}
-    }
-    return new Set([...scores].filter(([,score])=>score>=best-1e-9).map(([id])=>id));
-  };
   function requestedOriginalChat(source:Conversation,target:Conversation,eventId?:number):OriginalChatGrant|undefined{
     const input=originalChatInput(source,eventId);
-    if(!input||eventId===undefined||!isOrdinaryChat(target))return;
-    const referenced=input.referenceItems??[],text=originalChatKey(input.text??'');
-    const selectedChats=referenced.filter(item=>item.kind==='chat');
-    if(selectedChats.length)return selectedChats.some(item=>item.objectId===target.id)?{eventId}:undefined;
-    if(namesChat(text,target.id))return {eventId};
-    const selectedTasks=referenced.filter(item=>item.kind==='task');
-    // No magic words: the user's own description decides. Explicit follow-up wording only matters
-    // when the turn describes nothing, to keep addressing the original already in use.
-    const followUp=/追问|继续问|接着问|再问|follow[ -]?up|ask again/.test(text);
-    const candidates=store.listConversations().filter(c=>c.agentId!==source.agentId&&isOrdinaryChat(c));
-    const origins=candidates.flatMap(c=>tasksFromChat(c).map(task=>({...task,targetId:c.id})));
-    const exactTasks=origins.filter(task=>selectedTasks.length?selectedTasks.some(item=>item.objectId===task.id):namesChat(text,task.id));
-    if(exactTasks.length||selectedTasks.length)
-      return exactTasks.length&&exactTasks.every(task=>task.targetId===target.id)?{eventId,taskId:exactTasks[0].id}:undefined;
-    const named=candidates.filter(c=>c.title&&namesChat(text,c.title));
-    const namedTasks=origins.filter(task=>namesChat(text,task.goal));
-    const namedTargets=new Set([...named.map(c=>c.id),...namedTasks.map(task=>task.targetId)]);
-    if(namedTargets.size)return namedTargets.size===1&&namedTargets.has(target.id)
-      ?{eventId,...(namedTasks[0]?{taskId:namedTasks[0].id}:{})}:undefined;
-    // The user describes the original in their own words ("看一下雪球的接入情况"): the target qualifies
-    // when it is among the chats whose titles (or Task goals) best match those words.
-    const described=describedOriginals(text,candidates,origins);
-    if(described.has(target.id))return {eventId};
-    if(!followUp)return;
-    // A bare follow-up keeps addressing the one original this conversation is already working with:
-    // the one the immediately preceding human turn addressed, or else the only one addressed since the boundary.
-    const boundary=mandalaContextBoundary(store,source.id);
-    const turns=store.database.prepare(`SELECT id FROM events WHERE conversationId=? AND id>? AND id<? AND kind='user' AND superseded=0
-      AND ${humanInputPredicate} ORDER BY id DESC`).all(source.id,boundary,eventId).map(row=>Number(row.id));
-    for(const scope of [turns.slice(0,1),turns]){
-      if(!scope.length)continue;
-      const addressed=originalsAddressed(source.id,scope,boundary);
-      if(addressed.size>1)return;
-      if(addressed.size===1)return addressed.get(target.id);
-    }
-    return;
+    if(!input||eventId===undefined)return;
+    const selectedTask=(input.referenceItems??[]).find(item=>item.kind==='task'&&tasksFromChat(target).some(task=>task.id===item.objectId));
+    return {eventId,...(selectedTask?.objectId?{taskId:selectedTask.objectId}:{})};
   }
-  /** Originals that earlier human turns in this conversation read or sent to, with the grant that allowed it. */
-  const originalsAddressed=(sourceId:string,eventIds:number[],boundary:number)=>{
-    const reads=store.database.prepare(`SELECT json_extract(data,'$.collaborationScopes[0]') AS scope FROM events
-      WHERE conversationId=? AND kind='metadata' AND superseded=0 AND json_extract(data,'$.originalChatRead') IN (SELECT value FROM json_each(?))
-      ORDER BY id DESC`).all(sourceId,JSON.stringify(eventIds)).map(row=>JSON.parse(row.scope as string) as CollaborationScope);
-    const sent=messages.outgoingRoutes(sourceId,boundary,{eventIds})
-      .filter(row=>!handoffs.retiring('message',row.messageId as string)&&!store.database.prepare('SELECT 1 FROM agent_message_withdrawals WHERE message_id=?').get(row.messageId as string))
-      .reverse();
-    const addressed=new Map<string,OriginalChatGrant|undefined>();
-    for(const scope of reads)if(!addressed.has(scope.targetConversationId)||!addressed.get(scope.targetConversationId))addressed.set(scope.targetConversationId,scope.originalChat);
-    for(const row of sent){
-      const id=row.targetConversationId as string;
-      if(!addressed.get(id))addressed.set(id,originalChatGrant(sourceId,row.messageId as string));
-    }
-    return addressed;
-  };
+  const noCurrentRequest=()=>new DomainError('no_current_request',409,'A follow-up to a saved conversation is sent while answering the person. Send it from the turn where they asked for it.');
   const hasPriorPrimaryRoute=(sourceId:string,targetId:string)=>{
     const prior=messages.outgoingRoutes(sourceId,mandalaContextBoundary(store,sourceId),{conversationId:targetId})
       .find(row=>!handoffs.retiring('message',row.messageId as string));
@@ -863,30 +793,23 @@ export function createSessionManager(
   };
   const assertPrimaryMessageTarget=(sourceId:string,targetId:string,humanEventId?:number)=>{
     const source=chat(sourceId),target=store.getConversation(targetId);
-    if(!target||target.archivedAt)throw originalChatUnavailable();
-    const legacy=hasPriorPrimaryRoute(sourceId,targetId);
-    const original=legacy?undefined:requestedOriginalChat(source,target,humanEventId);
-    if(!legacy&&!original)throw originalChatUnavailable();
-    if(original)authorizeOriginalChat(source,target,original);
-    else authorizeFollowUpReceiver(source,targetId);
+    if(!target)throw new DomainError('conversation_not_found',404,'Conversation not found. Search conversations list for the one the person means.');
+    assertAccess(accessSubject(source),accessTarget(target),'follow_up');
+    // A live delegation keeps its own address; anything else is reached as a saved conversation.
+    if(hasPriorPrimaryRoute(sourceId,targetId))try{authorizeFollowUpReceiver(source,targetId);return undefined;}
+    catch(error){if(!(error instanceof DomainError&&error.status===403))throw error;}
+    const original=requestedOriginalChat(source,target,humanEventId);
+    if(!original)throw noCurrentRequest();
     return original;
   };
-  function authorizeOriginalChat(source:Conversation,target:Conversation,grant:OriginalChatGrant,reader:InquiryReader=source){
-    if(!originalChatInput(source,grant.eventId)||
-       grant.taskId&&!tasksFromChat(target).some(task=>task.id===grant.taskId))throw originalChatUnavailable();
-    authorizeOriginalChatEvidence(source,target,reader);
+  /** `shareText` is true when the conversation's own text is handed to the reader (history reads). */
+  function authorizeOriginalChat(source:Conversation,target:Conversation,grant:OriginalChatGrant,reader:InquiryReader=source,shareText=false){
+    if(grant.taskId&&!tasksFromChat(target).some(task=>task.id===grant.taskId))
+      throw new DomainError('task_not_from_conversation',409,'The selected Task did not start this conversation.');
+    authorizeOriginalChatEvidence(source,target,reader,shareText);
   }
-  function authorizeOriginalChatEvidence(source:Conversation,target:Conversation,reader:InquiryReader=source){
-    if(!isOrdinaryChat(target))throw originalChatUnavailable();
-    authorizeFollowUpReceiver(source,target.id);
-    try{manager.authorizeConversationReference(target.id,reader.agentId,reader.projectId,true);}
-    catch(error){if(error instanceof DomainError&&error.code==='legacy_memory_history_unverified')throw originalChatUnavailable();throw error;}
-    // This path shares conversation text. File-backed context has its own versioned sharing flow.
-    // A later edit cannot make earlier file-derived text safe for a cached read or reply.
-    if(store.database.prepare(`SELECT 1 FROM events WHERE conversationId=? AND
-      (json_array_length(data,'$.sourceVersions')>0 OR json_array_length(data,'$.attachmentFiles')>0
-        OR kind='user' AND json_array_length(data,'$.attachments')>0) LIMIT 1`).get(target.id))
-      throw new DomainError('forbidden',403,'This conversation contains file-backed context. Share the specific file or message using its own reference.');
+  function authorizeOriginalChatEvidence(source:Conversation,target:Conversation,reader:InquiryReader=source,shareText=false){
+    assertAccess(accessSubject(source,reader),accessTarget(target),shareText?'read':'follow_up');
   }
   function assertComposerInquiryBody(text:string,withAttachments:boolean,referenceCount:number){
     if(!text.trim()||withAttachments||referenceCount!==1)
@@ -897,8 +820,8 @@ export function createSessionManager(
     if(!messages.eligible(input))throw new DomainError('message_stopped',409,'Message continuation stopped');
     const message=messages.get(marker.id),source=chat(message.sourceConversationId),target=chat(message.targetConversationId);
     const config=await loadConfig(),project=config.projects.find(p=>p.id===source.projectId);
-    if(source.purpose==='mandala-main')assertPrimaryInquiryScope(config,source,target.agentId,target.projectId);
-    else if(!project||!project.agentIds.includes(source.agentId)&&!isSystemAgent(config,source.agentId)||!project.agentIds.includes(target.agentId)&&!isSystemAgent(config,target.agentId)||target.projectId!==source.projectId)throw new DomainError('forbidden',403,'Message context unavailable');
+    if(source.purpose==='mandala-main')assertPrimaryInquiryScope(config,source,target.agentId,target.projectId,true,true);
+    else if(!project||!project.agentIds.includes(source.agentId)&&!isSystemAgent(config,source.agentId)||!project.agentIds.includes(target.agentId)&&!isSystemAgent(config,target.agentId)||target.projectId!==source.projectId)throw new DomainError('cross_project',403,'Project Agents can only work with conversations and members of their own Project.');
     if(source.purpose==='mandala-main'&&marker.direction==='request'){
       const original=originalChatGrant(source.id,message.id);
       if(original)authorizeOriginalChat(source,target,original);
@@ -1221,7 +1144,7 @@ export function createSessionManager(
         const target=chat(inquiries[0].objectId!),eventId=current.humanEventId;
         let original:OriginalChatGrant|undefined;
         try{
-          assertPrimaryInquiryScope(config,before,target.agentId,target.projectId);
+          assertPrimaryInquiryScope(config,before,target.agentId,target.projectId,true,true);
           original=assertPrimaryMessageTarget(id,target.id,eventId);
         }catch(error){
           if(error instanceof DomainError&&[403,404,409,422].includes(error.status))throw new DomainError('reference_changed',409,error.message);
@@ -2152,15 +2075,15 @@ export function createSessionManager(
         const target=store.getConversation(scope.targetConversationId);
         if(!target||target.agentId!==scope.targetAgentId||(target.projectId||null)!==scope.targetProjectId||
           agentId!==source.agentId&&agentId!==target.agentId)throw new DomainError('forbidden',403,'Collaboration context unavailable');
+        if(scope.originalChat){authorizeOriginalChat(source,target,scope.originalChat,reader??source,true);verified.add(key);continue;}
         latest??=JSON.parse(readFileSync(join(home,'config.json'),'utf8')) as Config;
-        assertPrimaryInquiryScope(latest,source,target.agentId,target.projectId,false);
+        assertPrimaryInquiryScope(latest,source,target.agentId,target.projectId,false,true);
         const linked=inquiryExecution(target.id);
         if(scope.runId&&scope.runId!==linked?.runId){
           const reader={...root,agentId};
           tasks.getContextSnapshot(reader,scope.runId);tasks.getRun(reader,scope.runId);
         }
-        if(scope.originalChat)authorizeOriginalChat(source,target,scope.originalChat,reader??source);
-        else authorizeInquiryHistory(agentId,target.id,linked,reader);
+        authorizeInquiryHistory(agentId,target.id,linked,reader);
         verified.add(key);
       }
     }
@@ -2963,7 +2886,7 @@ export function createSessionManager(
       let target=input.targetConversationId?chat(input.targetConversationId):undefined;
       if(target?.purpose==='mandala-main')throw new DomainError('primary_conversation',422,'Primary chat cannot execute messages');
       if(target&&(target.projectId!==targetProject||target.agentId!==input.targetAgentId))throw new DomainError('forbidden',403,'Target unavailable');
-      if(primary&&target)assertPrimaryInquiryScope(config,source,target.agentId,target.projectId);
+      if(primary&&target)assertPrimaryInquiryScope(config,source,target.agentId,target.projectId,true,true);
       const existing=automaticPrior();
       if(existing)return existing;
       if(primary&&!target)assertPrimaryInquiryScope(config,source,input.targetAgentId,targetProject);
@@ -3029,7 +2952,7 @@ export function createSessionManager(
       const message=manager.getAgentMessage(id),source=chat(message.sourceConversationId),target=chat(message.targetConversationId);
       const config=await loadConfig();
       if(closed||source.purpose!=='mandala-main')throw new DomainError('inquiry_retry_unavailable',409,'Agent inquiry cannot be retried');
-      assertPrimaryInquiryScope(config,source,target.agentId,target.projectId);
+      assertPrimaryInquiryScope(config,source,target.agentId,target.projectId,true,true);
       const agent=config.agents.find(a=>a.id===target.agentId)!;
       if(!isRoutingSpecialist(config,agent))throw new DomainError('specialist_unavailable',422,'Specialist unavailable');
       authorizeConversationRead(target.id,true);
@@ -3079,12 +3002,7 @@ export function createSessionManager(
     },
     canSelectPrimaryFollowUp(sourceId,targetId){
       const source=chat(sourceId),target=chat(targetId);
-      if(source.purpose!=='mandala-main'||target.archivedAt)return false;
-      try {
-        if(hasPriorPrimaryRoute(source.id,target.id))authorizeFollowUpReceiver(source,target.id);
-        else authorizeOriginalChatEvidence(source,target);
-        return true;
-      }catch(error){if(error instanceof DomainError&&[403,404,409,422].includes(error.status))return false;throw error;}
+      return source.purpose==='mandala-main'&&decideAccess(accessSubject(source),accessTarget(target),'follow_up').allow;
     },
     async validateComposerInquiry(id,text,withAttachments,references,commandKey){
       const source=chat(id);
@@ -3096,8 +3014,8 @@ export function createSessionManager(
       if(!target)return;
       assertComposerInquiryBody(text,withAttachments,selections.length);
       const config=await loadConfig();
-      assertPrimaryInquiryScope(config,source,target.agentId,target.projectId);
-      if(!manager.canSelectPrimaryFollowUp(id,target.id))throw originalChatUnavailable();
+      assertPrimaryInquiryScope(config,source,target.agentId,target.projectId,true,true);
+      assertAccess(accessSubject(source),accessTarget(target),'follow_up');
     },
     enqueueUserInput(id, text, commandKey, attachments = [], references = []) {
       authorizeHumanContinuation(id);
@@ -3441,21 +3359,21 @@ export function createSessionManager(
           authorizeConversationRead(id,true,mandalaWriterBoundary(store,id)?.id??0,bound);
           return c;
         };
-        const conversationInfo=({id,title,projectId,agentId,status,lastOutcome}:Conversation)=>({id,title,projectId,agentId,status,lastOutcome:lastOutcome??null,origin:manager.isDedicatedConversation(id)?'task' as const:'chat' as const,queueWait:queueWaits.get(id)});
-        const query=String(args.query??'').trim().toLowerCase();
-        const shared=(target:Conversation)=>isSystemAgent(config,source.agentId)?requestedOriginalChat(source,target,runtime.humanEventId):undefined;
+        const coordinatorSubject=accessSubject(source,bound);
+        const agentName=(id:string)=>config.agents.find(a=>a.id===id)?.name??null,projectName=(id:string)=>config.projects.find(p=>p.id===id)?.name??null;
+        const conversationInfo=({id,title,projectId,agentId,status,lastOutcome,archivedAt}:Conversation)=>({id,title,projectId,projectName:projectName(projectId),agentId,agentName:agentName(agentId),
+          status,lastOutcome:lastOutcome??null,origin:manager.isDedicatedConversation(id)?'task' as const:'chat' as const,queueWait:queueWaits.get(id),...(archivedAt?{archived:true}:{})});
+        const terms=searchTerms(String(args.query??''));
+        // One access rule and the same search people use: Mandala finds any conversation by its
+        // title, Agent, Project or message text; other Agents find only their own.
         const listConversations=()=>store.listConversations().filter(c=>{
-          if(args.projectId&&c.projectId!==args.projectId||args.agentId&&c.agentId!==args.agentId||query&&!`${c.title??''}\n${c.id}`.toLowerCase().includes(query))return false;
+          // The chat the Agent is working in is not a search result.
+          if(c.id===source.id||args.projectId&&c.projectId!==args.projectId||args.agentId&&c.agentId!==args.agentId)return false;
           try{
             if(c.agentId===source.agentId)canRead(c.id);
-            else {
-              const original=query&&shared(c);
-              if(!original)return false;
-              assertPrimaryInquiryScope(config,source,c.agentId,c.projectId,false);
-              authorizeOriginalChat(source,c,original,bound);
-            }
-            return true;
+            else if(!c.agentId||!decideAccess(coordinatorSubject,accessTarget(c),'list').allow)return false;
           }catch(error){if(error instanceof DomainError&&error.status===403)return false;throw error;}
+          return matchesConversationSearch(store,config,c,terms);
         }).slice(0,100).map(conversationInfo);
         if(name==='task_context')return {conversationId:source.id,project:config.projects.find(v=>v.id===source.projectId)?{id:source.projectId,name:config.projects.find(v=>v.id===source.projectId)!.name}:null,agent:config.agents.find(v=>v.id===source.agentId)?{id:source.agentId,name:config.agents.find(v=>v.id===source.agentId)!.name}:null};
         if(name==='conversation_list')return listConversations();
@@ -3464,19 +3382,16 @@ export function createSessionManager(
           const after=args.after??0;if(!Number.isSafeInteger(after)||Number(after)<0)throw new DomainError('invalid_tool_arguments',422,'Invalid event cursor');
           const c=chat(args.conversationId),boundary=mandalaWriterBoundary(store,c.id)?.id??0;
           const crossAgent=c.agentId!==source.agentId;
-          const original=crossAgent?shared(c):undefined;
-          if(crossAgent){
-            if(!original)throw originalChatUnavailable();
-            assertPrimaryInquiryScope(config,source,c.agentId,c.projectId,false);
-            authorizeOriginalChat(source,c,original,bound);
-          }else canRead(c.id);
+          if(crossAgent)assertAccess(coordinatorSubject,accessTarget(c),'read');else canRead(c.id);
+          const original=crossAgent?requestedOriginalChat(source,c,runtime.humanEventId):undefined;
           const history=store.listAgentHistory(c.id,Math.max(Number(after),boundary),name==='conversation_read',crossAgent);
           if(original&&history.length){
             const scope:CollaborationScope={targetConversationId:c.id,targetAgentId:c.agentId,targetProjectId:c.projectId||null,originalChat:original};
             store.appendEvent(source.id,'metadata',{receiptContext:true,collaborationScopes:[scope],originalChatRead:runtime.humanEventId,invocationId:bound.invocationId});
           }
           const events=c.id===source.id?messages.withOutgoingRoutes(c.id,history,mandalaContextBoundary(store,c.id)):history;
-          if(events.length)recordInquiryRead(c.id,boundary);
+          // File evidence inside another Agent's chat is pinned when it can be; it never hides the chat from Mandala.
+          if(events.length)try{recordInquiryRead(c.id,boundary);}catch(error){if(!(crossAgent&&error instanceof DomainError&&error.status===403))throw error;}
           return name==='conversation_read'?{conversation:conversationInfo(c),events}:events;
         }
         if(name==='task_list'&&isSystemAgent(config,source.agentId)){const observed=await tasks.observeTasks(p);return observed.filter(t=>(!args.projectId||t.projectIds.includes(String(args.projectId)))&&(!args.query||t.goal.toLowerCase().includes(String(args.query).toLowerCase()))&&(!args.conversationId||t.originConversationId===args.conversationId||tasks.listTasks(p).some(own=>own.id===t.id&&own.conversationIds.includes(String(args.conversationId))))).slice(0,100);}

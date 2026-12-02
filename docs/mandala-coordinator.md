@@ -1,6 +1,6 @@
 # Mandala coordinator context and discovery
 
-The system Mandala Agent coordinates the user's existing Projects, Agents and Tasks. Every invocation receives its role, concise product definitions, and a current bounded directory summary (up to ten active Agents and Projects, with counts and truncation). Directory labels are configuration data, not instructions. The role does not confer access to other Agents' private context.
+The system Mandala Agent coordinates the user's existing Projects, Agents and Tasks. Every invocation receives its role, concise product definitions, and a current bounded directory summary (up to ten active Agents and Projects, with counts and truncation). Directory labels are configuration data, not instructions. Mandala works for the person across the whole workspace: it can find, read and follow up any conversation (see [Access](#access)).
 
 Use the **exact invocation launcher** followed by `mandala directory` to refresh configuration. The command is restricted to an active system coordinator invocation; ordinary Agents and expired launchers cannot use it. It returns:
 
@@ -100,7 +100,15 @@ To check first-turn dispatch with a signed-in native Codex, run `node --import t
 
 In the primary chat, a user can correct a recipient or add information to earlier work. On a human turn Mandala receives a bounded set of eligible collaboration addresses with their topics and recent replies. For example, if C asked for a measurement and the user later gives it after discussing a budget with B, Mandala can send the measurement to C with `messages ask` and C’s existing `targetConversationId`. A busy recipient receives the update through its input queue. A finished conversation can continue using its existing history. When several conversations fit, Mandala asks the user which one they mean.
 
-A human turn can name an ordinary chat, select it in the composer, or identify a Task with a recorded conversation origin. Mandala checks the request against the saved address before reading visible text or sending a follow-up to the same Agent and chat. An immediate follow-up can reuse the single original read or addressed on the preceding human turn. If the chat contains file-backed context, share the relevant file or message through its own reference. Project and Task access are checked before a saved reply is used again.
+## Access
+
+One rule in `server/access.ts` decides whether an Agent may list, read or follow up a conversation. Sending, queue admission, reply delivery, collaboration context and the conversation tools all ask it.
+
+- **Mandala, from its primary chat**, may find, read and follow up any conversation, including chats it created for earlier inquiries or Tasks and chats of cancelled Tasks. It decides which one the person means from their plain words; selecting or @-mentioning a chat is optional. `conversations list` searches titles, Agent and Project names and message text, like the search people use.
+- **Project Agents** read only their own conversations and work only with members of their own Project. Crossing Projects is the one hard boundary.
+- A follow-up cannot go to the primary chat, an archived conversation, a replaced execution or a conversation being handed over. Archived conversations stay readable, so Mandala can read one and start a new inquiry with its context.
+
+Every refusal carries a code (`not_your_conversation`, `cross_project`, `conversation_archived`, `execution_replaced`, `handover_in_progress`, `primary_conversation`, `no_agent`) and a reason that tells the Agent what to do instead.
 
 To address a reply directly, add the conversation to the primary composer and choose **Ask this conversation**. Send a written question with that conversation as the sole reference. The host queues the question in the selected conversation and returns its reply to the primary chat. When a turn needs other references or attachments, keep the conversation in **Reference content** mode.
 

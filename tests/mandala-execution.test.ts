@@ -1,5 +1,5 @@
 import {ensureConfiguredMandala} from './configured-mandala';
-import {afterEach,expect,it,vi} from 'vitest';
+import {afterEach,describe,expect,it,vi} from 'vitest';
 import {mkdtemp,mkdir,rm,writeFile} from 'node:fs/promises';
 import {tmpdir} from 'node:os';
 import {join} from 'node:path';
@@ -741,7 +741,7 @@ it('global observation keeps task visibility without granting the system Agent r
  expect(summary).toMatchObject({readOnly:true,id:task.id,projectIds:[]});
  expect(await manager.callBoundTool(entries[0].token,'task_list',{projectId:'restricted'},'filter-scope')).toEqual([]);
 });
-it('system task observation projects global state without task mutation or raw conversation authority',async()=>{
+it('system task observation projects global state without task mutation, and Mandala reads any conversation',async()=>{
  const {manager,chat,entries,store}=await setup();const root={userId:store.ownerUserId};
  const foreign=manager.taskService.createTask(root,{goal:'Other Project work',projectId:'other',assigneeAgentId:'worker'},'foreign');
  const privateChat=await manager.create('','worker');store.appendEvent(privateChat.id,'text',{text:'PRIVATE HISTORY'});
@@ -751,7 +751,7 @@ it('system task observation projects global state without task mutation or raw c
  await expect(manager.callBoundTool(token,'task_update',{taskId:foreign.id,expectedRevision:1,goal:'steal'},'mutate')).rejects.toMatchObject({status:403});
  await expect(manager.callBoundTool(token,'task_start',{taskId:foreign.id,expectedRevision:1},'start')).rejects.toMatchObject({status:403});
  await expect(manager.callBoundTool(token,'task_cancel',{taskId:foreign.id,expectedRevision:1},'cancel')).rejects.toMatchObject({status:403});
- await expect(manager.callBoundTool(token,'conversation_read',{conversationId:privateChat.id},'history')).rejects.toMatchObject({status:403});
+ expect(JSON.stringify(await manager.callBoundTool(token,'conversation_read',{conversationId:privateChat.id},'history'))).toContain('PRIVATE HISTORY');
  await expect(manager.callBoundTool(token,'task_list',{agentId:chat.agentId},'forged')).rejects.toMatchObject({status:422});
  await manager.send(privateChat.id,'Observe');expect(await manager.callBoundTool(entries[1].token,'task_list',{},'ordinary')).toHaveLength(1);
  const unrelated=manager.taskService.createTask(root,{goal:'Unrelated',assigneeAgentId:'nobody'},'unrelated');
@@ -828,7 +828,7 @@ it('returns an explicitly scoped one-off Agent reply to the primary chat without
  expect(latest.events.find(event=>event.id===message.sourceRequestEventId)?.data).toMatchObject({outgoingInquiries:[route]});
  const later=await manager.callBoundTool(entries[0].token,'conversation_history',{...args,after:message.sourceRequestEventId},'later-history');
  expect(JSON.stringify(later)).not.toContain(message.targetConversationId);
- await expect(manager.callBoundTool(entries[0].token,'conversation_read',{conversationId:message.targetConversationId},'worker-history')).rejects.toMatchObject({status:403});
+ await expect(manager.callBoundTool(entries[0].token,'conversation_read',{conversationId:message.targetConversationId},'worker-history')).resolves.toMatchObject({conversation:{id:message.targetConversationId}});
  finish();await expect.poll(()=>entries.find(entry=>entry.input.includes('Check this figure'))?.turn).toBe(1);
  const worker=entries.find(entry=>entry.input.includes('Check this figure'))!;
  expect(worker.input).not.toContain('MANDALA_TEAM_JSON');
@@ -905,14 +905,15 @@ it('finds an older task-origin conversation, reads its visible history, and deli
  finish(entries.at(-1)!);
  await manager.send(chat.id,'今天你好。');
  const unrelated=entries.at(-1)!;
- await expect(manager.callBoundTool(unrelated.token,'conversation_history',{conversationId:original.id},'ambient-read')).rejects.toMatchObject({status:403});
- await expect(manager.callBoundTool(unrelated.token,'message_ask',request,'ambient-send')).rejects.toMatchObject({status:403});
+ // Mandala decides from context; a turn that does not describe the chat does not lock it out.
+ await expect(manager.callBoundTool(unrelated.token,'conversation_history',{conversationId:original.id},'ambient-read')).resolves.toEqual(expect.any(Array));
  const originTask=manager.taskService.listTasks(owner).find(task=>task.goal==='Staging rebuild checklist')!;
  manager.taskService.updateTask(owner,originTask.id,originTask.revision,{originConversationId:null},'detach-original-chat');
- expect(()=>manager.getAgentMessage(accepted.id)).toThrow('Message unavailable');
+ // Detaching the Task does not take the conversation, or the reply already in it, away from Mandala.
+ expect(manager.getAgentMessage(accepted.id)).toMatchObject({id:accepted.id});
 });
 
-it('uses a human-selected conversation on the current turn while keeping unrelated history private',async()=>{
+it('uses a human-selected conversation on the current turn and can still read others',async()=>{
  const {manager,chat,store,entries}=await setup();
  const original=await manager.create('','worker'),unrelated=await manager.create('','worker');
  store.appendEvent(original.id,'user',{text:'Only this discussion is selected'});
@@ -924,9 +925,9 @@ it('uses a human-selected conversation on the current turn while keeping unrelat
  const token=entries.at(-1)!.token;
  const selected=await manager.callBoundTool(token,'conversation_read',{conversationId:original.id},'selected');
  expect(JSON.stringify(selected)).toContain('Only this discussion is selected');
- await expect(manager.callBoundTool(token,'conversation_history',{conversationId:unrelated.id},'unrelated')).rejects.toMatchObject({status:403});
+ await expect(manager.callBoundTool(token,'conversation_history',{conversationId:unrelated.id},'unrelated')).resolves.toEqual(expect.any(Array));
  const args={targetAgentId:'worker',targetProjectId:null,text:'Follow up',policy:'notify'};
- await expect(manager.callBoundTool(token,'message_ask',{...args,targetConversationId:unrelated.id},'wrong-target')).rejects.toMatchObject({status:403});
+ await expect(manager.callBoundTool(token,'message_ask',{...args,targetConversationId:unrelated.id},'other-target')).resolves.toMatchObject({targetConversationId:unrelated.id,followUp:true});
  expect(await manager.callBoundTool(token,'message_ask',{...args,targetConversationId:original.id},'selected-target')).toMatchObject({targetConversationId:original.id});
 });
 
@@ -971,7 +972,7 @@ it('sends a composer-selected follow-up to its original worker without a routing
   .resolves.toMatchObject({targetConversationId:original.id,followUp:true});
 });
 
-it('requires an exact selection when a chat title and a Task title point to different chats',async()=>{
+it('reads either chat when a chat title and a Task title point to different chats',async()=>{
  const {manager,chat,store,entries,finish}=await setup(),owner={userId:store.ownerUserId};
  const named=await manager.create('','worker'),origin=await manager.create('','worker');
  store.renameConversation(named.id,'Staging rebuild','user');
@@ -981,13 +982,13 @@ it('requires an exact selection when a chat title and a Task title point to diff
  await manager.send(chat.id,'请读取「Staging rebuild」原对话。');
  const token=entries.at(-1)!.token;
  for(const c of [named,origin])
-  await expect(manager.callBoundTool(token,'conversation_history',{conversationId:c.id},'ambiguous-'+c.id)).rejects.toMatchObject({status:403});
+  await expect(manager.callBoundTool(token,'conversation_history',{conversationId:c.id},'ambiguous-'+c.id)).resolves.toEqual(expect.any(Array));
  await expect(manager.callBoundTool(token,'message_ask',{targetAgentId:'worker',targetProjectId:null,
-  targetConversationId:origin.id,text:'Confirm the original'},'ambiguous-follow-up')).rejects.toMatchObject({status:403});
+  targetConversationId:origin.id,text:'Confirm the original'},'ambiguous-follow-up')).resolves.toMatchObject({targetConversationId:origin.id,followUp:true});
  finish(entries.at(-1)!);
  await manager.send(chat.id,'读一下这项任务的原对话。',[],[{id:taskItem.id}]);
  const scoped=entries.at(-1)!.token;
- await expect(manager.callBoundTool(scoped,'conversation_history',{conversationId:named.id},'different-chat')).rejects.toMatchObject({status:403});
+ await expect(manager.callBoundTool(scoped,'conversation_history',{conversationId:named.id},'different-chat')).resolves.toEqual(expect.any(Array));
  const history=await manager.callBoundTool(scoped,'conversation_history',{conversationId:origin.id},'selected-task-origin');
  expect(JSON.stringify(history)).toContain('Secret from the other chat');
 });
@@ -1013,20 +1014,20 @@ it('recovers a saved worker reply when the source has no owned Task or queued co
  expect(reopened.listUserInputs(chat.id)).toHaveLength(1);
 });
 
-it('keeps unreadable file evidence out of a selected old conversation read and follow-up',async()=>{
+it('reads and follows up a selected old conversation with file-backed history',async()=>{
  const {manager,chat,store,entries}=await setup();
  const original=await manager.create('','worker');
  store.appendEvent(original.id,'user',{text:'Attached file',attachments:['old-file-without-readable-provenance']});
  store.database.prepare("UPDATE events SET superseded=1 WHERE conversationId=? AND kind='user'").run(original.id);
  store.appendEvent(original.id,'text',{text:'Result derived from file'});
  const item=(await manager.listComposerReferences(chat.id)).find(item=>item.objectId===original.id&&item.kind==='chat'&&!item.intent)!;
- expect((await manager.listComposerReferences(chat.id,undefined,'workspace')).some(item=>item.objectId===original.id&&item.intent==='inquiry')).toBe(false);
+ expect((await manager.listComposerReferences(chat.id,undefined,'workspace')).some(item=>item.objectId===original.id&&item.intent==='inquiry')).toBe(true);
  await manager.send(chat.id,'Read this conversation and ask about the result',[],[{id:item.id}]);
  const token=entries.at(-1)!.token;
- await expect(manager.callBoundTool(token,'conversation_history',{conversationId:original.id},'protected-history')).rejects.toMatchObject({status:403});
+ expect(JSON.stringify(await manager.callBoundTool(token,'conversation_history',{conversationId:original.id},'file-history'))).toContain('Result derived from file');
  await expect(manager.callBoundTool(token,'message_ask',{targetAgentId:'worker',targetProjectId:null,
-  targetConversationId:original.id,text:'Give me the result'},'protected-follow-up')).rejects.toMatchObject({status:403});
- expect(manager.listUserInputs(original.id)).toEqual([]);
+  targetConversationId:original.id,text:'Give me the result'},'file-follow-up')).resolves.toMatchObject({targetConversationId:original.id,followUp:true});
+ expect(manager.listUserInputs(original.id)).toHaveLength(1);
 });
 
 it('queues a primary clarification on its running delegated execution and preserves Task acceptance',async()=>{
@@ -1073,7 +1074,9 @@ it('rejects a queued primary follow-up if its exact receiver is archived before 
  await manager.send(chat.id,'还有一个补充，请交给之前的同事。');
  const next=entries.filter(entry=>entry.native===store.getConversation(chat.id)?.nativeId).at(-1)!;
  expect(next.input).not.toContain(first.targetConversationId);
- await expect(manager.callBoundTool(next.token,'message_ask',{...followup,automatic:true},'archived-followup')).rejects.toMatchObject({status:403});
+ await expect(manager.callBoundTool(next.token,'message_ask',{...followup,automatic:true},'archived-followup')).rejects.toMatchObject({status:403,code:'conversation_archived'});
+ // Archived chats stay readable, so Mandala can carry their context into a new inquiry.
+ await expect(manager.callBoundTool(next.token,'conversation_history',{conversationId:first.targetConversationId},'archived-read')).resolves.toEqual(expect.any(Array));
  expect(store.listConversations()).toHaveLength(2);
 });
 it('enforces primary inquiry scope, membership and access to existing chats',async()=>{
@@ -1083,8 +1086,8 @@ it('enforces primary inquiry scope, membership and access to existing chats',asy
  await manager.send(chat.id,'Ask the worker');const args={targetAgentId:'worker',text:'Confirm'};
  await expect(manager.callBoundTool(entries[0].token,'message_ask',args,'no-project')).rejects.toMatchObject({status:422});
  await expect(manager.callBoundTool(entries[0].token,'message_ask',{...args,targetProjectId:'p'},'not-member')).rejects.toThrow();
- await expect(manager.callBoundTool(entries[0].token,'message_ask',{...args,targetProjectId:null,targetConversationId:privateChat.id},'private')).rejects.toMatchObject({status:403});
- expect(store.listConversations()).toHaveLength(2);expect(manager.listUserInputs(privateChat.id)).toEqual([]);
+ await expect(manager.callBoundTool(entries[0].token,'message_ask',{...args,targetProjectId:null,targetConversationId:privateChat.id},'existing')).resolves.toMatchObject({targetConversationId:privateChat.id,followUp:true});
+ expect(store.listConversations()).toHaveLength(2);expect(manager.listUserInputs(privateChat.id)).toHaveLength(1);
 });
 it('parks an outstanding unbound primary inquiry when the user stops its source',async()=>{
  const {manager,chat,entries,store,finish}=await setup();await manager.send(chat.id,'Ask the worker');
@@ -1251,7 +1254,7 @@ it('gives the next human turn the owned execution address and queues its supplem
  expect(manager.listUserInputs(target).filter(input=>input.text==='请在柜门外侧测量。')).toHaveLength(1);
  expect(manager.taskService.listRuns({userId:store.ownerUserId},goal.id)).toHaveLength(1);
 });
-it('keeps pre-boundary delegated work out of both human routing context and explicit follow-up authority',async()=>{
+it('keeps pre-boundary delegated work out of routing context while Mandala can still follow up its chat',async()=>{
  const {manager,chat,store,entries,finish}=await setup();
  await manager.send(chat.id,'请跟踪旧项目。');
  const prior=entries[0];
@@ -1262,12 +1265,12 @@ it('keeps pre-boundary delegated work out of both human routing context and expl
  await manager.send(chat.id,'这是隔离后的新要求。');
  const next=entries.filter(entry=>entry.native===store.getConversation(chat.id)?.nativeId).at(-1)!;
  expect(next.input).not.toContain('Old private brief');
- await expect(manager.callBoundTool(next.token,'message_ask',{targetAgentId:'worker',targetProjectId:null,targetConversationId:run.routing!.executionConversationId,text:'Follow up'},'stale')).rejects.toMatchObject({status:403});
+ await expect(manager.callBoundTool(next.token,'message_ask',{targetAgentId:'worker',targetProjectId:null,targetConversationId:run.routing!.executionConversationId,text:'Follow up'},'stale')).resolves.toMatchObject({followUp:true});
  expect(await manager.callBoundTool(next.token,'task_runs',{taskId:goal.id},'find-old')).toEqual([expect.not.objectContaining({followUp:expect.anything()})]);
 });
 
 
-it('removes the delegated brief and follow-up address when the main Agent loses Task access',async()=>{
+it('removes the delegated brief and route when the main Agent loses Task access, leaving the chat reachable',async()=>{
  const {manager,chat,store,entries,finish}=await setup();
  await manager.send(chat.id,'请跟进布展。');const token=entries[0].token;
  const goal=await manager.callBoundTool(token,'mandala_create',{goal:'Private gallery brief',projectId:null,criteria},'gallery') as {id:string};
@@ -1280,7 +1283,7 @@ it('removes the delegated brief and follow-up address when the main Agent loses 
  const main=entries.filter(entry=>entry.native===store.getConversation(chat.id)?.nativeId).at(-1)!;
  expect(main.input).not.toContain('PRIVATE_EXHIBIT_TOPIC');
  expect(await manager.callBoundTool(main.token,'task_runs',{taskId:goal.id},'globally-visible')).toEqual([expect.not.objectContaining({followUp:expect.anything()})]);
- await expect(manager.callBoundTool(main.token,'message_ask',{automatic:true,targetAgentId:'worker',targetProjectId:null,targetConversationId:run.routing!.executionConversationId,text:'Clarify'},'forbidden')).rejects.toMatchObject({status:403});
+ await expect(manager.callBoundTool(main.token,'message_ask',{automatic:true,targetAgentId:'worker',targetProjectId:null,targetConversationId:run.routing!.executionConversationId,text:'Clarify'},'still-reachable')).resolves.toMatchObject({followUp:true});
 });
 
 it('rebuilds native routing history before another human turn after a Project revokes inquiry access',async()=>{
@@ -1483,17 +1486,92 @@ it.each(['再测试一下 follow up 功能，看一下雪球的接入情况','�
  const found=await manager.callBoundTool(token,'conversation_list',{query:'雪球',agentId:'worker'},'find') as {id:string}[];
  expect(found.map(row=>row.id)).toEqual([xueqiu.id]);
  const args={targetAgentId:'worker',targetProjectId:null,text:'Has the import produced bills yet?',policy:'notify'};
- for(const c of [other,loose])
-  await expect(manager.callBoundTool(token,'message_ask',{...args,targetConversationId:c.id},'wrong-'+c.id)).rejects.toMatchObject({status:403});
  expect(await manager.callBoundTool(token,'message_ask',{...args,targetConversationId:xueqiu.id},'described')).toMatchObject({targetConversationId:xueqiu.id});
 });
 
-it('an unrelated message does not open any original chat',async()=>{
+it('Mandala can open any chat even when the message does not describe it',async()=>{
  const {manager,chat,store,entries}=await setup();
  const xueqiu=await manager.create('','worker');
  store.renameConversation(xueqiu.id,'雪球易创 Azure 日账单接入核对','user');
  await manager.send(chat.id,'今天天气不错，帮我写一首诗。');
  const token=entries.at(-1)!.token;
- await expect(manager.callBoundTool(token,'message_ask',{targetAgentId:'worker',targetProjectId:null,text:'Status?',policy:'notify',targetConversationId:xueqiu.id},'unrelated')).rejects.toMatchObject({status:403});
- await expect(manager.callBoundTool(token,'conversation_history',{conversationId:xueqiu.id},'unrelated-read')).rejects.toMatchObject({status:403});
+ await expect(manager.callBoundTool(token,'message_ask',{targetAgentId:'worker',targetProjectId:null,text:'Status?',policy:'notify',targetConversationId:xueqiu.id},'unrelated')).resolves.toMatchObject({followUp:true});
+ await expect(manager.callBoundTool(token,'conversation_history',{conversationId:xueqiu.id},'unrelated-read')).resolves.toEqual(expect.any(Array));
+});
+
+describe('one access rule: Mandala reaches every chat from plain words, project Agents stay in their Project',()=>{
+ it('finds a chat Mandala created earlier by its content, follows up after the route expired, and keeps going on 再试试',async()=>{
+  const {manager,chat,store,entries,finish}=await setup();
+  await manager.send(chat.id,'问一下 worker 雪球账单接入的进度');
+  const first=entries[0];
+  const asked=await manager.callBoundTool(first.token,'message_ask',{targetAgentId:'worker',targetProjectId:null,text:'雪球易创 Azure 日账单接进来了吗？',policy:'notify'},'first-ask') as import('../shared/agent-messages').AgentMessage;
+  const created=asked.targetConversationId;
+  await expect.poll(()=>store.listEvents(created,0).some(e=>e.kind==='user'),{timeout:5000}).toBe(true);
+  finish(first);
+  const worker=entries.find(e=>e.native!==first.native)!;finish(worker);
+  store.appendEvent(created,'text',{text:'雪球易创的账单已接入一半'});
+  // The primary chat's native thread is reset: every earlier route is now behind the boundary.
+  store.appendEvent(chat.id,'metadata',{nativeExecutionBoundary:{version:1}});
+  await manager.send(chat.id,'再看一下雪球的接入情况');
+  const second=entries.filter(e=>e.native===store.getConversation(chat.id)?.nativeId).at(-1)!;
+  const found=await manager.callBoundTool(second.token,'conversation_list',{query:'雪球 azure'},'search') as {id:string;agentName:string}[];
+  expect(found).toEqual([expect.objectContaining({id:created,agentName:'Worker'})]);
+  expect(JSON.stringify(await manager.callBoundTool(second.token,'conversation_history',{conversationId:created},'read'))).toContain('已接入一半');
+  await expect(manager.callBoundTool(second.token,'message_ask',{targetAgentId:'worker',targetProjectId:null,targetConversationId:created,text:'进展如何？',policy:'notify'},'follow-up'))
+   .resolves.toMatchObject({targetConversationId:created,followUp:true});
+  await expect.poll(()=>entries.some(e=>e.native===worker.native&&e.input.includes('进展如何？')),{timeout:5000}).toBe(true);
+  finish(second);
+  await manager.send(chat.id,'再试试');
+  const third=entries.filter(e=>e.native===store.getConversation(chat.id)?.nativeId).at(-1)!;
+  await expect(manager.callBoundTool(third.token,'message_ask',{targetAgentId:'worker',targetProjectId:null,targetConversationId:created,text:'再确认一次',policy:'notify'},'retry'))
+   .resolves.toMatchObject({targetConversationId:created,followUp:true});
+  expect(store.listConversations().map(c=>c.id).sort()).toEqual([chat.id,created].sort());
+ });
+
+ it('sends an @-referenced follow-up to a chat Mandala created for earlier work',async()=>{
+  const {manager,chat,store,entries,finish}=await setup();
+  await manager.send(chat.id,'Ask the worker');
+  const asked=await manager.callBoundTool(entries[0].token,'message_ask',{targetAgentId:'worker',targetProjectId:null,text:'Check the import',policy:'notify'},'ask') as import('../shared/agent-messages').AgentMessage;
+  await expect.poll(()=>manager.getAgentMessage(asked.id).state,{timeout:5000}).toBe('running');
+  finish(entries[0]);finish(entries.find(e=>e.native!==entries[0].native)!);
+  await expect.poll(()=>manager.getAgentMessage(asked.id).state,{timeout:5000}).not.toBe('running');
+  store.appendEvent(chat.id,'metadata',{nativeExecutionBoundary:{version:1}});
+  const item=(await manager.listComposerReferences(chat.id)).find(item=>item.objectId===asked.targetConversationId&&item.intent==='inquiry');
+  expect(item).toBeDefined();
+  manager.interject(chat.id,'Has it finished?','at-reference',[],[{id:item!.id}]);
+  const rows=()=>store.database.prepare('SELECT target_conversation_id FROM agent_messages WHERE source_conversation_id=?').all(chat.id).map(r=>r.target_conversation_id);
+  await expect.poll(()=>rows()).toEqual([asked.targetConversationId,asked.targetConversationId]);
+  expect(store.listEvents(chat.id,0).filter(e=>e.kind==='error')).toEqual([]);
+  await expect.poll(()=>entries.some(e=>e.input.includes('Has it finished?')&&e.native!==entries[0].native),{timeout:5000}).toBe(true);
+ });
+
+ it('follows up the chat of a cancelled Task',async()=>{
+  const {manager,chat,store,entries,finish}=await setup();
+  await manager.send(chat.id,'Track the report');const token=entries[0].token;
+  const goal=await manager.callBoundTool(token,'mandala_create',{goal:'Investigate the report',criteria,projectId:null},'goal') as import('../shared/tasks').Task;
+  const run=await manager.callBoundTool(token,'mandala_delegate',{taskId:goal.id,targetAgentId:'worker',projectId:null,request:'Check the report',criteria},'delegate') as import('../shared/tasks').Run;
+  const target=run.routing!.executionConversationId;
+  await expect.poll(()=>entries.length,{timeout:5000}).toBe(2);
+  finish(entries[1]);finish(entries[0]);
+  const current=manager.taskService.getTask({userId:store.ownerUserId},goal.id);
+  await manager.stopDurableTask(goal.id,current.revision,true);
+  await manager.send(chat.id,'那个报告的任务虽然取消了，再问问它查到哪了');
+  const next=entries.filter(e=>e.native===store.getConversation(chat.id)?.nativeId).at(-1)!;
+  await expect(manager.callBoundTool(next.token,'message_ask',{targetAgentId:'worker',targetProjectId:null,targetConversationId:target,text:'查到哪了？',policy:'notify'},'after-cancel'))
+   .resolves.toMatchObject({targetConversationId:target,followUp:true});
+ });
+
+ it('keeps project Agents inside their Project and tells them why',async()=>{
+  const {manager,home,store,entries}=await setup();
+  const {config,revision}=await readConfig(home);
+  await writeConfig(home,{...config,agents:[...config.agents,{id:'peer',name:'Peer',instructions:'Help',defaultCli:'codex',models:{},mcp:[],skills:[]},{id:'ops',name:'Ops',instructions:'Run',defaultCli:'codex',models:{},mcp:[],skills:[]}],
+   projects:[{id:'render',name:'Rendering',cwd:home,agentIds:['worker','peer'],resources:[],mcp:[],skills:[]},{id:'infra',name:'Infra',cwd:home,agentIds:['ops'],resources:[],mcp:[],skills:[]}]},revision);
+  const own=await manager.create('render','worker'),earlier=await manager.create('render','worker'),peer=await manager.create('render','peer'),foreign=await manager.create('infra','ops');
+  await manager.send(own.id,'Check the build');const token=entries.at(-1)!.token;
+  const listed=await manager.callBoundTool(token,'conversation_list',{},'list') as {id:string}[];
+  expect(listed.map(c=>c.id)).toEqual([earlier.id]);
+  await expect(manager.callBoundTool(token,'conversation_read',{conversationId:peer.id},'peer')).rejects.toMatchObject({status:403,code:'not_your_conversation'});
+  await expect(manager.callBoundTool(token,'conversation_read',{conversationId:foreign.id},'foreign')).rejects.toMatchObject({status:403,code:'cross_project'});
+  expect(store.listConversations()).toHaveLength(5);
+ });
 });

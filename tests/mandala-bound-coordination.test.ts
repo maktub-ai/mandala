@@ -74,7 +74,7 @@ it('continues a task created and started by the primary chat in its assigned wor
  await expect(manager.callBoundTool(token,'message_ask',{...address,text:'Check the first load'},'clarify')).resolves.toMatchObject({targetConversationId:target});
  expect(store.listConversations()).toHaveLength(2);
 });
-it.each(['external','existing'] as const)('an %s start cannot make an assigned chat a primary follow-up destination',async mode=>{
+it.each(['external','existing'] as const)('Mandala can follow up an assigned chat after an %s start',async mode=>{
  const {manager,chat,entries}=await setup();
  await manager.send(chat.id,'Assign this investigation');const token=entries[0].token;
  const task=await manager.callBoundTool(token,'task_create',{goal:'Investigate report',criteria,projectId:null,assigneeAgentId:'worker'},'assigned') as import('../shared/tasks').Task;
@@ -84,7 +84,7 @@ it.each(['external','existing'] as const)('an %s start cannot make an assigned c
  if(mode==='external')await manager.callBoundTool(token,'task_start',args,'other-start');
  const observed=await manager.callBoundTool(token,'task_runs',{taskId:task.id},'find') as Record<string,unknown>[];
  expect(observed[0]).not.toHaveProperty('followUp');
- await expect(manager.callBoundTool(token,'message_ask',{targetConversationId:run.routing!.executionConversationId,targetAgentId:'worker',targetProjectId:null,text:'Clarify'},'clarify')).rejects.toMatchObject({status:403});
+ await expect(manager.callBoundTool(token,'message_ask',{targetConversationId:run.routing!.executionConversationId,targetAgentId:'worker',targetProjectId:null,text:'Clarify'},'clarify')).resolves.toMatchObject({targetConversationId:run.routing!.executionConversationId,followUp:true});
 });
 it('explains malformed criteria without creating a goal and points primary-chat delegation to supported routes',async()=>{
  const {manager,chat,entries,store}=await setup();await manager.send(chat.id,'Investigate');const token=entries[0].token;

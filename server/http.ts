@@ -34,6 +34,7 @@ import { checkSshPath, connectSshExecution, probeSshHost } from './ssh-execution
 import { isRemoteAbsolutePath, isValidSshHost } from '../shared/execution-machines';
 import type { SshProbe } from '../shared/ssh-execution';
 import { groupChatTurns } from "../shared/chat-turns";
+import { matchesConversationSearch, searchTerms } from "./conversation-search";
 import { createMemoryHttp } from "./memory-http";
 import type { MemoryRuntime } from "./memory-runtime";
 import { DomainError } from "../shared/workspace-contracts";
@@ -620,24 +621,10 @@ export function createHttpServer({
             try{manager.authorizeConversationRead(c.id);}catch(error){if(error instanceof DomainError&&error.status===403)return [];throw error;}
             return [{...c,...(url.searchParams.has('origin')||origin==='all'?{origin:source}:{})}];
           }));
-          const normalize = (text: string) => text.normalize('NFKC').toLowerCase();
-          const terms = normalize(url.searchParams.get('query') ?? '').trim().split(/\s+/).filter(Boolean);
+          const terms = searchTerms(url.searchParams.get('query') ?? '');
           if (!terms.length) return json(res, 200, conversations);
           const { config } = await readConfig(home);
-          return json(res, 200, conversations.filter(chat => {
-            try { manager.authorizeConversationRead(chat.id); } catch (error) {
-              if (error instanceof DomainError && error.status === 403) return false;
-              throw error;
-            }
-            const names = normalize([chat.title, chat.id, config.agents.find(a => a.id === chat.agentId)?.name,
-              config.projects.find(p => p.id === chat.projectId)?.name].filter(Boolean).join('\n'));
-            const missing = terms.filter(term => !names.includes(term));
-            if (!missing.length) return true;
-            const messages = groupChatTurns(store.listEvents(chat.id, 0)).flatMap(turn => turn.messages)
-              .filter(message => message.kind !== 'error').map(message => message.text).join('\n');
-            const text = normalize(messages);
-            return missing.every(term => text.includes(term));
-          }));
+          return json(res, 200, conversations.filter(chat => matchesConversationSearch(store, config, chat, terms)));
         }
         if (method === "POST") {
           const b = await requestBody(req);
