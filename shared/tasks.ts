@@ -58,7 +58,7 @@ export type QueuedInputSource = {kind:'coordination';receiptIds:string[]} | {kin
 export const isHumanInput = (input:{source?:unknown;agentMessage?:unknown;task?:unknown}) =>
  (input.source===undefined || (input.source as QueuedInputSource|null)?.kind==='telegram') && input.agentMessage===undefined && input.task===undefined;
 export type QueueAdmission = 'starting' | 'connecting' | 'waiting' | 'remote_unavailable';
-export type QueuedInput = { admission?:QueueAdmission; source?:QueuedInputSource; waitingReason?:'directory'|'background'|'context-window'; agentMessage?:AgentMessageOrigin; commandKey?: string; unrecorded?: boolean; prestartFailure?: {code:CodexMailboxErrorCode|'native_thread_busy'; dismissed?:true}; id: string; conversationId: string; text: string; attachments?: string[]; references?: ComposerReferenceSelection[]; state: 'queued' | 'running' | 'completed' | 'cancelled' | 'unknown'; createdAt: string };
+export type QueuedInput = { admission?:QueueAdmission; wait?:import('./conversation-state').QueueWait; source?:QueuedInputSource; waitingReason?:'directory'|'background'|'context-window'; agentMessage?:AgentMessageOrigin; commandKey?: string; unrecorded?: boolean; prestartFailure?: {code:CodexMailboxErrorCode|'native_thread_busy'; dismissed?:true}; id: string; conversationId: string; text: string; attachments?: string[]; references?: ComposerReferenceSelection[]; state: 'queued' | 'running' | 'completed' | 'cancelled' | 'unknown'; createdAt: string };
 export type ExecutionMonitor = { lastCheckedAt?: string; nativeState?: 'running'|'succeeded'|'failed'|'unknown'|'unreachable'; lastProgressAt: string | null; reason: 'queued'|'directory'|'approval'|'unknown'|'run_failed'|'interrupted'|'host_offline'|null; attention: boolean };
 export type Run = {
  monitor?: ExecutionMonitor;
@@ -90,7 +90,7 @@ export type RunContextTrace = { contextSnapshotId: string; actualUse: 'prepared'
 export type PlanStepInput = { key: string; taskId: string | null; goal: string };
 export type TaskExecutionInput = { conversationId: string; agentId: string; projectId: string | null; request: string; criteria?: Criterion[]; createdByAgentId?: string | null };
 export type TaskExecution = Required<TaskExecutionInput> & { attributedProjectId?:string; id: string; taskId: string; supersededByExecutionId?: string | null; commandKey: string | null; createdAt: string; title: string | null; latestRun: RunControl | null };
-export type ReadableAssociatedChat = Pick<Conversation, 'id'|'title'|'agentId'|'projectId'|'cli'|'status'|'updatedAt'> & {executionId?:string|null};
+export type ReadableAssociatedChat = Pick<Conversation, 'id'|'title'|'agentId'|'projectId'|'cli'|'status'|'lastOutcome'|'updatedAt'> & {executionId?:string|null};
 export type TaskDetail = { readableAssociatedChats: ReadableAssociatedChat[]; task: Task; runs: Run[]; receipts: Receipt[]; contexts: ContextSnapshot[]; executions: TaskExecution[]; planVersions: VersionRef[] };
 
 // Authorized exact output membership. Current output requires the latest Run and current Asset head.

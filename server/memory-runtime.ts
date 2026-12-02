@@ -166,7 +166,7 @@ export function createMemoryRuntime({home,store,loadConfig,generate=nativeGenera
    const membership=JSON.stringify(configCache?.projects.map(project=>[project.id,project.agentIds]));
    for(const chat of store.listConversations()) {
     if(closed||epoch!==settingsEpoch)return;
-    if(!['idle','error','interrupted'].includes(chat.status)&&!chat.completedAt)continue;
+    if(chat.status!=='idle'&&!chat.completedAt)continue;
     try {
      const last=store.database.prepare("SELECT id,createdAt FROM events WHERE conversationId=? AND superseded=0 AND kind!='metadata' ORDER BY id DESC LIMIT 1").get(chat.id);
      const c=memory.ensureCollection(root,{projectId:chat.projectId||null,agentId:chat.agentId||null});

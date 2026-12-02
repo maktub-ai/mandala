@@ -1,3 +1,4 @@
+import {turnEndedEarly} from '../shared/conversation-state';
 import VoiceInput from './VoiceInput';
 import {appendVoiceText} from '../shared/voice';
 import { useUiExtensions } from './UiExtensions';
@@ -123,8 +124,7 @@ const labels = {
   idle: "就绪",
   running: "执行中",
   approval: "等待审批",
-  interrupted: "已中断",
-  error: "出错",
+  unconfirmed: "待确认",
 } as const;
 function normalizeOrganizationRoute() {
   const current=location.pathname+location.search+location.hash,canonical=canonicalObjectPath(current);
@@ -278,7 +278,7 @@ export default function App({ account, userInitial, draftIdentity = "fixture" }:
   const showExecutionDetails = !mandalaMain || config.mandala?.showExecutionDetails === true;
   const inlineQueued = (input: QueuedInput & Pick<ChatMessage,'questionAnswers'>) => (mandalaMain && isHumanInput(input) || !!input.questionAnswers) &&
     !input.prestartFailure && !input.unrecorded && input.admission !== 'remote_unavailable'
-    && !(input.state === 'queued' && (input.waitingReason === 'context-window' || activeChat?.status === 'interrupted'));
+    && !(input.state === 'queued' && (input.waitingReason === 'context-window' || activeChat?.status === 'unconfirmed'));
   const recordedInputs = useMemo(() => new Set(events.flatMap(event=>event.kind==='user' ? (event.data as {queuedInputId?:string}).queuedInputId ?? [] : [])), [events]);
   const [mainPreview, setMainPreview] = useState<ContentTarget | null>(null);
   const previewOpener = useRef<HTMLElement | null>(null);
@@ -1127,7 +1127,7 @@ export default function App({ account, userInitial, draftIdentity = "fixture" }:
     if (!submission || (!submission.attempted && !submission.stopAttempted && !composerDraft.pending && ((!selected && submission.view !== view) || submission.conversationId !== selected || submission.text !== requestText || submission.files !== requestFiles ||
         submission.references.length !== requestReferences.length || submission.references.some((item, index) => item.id !== requestReferences[index].id) || (submission.action === "interrupt") !== interrupt || interrupt&&submission.expectedExecutionId!==executionId))) {
       submission = { view, conversationId: selected, text: requestText, files: requestFiles, references: requestReferences, attachments: [], commandKey: crypto.randomUUID(), draftFingerprint:composerDraftFingerprint(composerDraft.value),
-        action: interrupt ? "interrupt" : chat?.status === "interrupted" || chat?.status === "error" ? "continue" : "queue",
+        action: interrupt ? "interrupt" : chat?.status === "unconfirmed" ? "continue" : "queue",
         ...(interrupt&&executionId?{expectedExecutionId:executionId}:{}) };
       retrySubmissions.current.set(selected, submission);
     }
@@ -1954,8 +1954,8 @@ export default function App({ account, userInitial, draftIdentity = "fixture" }:
             </Button>
           )}
           {chat?.id === selected && mandalaMain && chat.cli === 'codex' && !chat.executionLocation && historyReady &&
-            <CodexWriterRecovery key={selected} id={selected} showNotice={['error', 'interrupted'].includes(chat.status)}
-              eventId={chat.status === 'error' ? events.at(-1)?.id : undefined}
+            <CodexWriterRecovery key={selected} id={selected} showNotice={turnEndedEarly(chat)}
+              eventId={chat.status === 'idle' && chat.lastOutcome === 'failed' ? events.at(-1)?.id : undefined}
               disabled={busy || stopping || navigationLocked || !!composerDraft.pending}
               onBusy={setWriterRecoveryBusyId} flushDraft={composerDraft.flush} />}
           {mandalaMain && compactNotice && <small className="mandala-handoff-hint" role={compactNotice.state === 'error' ? 'alert' : 'status'}>{compactNotice.message}</small>}
@@ -2092,7 +2092,7 @@ export default function App({ account, userInitial, draftIdentity = "fixture" }:
               <VoiceInput key={JSON.stringify([draftIdentity,selected,projectId,agentId])} disabled={!composerDraft.loaded||pending||stopping||branchPending||!!composerDraft.pending} onBusyChange={setVoiceBusy} onText={value=>{setText(current=>appendVoiceText(current,value));composerInput.current?.focus();}}/>
               <ComposerActions mainChat={mandalaMain} recovering={!!composerDraft.pending} busy={busy} waiting={false} stopping={stopping} stopDisabled={!chat || stopping || pending}
                 disabled={voiceBusy || writerRecoveryBusy || compactWorking || !composerDraft.loaded || !!(composerDraft.value.missingAttachments.length && !composerDraft.pending && !compactCommand) || !configLoaded || !!selected && (chat?.id !== selected || !historyReady) || !composerDraft.pending&&(directInquiryHasOtherContext||!text.trim()&&(!files.length&&!selectedReferences.length||directInquirySelected)) || pending || stopping || modeSaving || branchPending || approvalPreferenceLoading || approvalPreferenceError || (!selected && (!cli || !runtimes.includes(cli)))}
-                continuing={chat?.status === 'interrupted' || chat?.status === 'error'} onStop={() => void control('stop',{expectedExecutionId:executionId,continueQueued:busy && !mandalaMain})} onSend={() => void send()} onInterrupt={() => void send(true)} />
+                continuing={chat?.status === 'unconfirmed'} onStop={() => void control('stop',{expectedExecutionId:executionId,continueQueued:busy && !mandalaMain})} onSend={() => void send()} onInterrupt={() => void send(true)} />
             </div>
           </div>
         </footer>}

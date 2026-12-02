@@ -70,7 +70,7 @@ const errors: Record<string, Message> = {
   "invalid project or agent": "项目或 Agent 不存在，请检查配置。",
   "CLI did not finish stopping; its runtime was terminated. You can continue this conversation.": "CLI 未响应停止，已终止执行端。可以继续此对话。",
   "conversation busy": "对话正在执行，请等待完成或停止。",
-  "conversation interrupted; use continue": "对话已中断，请使用继续执行。",
+  "The previous turn may still be running. Confirm it stopped before sending.": "上一轮可能仍在后台运行，请先确认它已停止再发送。",
   "conversation not running": "对话未在执行。",
   "approval expired": "审批已过期，请检查最新执行状态。",
   "invalid empty message": "消息不能为空。",

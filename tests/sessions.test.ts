@@ -161,7 +161,7 @@ it("rejects_busy_message_and_stop_requires_explicit_continuation", async () => {
     },
   });
   await manager.stop(chat.id);
-  expect(store.getConversation(chat.id)?.status).toBe("interrupted");
+  expect(store.getConversation(chat.id)).toMatchObject({status:"idle",lastOutcome:"stopped"});
   await manager.continue(chat.id, "continue");
   expect(turns).toEqual(["first", "continue"]);
 });
@@ -290,7 +290,7 @@ it("marks_cli_exit_interrupted_and_keeps_explicit_resume_queued_until_native_pro
   const chat = await manager.create("p", "a");
   await manager.send(chat.id, "first");
   options.onExit("CLI exited (3)");
-  expect(store.getConversation(chat.id)?.status).toBe("interrupted");
+  expect(store.getConversation(chat.id)?.status).toBe("unconfirmed");
   expect(turns).toEqual(["first"]);
   await manager.continue(chat.id, "resume");
   expect(resumed).toEqual([]);
@@ -305,13 +305,13 @@ it("marks_restart_interrupted_without_running_a_turn", async () => {
   });
   manager.close();
   manager = createSessionManager(store, async () => config, factory);
-  expect(store.getConversation(chat.id)?.status).toBe("interrupted");
+  expect(store.getConversation(chat.id)?.status).toBe("unconfirmed");
   expect(turns).toEqual([]);
 });
 it('persists interruption and a reason before shutdown even if the native close has no exit callback',async()=>{
  const c=await manager.create('p','a');await manager.send(c.id,'unfinished');
  const native=store.getConversation(c.id)!.nativeId;await manager.close();
- expect(store.getConversation(c.id)).toMatchObject({status:'interrupted',nativeId:native});
+ expect(store.getConversation(c.id)).toMatchObject({status:'unconfirmed',nativeId:native});
  expect(getUsage(store,{period:'today',timeZone:'UTC'}).recent[0].reasons).toContain('service_closed');
  expect(store.listEvents(c.id,0).filter(e=>e.kind==='error').map(e=>(e.data as any).message).join(' ')).toContain('service');
  expect(turns).toEqual(['unfinished']);
@@ -323,7 +323,7 @@ it('reconciles stale running usage and explains restart without retrying native 
  store.updateConversation(c.id,{status:'running'});
  store.database.prepare("UPDATE usage_executions SET data=json_set(data,'$.status','running')").run();
  manager=createSessionManager(store,async()=>config,factory,undefined,home);
- expect(store.getConversation(c.id)?.status).toBe('interrupted');
+ expect(store.getConversation(c.id)?.status).toBe('unconfirmed');
  const row=getUsage(store,{period:'today',timeZone:'UTC'}).recent[0];
  expect(row.status).toBe('interrupted');expect(row.reasons).toContain('service_restarted');
  expect(store.listEvents(c.id,0).filter(e=>e.kind==='error').map(e=>(e.data as any).message).join(' ')).toContain('restart');
@@ -352,7 +352,7 @@ it("keeps the existing native thread and one saved draftable request when Codex 
   await expect(manager.send(chat.id, "Do not duplicate this request")).rejects.toMatchObject({code:"native_thread_busy", status:409});
   expect(turns).toEqual([]);
   expect(close).toHaveBeenCalledTimes(1);
-  expect(store.getConversation(chat.id)).toMatchObject({nativeId:"native-owned-elsewhere", status:"error"});
+  expect(store.getConversation(chat.id)).toMatchObject({nativeId:"native-owned-elsewhere", status:"idle",lastOutcome:"failed"});
   const events = store.listEvents(chat.id, 0);
   expect(events.filter(event=>event.kind==="user")).toEqual([
     expect.objectContaining({data:expect.objectContaining({text:"Do not duplicate this request"})}),
@@ -391,7 +391,7 @@ it.each([false, true])("keeps accepted Stop authoritative when a pending native 
   rejectTurn(new Error("Synthetic native rejection"));
   await rejected;
   if (stopping) expect(await stopping).toBe(false); // A rejection is not native completion proof.
-  expect(store.getConversation(chat.id)?.status).toBe(stopped ? "interrupted" : "error");
+  expect(store.getConversation(chat.id)).toMatchObject({status:"idle",lastOutcome:stopped ? "stopped" : "failed"});
   expect(store.listEvents(chat.id, 0)).toEqual(expect.arrayContaining([
     expect.objectContaining({ kind: "error", data: expect.objectContaining({ message: "Synthetic native rejection", nativeTurnSubmitted: true }) }),
   ]));
@@ -436,7 +436,7 @@ it("defers_stop_until_native_turn_has_actually_started", async () => {
   });
   await stopping;
   await expect.poll(() => interrupted).toBe(1);
-  expect(store.getConversation(chat.id)?.status).toBe("interrupted");
+  expect(store.getConversation(chat.id)).toMatchObject({status:"idle",lastOutcome:"stopped"});
 });
 it("invalidates_approval_when_native_request_is_resolved", async () => {
   const c = await manager.create("p", "a");
@@ -566,7 +566,7 @@ it("keeps_timed_out_turn_submission_busy_until_native_completion", async () => {
       turn: { id: "turn-1", status: "failed", error: { message: "failed" } },
     },
   });
-  expect(store.getConversation(c.id)?.status).toBe("error");
+  expect(store.getConversation(c.id)).toMatchObject({status:"idle",lastOutcome:"failed"});
 });
 it("retries_native_resume_after_failed_recovery_without_creating_another_thread", async () => {
   manager.close();
@@ -598,7 +598,7 @@ it("retries_native_resume_after_failed_recovery_without_creating_another_thread"
   });
   store.updateConversation(c.id, {
     nativeId: "original",
-    status: "interrupted",
+    status: "unconfirmed",
   });
   await expect(manager.continue(c.id, "first")).rejects.toThrow(
     "resume failed",
@@ -872,7 +872,7 @@ it("returns the persisted branch when sending its edited turn fails", async () =
   options.onEvent({ method: "turn/completed", params: { threadId: "native-1", turn: { id: "turn-1", status: "completed" } } });
   const event = store.listEvents(source.id, 0).find(e => e.kind === "user")!;
   const branch = await manager.branch(source.id, event.id, "edited");
-  expect(branch.status).toBe("error");
+  expect(branch).toMatchObject({status:"idle",lastOutcome:"failed"});
   expect(store.listEvents(branch.id, 0).filter(e => e.kind === "error").at(-1)?.data).toMatchObject({ message: "provider unavailable" });
   expect(store.getConversation(source.id)?.status).toBe("idle");
 });
@@ -1077,7 +1077,7 @@ it("fails before submitting a new user turn when confirmed memory cannot be read
   const failed = store.listEvents(c.id, 0).filter((event) => event.kind === "metadata").at(-1)?.data;
   expect(failed).toMatchObject({ status: "failed", count: 0, entryIds: [], message: expect.stringContaining("Cannot load confirmed memory") });
   expect(JSON.stringify(failed)).not.toContain("private corrupt memory");
-  expect(store.getConversation(c.id)?.status).toBe("error");
+  expect(store.getConversation(c.id)).toMatchObject({status:"idle",lastOutcome:"failed"});
 });
 
 it("does not report memory loaded when native instruction acknowledgement fails", async () => {
@@ -1184,7 +1184,7 @@ it.each(["no reply", "acknowledgement only"])("records an unknown outcome when n
   if(mode==='no reply')old.onEvent({method:'thread/tokenUsage/updated',params:{threadId:'native-1',turnId:'turn-1',tokenUsage:{total:{inputTokens:400,outputTokens:20,cachedInputTokens:0,cacheWriteInputTokens:0,reasoningOutputTokens:0,totalTokens:420},last:{inputTokens:400,outputTokens:20,cachedInputTokens:0,cacheWriteInputTokens:0,reasoningOutputTokens:0,totalTokens:420}}}});
   const stopping = manager.stop(c.id);
   await vi.advanceTimersByTimeAsync(3500);
-  expect(store.getConversation(c.id)).toMatchObject({ status: "interrupted", turnId: "turn-1", nativeId: "native-1" });
+  expect(store.getConversation(c.id)).toMatchObject({ status: "unconfirmed", turnId: "turn-1", nativeId: "native-1" });
   await stopping;
   expect(store.listEvents(c.id,0).some(event=>event.kind==="error"&&(event.data as {code?:string}).code==="native_stop_unconfirmed")).toBe(true);
   expect(getUsage(store,{period:'today',timeZone:'UTC'}).recent[0]).toMatchObject({status:'interrupted',coverage:mode==='no reply'?'partial':'unknown'});
@@ -1192,7 +1192,7 @@ it.each(["no reply", "acknowledgement only"])("records an unknown outcome when n
   expect(close).toHaveBeenCalledOnce();
   await manager.continue(c.id, "continue");
   old.onEvent({ method: "turn/completed", params: { threadId: "native-1", turn: { id: "turn-1", status: "completed" } } });
-  expect(store.getConversation(c.id)?.status).toBe("interrupted");
+  expect(store.getConversation(c.id)?.status).toBe("unconfirmed");
   expect(resumed).toEqual([]);
   expect(manager.listUserInputs(c.id)).toMatchObject([{text:"continue",state:"queued"}]);
 });
@@ -1212,7 +1212,7 @@ it("can stop during startup without submitting a late turn", async () => {
   await started;
   const stopping = manager.stop(c.id);
   await vi.advanceTimersByTimeAsync(3500);
-  expect(store.getConversation(c.id)?.status).toBe("interrupted");
+  expect(store.getConversation(c.id)).toMatchObject({status:"idle",lastOutcome:"stopped"});
   await stopping;
   expect(options.signal?.aborted).toBe(true);
   const close = vi.fn();
@@ -1909,7 +1909,7 @@ it("preserves a queued request when native resume reports an active writer", asy
   const chat = await manager.create("p", "a");
   store.updateConversation(chat.id, { nativeId: "native-1" });
   manager.enqueueUserInput(chat.id, "Keep this request for another conversation", "writer-conflict-request");
-  await vi.waitFor(() => expect(store.getConversation(chat.id)?.status).toBe("error"));
+  await vi.waitFor(() => expect(store.getConversation(chat.id)?.lastOutcome).toBe("failed"));
   expect(turns).toEqual([]);
   const saved = store.listEvents(chat.id, 0).filter(event => event.kind === "user");
   expect(saved).toHaveLength(1);
@@ -1927,7 +1927,7 @@ it("exposes legacy requests that failed before a transcript or native invocation
   const chat = await manager.create("p", "a");
   store.updateConversation(chat.id, { nativeId: "native-1" });
   const input = manager.enqueueUserInput(chat.id, "Legacy saved request", "legacy-request");
-  await vi.waitFor(() => expect(store.getConversation(chat.id)?.status).toBe("error"));
+  await vi.waitFor(() => expect(store.getConversation(chat.id)?.lastOutcome).toBe("failed"));
   expect(manager.listUserInputs(chat.id)[0].unrecorded).toBeUndefined();
   store.database.prepare("DELETE FROM events WHERE conversationId=? AND kind='user'").run(chat.id);
   expect(manager.listUserInputs(chat.id)).toMatchObject([{ id: input.id, text: "Legacy saved request", unrecorded: true }]);
@@ -2129,7 +2129,7 @@ it('requeues a keyed continuation with its original identity behind a delegated 
  const resources=createTaskResources(store);
  resources.claimDirectory('held-delegated-run',config.projects[0].cwd,'write');
  const second=await manager.create('p','a');
- store.updateConversation(second.id,{status:'interrupted'});
+ store.updateConversation(second.id,{status:'unconfirmed'});
  await manager.continue(second.id,'resume after owner finishes',[],[],'continue-contention');
  expect(manager.listUserInputs(second.id)).toMatchObject([{commandKey:'continue-contention',state:'queued'}]);
  expect(manager.listUserInputs(second.id)).toHaveLength(1);
@@ -2141,7 +2141,7 @@ it('requeues a keyed continuation with its original identity behind a delegated 
 
 it('persists a keyed continuation for receipt readback and deduplicates an accepted command',async()=>{
  const chat=await manager.create('p','a');
- store.updateConversation(chat.id,{status:'interrupted'});
+ store.updateConversation(chat.id,{status:'unconfirmed'});
  await manager.continue(chat.id,'resume once',[],[],'resume-key');
  expect(manager.listUserInputs(chat.id)).toMatchObject([{commandKey:'resume-key',state:'running'}]);
  await manager.continue(chat.id,'resume once',[],[],'resume-key');
@@ -2316,4 +2316,101 @@ it('attributes a buffered OMP child report only to the run that announced that c
   const owner = data.find(e => e.params.item?.agentId === 'worker');
   expect(data.filter(e => e.params.item?.text === 'First result')).toMatchObject([{runId:owner.runId}]);
   expect(data.some(e => e.params.item?.text === 'Wrong')).toBe(false);
+});
+
+it('a stopped Chat keeps receiving: a follow-up queued after Stop starts without any reset',async()=>{
+ const chat=await manager.create('p','a');
+ await manager.send(chat.id,'first');
+ options.onEvent({method:'turn/started',params:{threadId:'native-1',turn:{id:'turn-1'}}});
+ expect(await manager.stop(chat.id)).toBe(true);
+ expect(store.getConversation(chat.id)).toMatchObject({status:'idle',lastOutcome:'stopped'});
+ manager.enqueueUserInput(chat.id,'follow-up after stop','follow-up');
+ await vi.waitFor(()=>expect(turns).toEqual(['first','follow-up after stop']));
+ expect(manager.queueWait(chat.id)).toBeNull();
+});
+
+it('a failed turn never holds the queue',async()=>{
+ const chat=await manager.create('p','a');
+ await manager.send(chat.id,'first');
+ options.onEvent({method:'turn/completed',params:{threadId:'native-1',turn:{id:'turn-1',status:'failed',error:{message:'boom'}}}});
+ expect(store.getConversation(chat.id)).toMatchObject({status:'idle',lastOutcome:'failed'});
+ manager.enqueueUserInput(chat.id,'try again','retry-after-failure');
+ await vi.waitFor(()=>expect(turns).toEqual(['first','try again']));
+});
+
+it('explains a busy queue head and every item behind it',async()=>{
+ const chat=await manager.create('p','a');
+ await manager.send(chat.id,'first');
+ const head=manager.enqueueUserInput(chat.id,'second','second'),behind=manager.enqueueUserInput(chat.id,'third','third');
+ await vi.waitFor(()=>expect(manager.queueWait(chat.id)?.reason).toBe('busy'));
+ const rows=manager.listUserInputs(chat.id);
+ expect(rows.find(row=>row.id===head.id)).toMatchObject({admission:'waiting',wait:{reason:'busy'}});
+ expect(rows.find(row=>row.id===behind.id)).toMatchObject({admission:'waiting',wait:{reason:'behind',detail:{position:1}}});
+ options.onEvent({method:'turn/completed',params:{threadId:'native-1',turn:{id:'turn-1',status:'completed'}}});
+ await vi.waitFor(()=>expect(turns).toEqual(['first','second']));
+});
+
+it('an unconfirmed turn waits with a reason, refuses a direct send, and resumes after the user confirms it stopped',async()=>{
+ const chat=await manager.create('p','a');
+ store.updateConversation(chat.id,{status:'unconfirmed'});
+ await expect(manager.send(chat.id,'direct')).rejects.toMatchObject({code:'turn_unconfirmed',status:409});
+ const queued=manager.enqueueUserInput(chat.id,'after confirmation','after-confirmation');
+ await vi.waitFor(()=>expect(manager.queueWait(chat.id)?.reason).toBe('unconfirmed'));
+ expect(manager.listUserInputs(chat.id).find(row=>row.id===queued.id)).toMatchObject({admission:'waiting',wait:{reason:'unconfirmed'}});
+ expect(turns).toEqual([]);
+ expect(manager.confirmStopped(chat.id)).toMatchObject({status:'idle',lastOutcome:'stopped'});
+ await vi.waitFor(()=>expect(turns).toEqual(['after confirmation']));
+ expect(manager.queueWait(chat.id)).toBeNull();
+});
+
+it('confirming a stop is refused while Mandala still holds uncertain native records',async()=>{
+ const chat=await manager.create('p','a');
+ store.updateConversation(chat.id,{status:'unconfirmed'});
+ store.database.prepare("INSERT INTO task_native_uncertainty VALUES ('input','uncertain-input',?)").run(chat.id);
+ expect(()=>manager.confirmStopped(chat.id)).toThrow(expect.objectContaining({code:'native_uncertain'}));
+ expect(store.getConversation(chat.id)?.status).toBe('unconfirmed');
+});
+
+it('Stop and pause receiving holds the queue until receiving resumes',async()=>{
+ const chat=await manager.create('p','a');
+ await manager.send(chat.id,'first');
+ options.onEvent({method:'turn/started',params:{threadId:'native-1',turn:{id:'turn-1'}}});
+ const queued=manager.enqueueUserInput(chat.id,'held work','held-work');
+ await manager.stop(chat.id,undefined,false,'user',true);
+ expect(store.getConversation(chat.id)).toMatchObject({status:'idle',lastOutcome:'stopped',held:true});
+ await vi.waitFor(()=>expect(manager.queueWait(chat.id)?.reason).toBe('held'));
+ expect(manager.listUserInputs(chat.id).find(row=>row.id===queued.id)).toMatchObject({admission:'waiting',wait:{reason:'held'}});
+ expect(turns).toEqual(['first']);
+ manager.setReceiving(chat.id,true);
+ await vi.waitFor(()=>expect(turns).toEqual(['first','held work']));
+ expect(store.getConversation(chat.id)?.held).toBe(false);
+});
+
+it('a human message always resumes a Chat whose receiving was paused',async()=>{
+ const chat=await manager.create('p','a');
+ manager.setReceiving(chat.id,false);
+ expect(store.getConversation(chat.id)?.held).toBe(true);
+ manager.enqueueUserInput(chat.id,'human message','human');
+ await vi.waitFor(()=>expect(turns).toEqual(['human message']));
+ expect(store.getConversation(chat.id)?.held).toBe(false);
+});
+
+it('the primary chat cannot pause receiving',async()=>{
+ const primary=store.createConversation({projectId:'',agentId:'',cli:'codex',model:null,purpose:'mandala-main'});
+ expect(()=>manager.setReceiving(primary.id,false)).toThrow(expect.objectContaining({code:'primary_conversation'}));
+});
+
+it('reports the Agent concurrency limit as the wait reason and starts when a slot frees',async()=>{
+ await manager.close();
+ config.agents[0].maxParallel=1;
+ manager=createSessionManager(store,async()=>structuredClone(config),factory);
+ const a=await manager.create('p','a'),b=await manager.create('p','a');
+ await manager.send(a.id,'occupies the only slot');
+ const first=options;
+ const queued=manager.enqueueUserInput(b.id,'waits for a slot','capacity');
+ await vi.waitFor(()=>expect(manager.queueWait(b.id)).toMatchObject({reason:'agent_capacity',detail:{agentId:'a',agentName:'Agent',used:1,limit:1}}));
+ expect(manager.listUserInputs(b.id).find(row=>row.id===queued.id)).toMatchObject({admission:'waiting',wait:{reason:'agent_capacity'}});
+ first.onEvent({method:'turn/completed',params:{threadId:'native-1',turn:{id:'turn-1',status:'completed'}}});
+ await vi.waitFor(()=>expect(turns).toEqual(['occupies the only slot','waits for a slot']));
+ expect(manager.queueWait(b.id)).toBeNull();
 });

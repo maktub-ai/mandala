@@ -9,11 +9,15 @@ import { advancePet, parsePetPack, parsePetPreference, petDoneMs, petImage, petS
 const svg = (body: string) => 'data:image/svg+xml;base64,' + Buffer.from(`<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 10 10">${body}</svg>`).toString('base64');
 const dot = svg('<circle cx="5" cy="5" r="4"/>');
 const pack = (states: Record<string, string> = { idle: dot, working: dot, waiting: dot, error: dot }, extra = {}) => ({ format: 'mandala-pet', version: 1, name: 'Dot', states, ...extra });
-const row = (id: string, state: string, executionStatus: string | null, withinWindow = true) => ({ id, title: id, state, executionStatus, withinWindow }) as PetSignals['rows'][number];
+const row = (id: string, state: string, executionStatus: string | null, withinWindow = true) => {
+  // Failed and stopped are outcomes of an idle Conversation's last turn.
+  const outcome = executionStatus === 'failed' || executionStatus === 'stopped' ? executionStatus : null;
+  return { id, title: id, state, executionStatus: outcome ? 'idle' : executionStatus, lastOutcome: outcome, withinWindow } as PetSignals['rows'][number];
+};
 const task = (id: string, state: string, waitingReason: string | null = null) => ({ id, goal: id, state, waitingReason }) as PetSignals['tasks'][number];
 
 it('lets work waiting for the person outrank errors, lost contact and running work', () => {
-  const rows = [row('a', 'running', 'running'), row('b', 'attention', 'error'), row('c', 'attention', 'approval')];
+  const rows = [row('a', 'running', 'running'), row('b', 'attention', 'failed'), row('c', 'attention', 'approval')];
   expect(summarizePet({ rows, tasks: [] })).toMatchObject({ state: 'waiting', waiting: 1, errors: 1, running: 1, first: { kind: 'conversation', id: 'c' } });
   expect(summarizePet({ rows: rows.slice(0, 2), tasks: [] })).toMatchObject({ state: 'error', first: { id: 'b' } });
   expect(summarizePet({ rows: [row('a', 'running', 'running'), row('d', 'attention', null)], tasks: [] }).state).toBe('unknown');
@@ -27,9 +31,10 @@ it('reads tasks waiting for review or input, ignores stopped work and settled ro
   expect(summarizePet({ rows: [], tasks: [task('t', 'review')] })).toMatchObject({ state: 'waiting', first: { kind: 'task', id: 't' } });
   expect(summarizePet({ rows: [], tasks: [task('t', 'waiting', 'run_failed')] }).state).toBe('error');
   expect(summarizePet({ rows: [], tasks: [task('t', 'waiting', 'host_offline')] }).state).toBe('unknown');
-  expect(summarizePet({ rows: [row('s', 'attention', 'interrupted')], tasks: [task('t', 'waiting', 'interrupted')] }).state).toBe('idle');
-  expect(summarizePet({ rows: [row('old', 'recent', 'running', false), row('done', 'completed', 'error')], tasks: [] }).state).toBe('working');
-  expect(summarizePet({ rows: [row('done', 'completed', 'error')], tasks: [] }).state).toBe('idle');
+  expect(summarizePet({ rows: [row('s', 'attention', 'stopped')], tasks: [task('t', 'waiting', 'interrupted')] }).state).toBe('idle');
+  expect(summarizePet({ rows: [row('u', 'attention', 'unconfirmed')], tasks: [] }).state).toBe('unknown');
+  expect(summarizePet({ rows: [row('old', 'recent', 'running', false), row('done', 'completed', 'failed')], tasks: [] }).state).toBe('working');
+  expect(summarizePet({ rows: [row('done', 'completed', 'failed')], tasks: [] }).state).toBe('idle');
 });
 
 it('celebrates briefly when work finishes and sleeps after a long idle', () => {

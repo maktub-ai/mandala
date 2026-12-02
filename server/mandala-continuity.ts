@@ -61,12 +61,11 @@ export function createMandalaContinuity(options:{store:Store;closed:()=>boolean;
    handoff:handoff(id,'maintenance',goals)};
  };
  const fallback=async(id:string,record:MandalaContextMaintenance)=>{
-  store.transaction(()=>{write(id,{...record,status:'fallback'});store.updateConversation(id,{nativeId:null,turnId:null,continuityPending:true,...(store.getConversation(id)?.status==='error'?{status:'idle' as const}:{})});});
+  store.transaction(()=>{write(id,{...record,status:'fallback'});store.updateConversation(id,{nativeId:null,turnId:null,continuityPending:true});});
   await options.retire(id);
  };
  const complete=(id:string,record:MandalaContextMaintenance)=>{
   store.transaction(()=>{write(id,record);if(record.reason==='manual'&&record.status==='completed')store.updateConversation(id,{continuityPending:true});});
-  if(store.getConversation(id)?.status==='error'&&record.reason==='context-limit')store.updateConversation(id,{status:'idle'});
  };
  const event=(id:string,event:RpcMessage):boolean=>{
   const c=store.getConversation(id),p=event.params??{};if(c?.purpose!=='mandala-main'||p.threadId&&p.threadId!==c.nativeId)return false;

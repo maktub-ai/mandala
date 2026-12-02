@@ -219,7 +219,7 @@ test('F2 forced stop retains physical directory occupancy while explicit continu
  try{const stopping=f.manager.stop(source.id);await vi.advanceTimersByTimeAsync(3000);await stopping;}finally{vi.useRealTimers();}
  await f.manager.continue(source.id,'explicit continuation');
  terminal(f.clients[0]); // Retired callback is not proof about a current physical invocation.
- expect(f.store.getConversation(source.id)?.status).toBe('interrupted');
+ expect(f.store.getConversation(source.id)?.status).toBe('unconfirmed');
  expect(f.clients).toHaveLength(1);
  expect(f.manager.listUserInputs(source.id)).toMatchObject([{id:first.id,state:'unknown'},{text:'explicit continuation',state:'queued'}]);
  expect(f.store.database.prepare('SELECT submitted FROM task_directory_claims').all()).toEqual([{submitted:1}]);
@@ -429,7 +429,7 @@ test('F1 preparation load rejection finishes its owner once and permits explicit
  const task=f.manager.taskService.createTask(root,{goal:'Retry after preparation error',criteria:[],acceptance:'delivery',projectId:'p',assigneeAgentId:'b'},'load-error');
  const run=await f.manager.startDurableTask(task.id,task.revision,'start');const id=run.routing!.executionConversationId;
  await vi.waitFor(()=>expect(f.manager.taskService.getRunControl(root,run.id).state).toBe('unknown'));
- expect(f.clients).toHaveLength(0);expect(f.store.getConversation(id)?.status).toBe('error');
+ expect(f.clients).toHaveLength(0);expect(f.store.getConversation(id)?.lastOutcome).toBe('failed');
  expect(f.store.database.prepare('SELECT owner_id FROM task_directory_claims WHERE owner_id=?').get(run.id)).toBeUndefined();
  expect(f.store.listEvents(id,0).filter(e=>e.kind==='error')).toHaveLength(1);
  const retry=await f.manager.retryTask(task.id,f.manager.taskService.getTask(root,task.id).revision,'retry');await vi.waitFor(()=>expect(f.clients[0]?.texts).toHaveLength(1));

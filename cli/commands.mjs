@@ -46,7 +46,7 @@ export const COMMANDS = [
   command('conversations queue', 'GET', `${chat}/queue`), command('conversations enqueue', 'POST', `${chat}/queue`, { bodyKey: true }),
   command('conversations cancel-input', 'DELETE', `${chat}/queue/:inputId`),
   command('conversations history', 'GET', `${chat}/history`, { boundTool: 'conversation_history', boundFields: ['conversationId', 'after'] }), command('conversations events', 'GET', `${chat}/events`, { transport: 'events' }),
-  ...['model', 'approval-mode', 'completion', 'archive', 'title', 'memory', 'fork', 'branch', 'edit', 'continue', 'stop'].map(action => command(`conversations ${action}`, 'POST', `${chat}/${action}`)),
+  ...['model', 'approval-mode', 'completion', 'archive', 'title', 'memory', 'fork', 'branch', 'edit', 'continue', 'stop', 'receiving', 'confirm-stopped'].map(action => command(`conversations ${action}`, 'POST', `${chat}/${action}`)),
   command('conversations send', 'POST', `${chat}/messages`), command('conversations answer', 'POST', `${chat}/questions/:questionId`),
   command('conversations approve', 'POST', `${chat}/approvals/:approvalId`),
   command('messages ask', 'POST', '/api/agent-messages', {bodyKey:true,boundTool:'message_ask',boundFields:['targetAgentId','targetProjectId','text','targetConversationId','policy','automatic','sourceFiles']}),

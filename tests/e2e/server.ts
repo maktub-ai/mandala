@@ -164,7 +164,7 @@ const server = createServer(async(req,res)=>{
     store.appendEvent(id, 'user', { runId, text: '请帮我核对参会名单。' });
     store.appendEvent(id, 'error', { runId, message: 'CLI request timed out: thread/resume', nativeTurnSubmitted: false });
     store.appendEvent(id, 'status', { runId, status: 'error' });
-    store.updateConversation(id, {status: 'error'});
+    store.updateConversation(id, {status: 'idle', lastOutcome: 'failed'});
     res.writeHead(200, { 'Content-Type': 'application/json' });
     res.end(JSON.stringify({ runId }));
     return;
@@ -204,7 +204,7 @@ const server = createServer(async(req,res)=>{
   const conflictReply=/^\/__test__\/writer-conflict-reply\/([a-zA-Z0-9_-]+)(\/queued)?$/.exec(req.url??'');
   if(req.method==='POST'&&conflictReply){
     const chat=store.getConversation(conflictReply[1]);
-    if(chat?.status!=='error'){res.writeHead(409);res.end();return;}
+    if(chat?.lastOutcome!=='failed'){res.writeHead(409);res.end();return;}
     const source=store.listEvents(chat.id,0).filter(event=>event.kind==='user').at(-1);
     if(conflictReply[2]&&!source){res.writeHead(409);res.end();return;}
     store.appendEvent(chat.id,'metadata',conflictReply[2]?{

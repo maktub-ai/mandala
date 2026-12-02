@@ -83,7 +83,7 @@ it.each(['compact','switch'])('%s uses correlated terminal evidence after a user
  cleanup.push(()=>manager.close());const chat=ensureMandalaConversation(store,configured.config);
  await manager.send(chat.id,'Keep our original goal');
  expect(await manager.stop(chat.id)).toBe(true);
- expect(store.getConversation(chat.id)?.status).toBe('interrupted');
+ expect(store.getConversation(chat.id)).toMatchObject({status:'idle',lastOutcome:'stopped'});
  if(operation==='compact'){
   await expect(manager.compactMandalaContext(chat.id)).resolves.toEqual({status:'fallback'});
  }else{

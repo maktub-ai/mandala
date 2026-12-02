@@ -852,6 +852,8 @@ export const english = {
   发送消息: "Send message",
   启动中: "Starting",
   就绪: "Ready",
+  待确认: "Unconfirmed",
+  确认已停止并继续: "Confirm stopped and continue",
   执行中: "Running",
   等待审批: "Awaiting approval",
   已中断: "Interrupted",
@@ -980,8 +982,8 @@ export const english = {
     "Project or agent not found. Check your settings.",
   "对话正在执行，请等待完成或停止。":
     "This chat is busy. Wait for it to finish or stop it.",
-  "对话已中断，请使用继续执行。":
-    "This chat was interrupted. Use Continue execution.",
+  "上一轮可能仍在后台运行，请先确认它已停止再发送。":
+    "The previous turn may still be running. Confirm it stopped before sending.",
   "对话未在执行。": "This chat is not running.",
   "审批已过期，请检查最新执行状态。":
     "This approval has expired. Check the latest execution status.",

@@ -105,6 +105,9 @@ import { recallMemory } from "./knowledge";
 import { planMemoryRecall } from "./memory-retrieval-policy";
 import { buildMemoryContext, type MemoryChangeNotice } from "./memory-context";
 import { summarizeMemoryHit } from "./memory-presentation";
+import { admitConversation, agentCapacity, type AdmissionSnapshot } from "./admission";
+import { createQueueWaits } from "./queue-waits";
+import type { QueueWait, TurnOutcome } from "../shared/conversation-state";
 function agentRunDefaults(agent: Config['agents'][number], cli = agent.defaultCli) {
   const model = agent.models[cli] ?? null;
   const agentEffort = matchingAgentEffort(agent.defaultEffort, cli, model);
@@ -172,7 +175,13 @@ export interface SessionManager {
   send(id: string, text: string, attachments?: NativeAttachment[], references?: ComposerReferenceSelection[]): Promise<void>;
   executionId(id: string): string | null;
   presentTaskDecision(taskId:string):void;
-  stop(id: string, expectedExecutionId?: string | null, continueQueued?:boolean, source?:"user"): Promise<boolean>;
+  stop(id: string, expectedExecutionId?: string | null, continueQueued?:boolean, source?:"user", hold?:boolean): Promise<boolean>;
+  /** Pause or resume automatic delivery of queued work into this Chat. Human sends always resume it. */
+  setReceiving(id: string, receiving: boolean): Conversation;
+  /** The user confirms an unconfirmed turn has ended; refused while Mandala holds uncertain native records. */
+  confirmStopped(id: string): Conversation;
+  /** Why this Chat's queue head is waiting, or null when nothing waits. */
+  queueWait(id: string): QueueWait | null;
   continue(id: string, text: string, attachments?: NativeAttachment[], references?: ComposerReferenceSelection[], commandKey?: string): Promise<void>;
   answerQuestions(id:string, approvalId:string, answers:unknown):Promise<void>;
   submitAsyncQuestion(id:string,approvalId:string,answers:unknown,telegramRequestId?:string):QueuedInput;
@@ -434,14 +443,27 @@ export function createSessionManager(
     if (!c) throw new Error("conversation not found");
     return c;
   };
-  const state = (id: string, status: Conversation["status"], diagnostic?:string, reason?:"user_stopped") => {
-    store.updateConversation(id, { status });
-    appendEvent(id, "status", { status, ...(reason ? {reason,...(chat(id).purpose==="mandala-main"?{userStopped:true}:{})} : {}) });
-    const runtime=live.get(id),invocation=runtime?.invocation;
-    if(['idle','interrupted','error'].includes(status)&&runtime)runtime.admitted=false;
-    if(['idle','interrupted','error'].includes(status))runtime?.usage?.finish(status==='idle'?'completed':status==='error'?'failed':'interrupted',undefined,diagnostic);
-    if(runtime?.durableRun&&invocation?.nativeTurnId&&(status==='approval'||status==='running'))tasks.setRunApproval({runId:runtime.durableRun.id,hostId:'local',nativeSessionId:invocation.nativeSessionId,nativeTurnId:invocation.nativeTurnId},status==='approval',firstBlockingApproval(runtime.approvals.values())?.id);
+  /**
+   * The only write path for a Conversation's occupancy. `stopped` and `failed` end the turn
+   * and leave the Chat ready; `unconfirmed` means the native end could not be proven.
+   * Status events keep the turn-history vocabulary (idle = completed, error = failed,
+   * interrupted = stopped or unconfirmed) that history readers rely on.
+   */
+  type Transition = 'idle'|'running'|'approval'|'stopped'|'failed'|'unconfirmed';
+  const state = (id: string, next: Transition, diagnostic?:string, reason?:"user_stopped") => {
+    const status:Conversation['status']=next==='stopped'||next==='failed'?'idle':next;
+    const outcome:TurnOutcome|undefined=next==='idle'?'completed':next==='stopped'||next==='failed'?next:undefined;
+    store.updateConversation(id, { status, ...(outcome?{lastOutcome:outcome}:{}) });
+    const eventStatus=next==='stopped'||next==='unconfirmed'?'interrupted':next==='failed'?'error':next;
+    appendEvent(id, "status", { status:eventStatus, ...(next==='unconfirmed'?{unconfirmed:true}:{}), ...(reason ? {reason,...(chat(id).purpose==="mandala-main"?{userStopped:true}:{})} : {}) });
+    const runtime=live.get(id),invocation=runtime?.invocation,settled=next!=='running'&&next!=='approval';
+    if(settled&&runtime)runtime.admitted=false;
+    if(settled)runtime?.usage?.finish(next==='idle'?'completed':next==='failed'?'failed':'interrupted',undefined,diagnostic);
+    if(runtime?.durableRun&&invocation?.nativeTurnId&&(next==='approval'||next==='running'))tasks.setRunApproval({runId:runtime.durableRun.id,hostId:'local',nativeSessionId:invocation.nativeSessionId,nativeTurnId:invocation.nativeTurnId},next==='approval',firstBlockingApproval(runtime.approvals.values())?.id);
+    // A settled turn frees its Agent slot and directories: re-admit every waiting Chat.
     if (status === "idle") queueMicrotask(() => { void pump(id); });
+    else if (settled) queueMicrotask(() => { recordQueueWait(id); });
+    if (settled) queueMicrotask(() => { void wakeDirectories(); });
   };
   const appendEvent = (id: string, kind: EventKind, data: unknown) => store.appendEvent(id, kind, {
     ...(data as Record<string, unknown>), ...(live.get(id)?.runId ? { runId: live.get(id)!.runId } : {}),
@@ -461,7 +483,7 @@ export function createSessionManager(
   for (const c of store.listConversations())
     if (c.status === "running" || c.status === "approval") {
       store.appendEvent(c.id,'error',{message:'Mandala service restarted; native execution is unconfirmed. Continue only after checking its state.',code:'service_restarted'});
-      state(c.id, "interrupted");
+      state(c.id, "unconfirmed");
     }
   const selection = async (projectId: string, agentId?: string) => {
     if (closed) throw new Error("service closed");
@@ -507,20 +529,45 @@ export function createSessionManager(
     store.database.prepare('SELECT r.id FROM agent_messages m JOIN task_runs r ON r.id=m.source_invocation_id WHERE m.id=? AND m.source_conversation_id=?').get(input.agentMessage.id,input.conversationId)?.id as string??null:null;
   const admissionConfig = new Map<string, Config>();
   // Count one execution per Chat across the existing claims/recovery records. Unknown native work retains its slot.
-  const canAdmit = (id:string,config:Config) => {
-    const target=chat(id);if(target.purpose==='mandala-main'||!target.agentId)return true;
+  const occupiedChats = () => {
     const occupied=new Set(store.database.prepare(`SELECT conversation_id AS id FROM task_directory_claims
       UNION SELECT json_extract(routing,'$.executionConversationId') FROM task_runs WHERE state IN ('starting','running','approval','unknown')
       UNION SELECT conversation_id FROM task_user_inputs WHERE state='unknown'
       UNION SELECT conversation_id FROM task_native_uncertainty`).all().map(row=>row.id as string).filter(Boolean));
     for(const [chatId,runtime] of live)if(runtime.admitted)occupied.add(chatId);
-    if(occupied.has(id))return true;
-    const active=[...occupied].map(id=>store.getConversation(id)).filter(c=>c&&c.purpose!=='mandala-main');
-    if(config.agents.find(a=>a.id===target.agentId)?.systemRole!=='mandala'&&active.filter(c=>c!.agentId===target.agentId).length >= (config.agents.find(a=>a.id===target.agentId)?.maxParallel??3))return false;
-    const managed=coordination.managedTaskIds();
-    const managedChats=new Set(store.database.prepare("SELECT task_id,routing FROM task_runs WHERE routing IS NOT NULL").all().filter(r=>managed.has(r.task_id as string)).map(r=>JSON.parse(r.routing as string).executionConversationId));
-    const coordinated=(c:Conversation)=>c.purpose==='mandala-background'||managedChats.has(c.id);
-    return !coordinated(target)||active.filter(c=>coordinated(c!)).length < (config.mandala?.maxParallel??3);
+    return [...occupied].flatMap(id=>{const c=store.getConversation(id);return c?[c]:[];});
+  };
+  const capacityFor = (id:string,config:Config) => agentCapacity(config,chat(id),occupiedChats());
+  const canAdmit = (id:string,config:Config) => {
+    const capacity=capacityFor(id,config),admitted=!capacity||capacity.used<capacity.limit;
+    if(admitted)claimRefusals.delete(id);
+    else claimRefusals.set(id,{reason:'agent_capacity',detail:{agentId:capacity!.agentId,agentName:capacity!.agentName,used:capacity!.used,limit:capacity!.limit}});
+    return admitted;
+  };
+  const queueWaits=createQueueWaits(store);
+  // The latest shared-resource refusal (Agent capacity or a held directory) for each Chat's queue head.
+  const claimRefusals=new Map<string,Omit<QueueWait,'since'>>();
+  const admissionSnapshot=(id:string):AdmissionSnapshot|undefined=>{
+    const c=store.getConversation(id);if(!c)return undefined;
+    const head=scheduler.listUserInputs(id).find(input=>input.state==='queued');
+    const run=head?undefined:store.database.prepare("SELECT id FROM task_runs WHERE json_extract(routing,'$.executionConversationId')=? AND state='queued' LIMIT 1").get(id);
+    if(!head&&!run)return undefined;
+    const runtime=live.get(id),remote=queueRemoteAdmission.get(id);
+    const status=c.status==='idle'&&!runtime&&hasUnprovenNativeOccupancy(store,id)?'unconfirmed':c.status;
+    return {conversation:{status,held:c.held,title:c.title},
+      maintenance:closingFailedInquiries.has(id)||continuity.blocked(id)||branching.has(id),
+      preparing:queuedSendPending(id)||!!runtime?.preparing||!!runtime?.invocation,
+      deliveryPaused:coordination.deliveryPaused(id),automatic:head?.source?.kind==='coordination',
+      contextWindowHold:head?.waitingReason==='context-window',
+      ...(remote?{host:{state:remote==='connecting'?'connecting' as const:'unavailable' as const,name:c.executionLocation?.machineName??c.executionLocation?.host}}:{})};
+  };
+  /** Persist why this Chat's queue head is not running, or clear it when nothing waits. */
+  const recordQueueWait=(id:string)=>{
+    if(closed||!store.getConversation(id))return;
+    const snapshot=admissionSnapshot(id);
+    if(!snapshot){queueWaits.set(id,null);claimRefusals.delete(id);return;}
+    const own=admitConversation(snapshot);
+    queueWaits.set(id,own.go?claimRefusals.get(id)??null:own.wait);
   };
   const scheduler = createTaskScheduler(store, tasks, {
     principal: root,
@@ -537,12 +584,16 @@ export function createSessionManager(
       // A Run may have been queued while the pump awaited directory preparation.
       if(outputRoot)mkdirSync(outputRoot,{recursive:true});
       const granted=resources.claim(owner,directoryClaimPaths(id,directory.roots,outputRoot),'write')==='granted';
-      if(!granted)store.appendEvent(id,'metadata',{execution:'queued',reason:'directory',...(work.kind==='run'?{taskId:work.run.taskId,runId:work.run.id}:{queuedInputId:work.input.id})});
+      if(!granted){
+        store.appendEvent(id,'metadata',{execution:'queued',reason:'directory',...(work.kind==='run'?{taskId:work.run.taskId,runId:work.run.id}:{queuedInputId:work.input.id})});
+        const holder=resources.waitHolder(owner.kind,owner.id),holderChat=holder?store.getConversation(holder):undefined;
+        claimRefusals.set(id,{reason:'directory',...(holderChat?{detail:{conversationId:holderChat.id,conversationTitle:holderChat.title}}:{})});
+      }else claimRefusals.delete(id);
       return granted;
     },
     coordinationContext:(task,id)=>coordinatorPrepared.get(task.id)??{agentId:chat(id).agentId,projectId:chat(id).projectId||null,hostId:'local',input:task.goal,sourceVersions:knownSources(id),requiredOutputAssetIds:[],effectiveCapabilities:[],nativeVisibility:'partial'},
     routeTask: task => { const route = routes.get(task.id); if (!route) throw new Error("Task route missing"); return route(); },
-    isConversationBusy: id => queuedSendPending(id) || continuity.blocked(id) || branching.has(id) || ["running", "approval", "interrupted"].includes(chat(id).status) || Boolean(live.get(id)?.invocation || live.get(id)?.preparing),
+    isConversationBusy: id => queuedSendPending(id) || continuity.blocked(id) || branching.has(id) || chat(id).status !== "idle" || chat(id).held === true || Boolean(live.get(id)?.invocation || live.get(id)?.preparing),
     execute: async work => {
       try {
         if (work.kind === "input") {
@@ -928,8 +979,8 @@ export function createSessionManager(
     let before = chat(id);
     if (queuedSendPending(id)&&!explicitQueuedSend || continuity.blocked(id) || branching.has(id) && !replacing || live.get(id)?.preparing || before.status === "running" || before.status === "approval")
       throw new Error("conversation busy");
-    if (before.status === "interrupted" && !continuing)
-      throw new Error("conversation interrupted; use continue");
+    if (before.status === "unconfirmed" && !continuing)
+      throw new DomainError("turn_unconfirmed", 409, "The previous turn may still be running. Confirm it stopped before sending.");
     if (!text.trim() && !attachments.length && !references.length) throw new Error("invalid empty message");
     const originalText = text;
     const invocationId=task?.id??randomUUID();
@@ -1021,7 +1072,7 @@ export function createSessionManager(
       if(queuedInputId){store.database.prepare("UPDATE task_user_inputs SET state='queued' WHERE id=?").run(queuedInputId);current.queuedInputId=undefined;}
       if(acceptedUserEvent)store.database.prepare("UPDATE events SET data=json_set(data,'$.queuedInputId',?) WHERE id=? AND conversationId=?").run(input.id,acceptedUserEvent.id,id);
       appendEvent(id,'metadata',{queuedInputId:input.id,state:'queued',reason,nativeTurnSubmitted:false});
-      const waitingStatus=reason==='background'&&before.status==='interrupted'?'interrupted':'idle';
+      const waitingStatus:Transition=reason==='background'&&before.status==='unconfirmed'?'unconfirmed':'idle';
       if(chat(id).status!==waitingStatus&&!hasUnprovenNativeOccupancy(store,id)&&!store.database.prepare('SELECT owner_id FROM task_directory_claims WHERE conversation_id=? AND submitted=1').get(id))state(id,waitingStatus);
       queueMicrotask(()=>{void wakeDirectories();});
       return input.id;
@@ -1483,10 +1534,10 @@ export function createSessionManager(
               current.approvals.clear();
               current.activeTurnId = undefined;
               store.updateConversation(id, { turnId: null });
-              const status =
+              const status:Transition =
                 p.turn.status === "completed" ? "idle"
-                  : p.turn.status === "failed" ? "error"
-                    : current.stopRequested || p.turn.status === "interrupted" ? "interrupted"
+                  : p.turn.status === "failed" ? "failed"
+                    : current.stopRequested || p.turn.status === "interrupted" ? "stopped"
                       : "idle";
               if (p.turn.error)
                 store.appendEvent(id, "error", {
@@ -1575,7 +1626,7 @@ export function createSessionManager(
               ...(nativeSubmissionState ? {nativeSubmissionState} : {}),
               ...(failedAutomaticInput ? {nativeTurnSubmitted:false} : {}),
             });
-            state(id, "interrupted",'native_disconnected');
+            state(id, "unconfirmed",'native_disconnected');
             current.finishStop?.();
             if(current.durableRun){tasks.markUnknown(current.durableRun.id);current.durableRun=undefined;}
             if(failedAutomaticInput){
@@ -1643,7 +1694,7 @@ export function createSessionManager(
       if (current.stopRequested) {
         resources.releaseUnsubmitted(owner.kind,owner.id);
         queueMicrotask(()=>{void wakeDirectories();});
-        state(id, "interrupted");
+        state(id, "stopped");
         current.finishStop?.();
         return;
       }
@@ -1890,7 +1941,7 @@ export function createSessionManager(
       if(reloadBlocked){
         if(current.queuedInputId){finishMessageInput(current.queuedInputId,'failed',error.message);scheduler.rejectUnsubmittedInput(current.queuedInputId,(error as DomainError).code as 'native_background_active'|'native_background_check_failed');current.queuedInputId=undefined;}
         if(task){store.transaction(()=>tasks.rejectQueuedRun(root,task.id,(error as DomainError).code as 'native_background_active'|'native_background_check_failed'));presentTaskReceipts(task.taskId,id,false);}
-        current.preparing=false;current.directoryOwner=undefined;current.durableRun=undefined;current.invocation=undefined;current.usage?.finish('failed');state(id,'error');
+        current.preparing=false;current.directoryOwner=undefined;current.durableRun=undefined;current.invocation=undefined;current.usage?.finish('failed');state(id,'failed');
         throw e;
       }
       const uncertainTurn =
@@ -1903,7 +1954,7 @@ export function createSessionManager(
         live.delete(id);
         if(failedAutomaticInput){
           closingFailedInquiries.add(id);
-          if(chat(id).status!=='interrupted')state(id,current.stopRequested?'interrupted':'error');
+          if(chat(id).status!=='unconfirmed')state(id,current.stopRequested?'stopped':'failed');
         }
         try{await current.client?.close();}
         finally{
@@ -1913,7 +1964,7 @@ export function createSessionManager(
           if(failedAutomaticInput){
             closingFailedInquiries.delete(id);
             if(!closed&&chat(id).status==='idle')queueMicrotask(()=>{void pump(id);});
-          }else if(chat(id).status!=='interrupted')state(id,current.stopRequested?'interrupted':'error');
+          }else if(chat(id).status!=='unconfirmed')state(id,current.stopRequested?'stopped':'failed');
         }
       }
       if(retiredReply)messages.queueReplies(id);
@@ -1933,8 +1984,13 @@ export function createSessionManager(
     queuePumps.add(pending);
     return pending;
   };
+  // Every admission attempt ends by recording the queue head's visible wait reason.
   const pumpConversation = async (id: string) => {
-    if (closed || closingFailedInquiries.has(id) || queuedSendPending(id) || continuity.blocked(id) || branching.has(id) || chat(id).status !== "idle") return;
+    try { await admitNext(id); }
+    finally { if (!closed) try { recordQueueWait(id); } catch { /* the Chat may have been removed */ } }
+  };
+  const admitNext = async (id: string) => {
+    if (closed || closingFailedInquiries.has(id) || queuedSendPending(id) || continuity.blocked(id) || branching.has(id) || chat(id).status !== "idle" || chat(id).held) return;
     let config:Config;
     try{config=await loadConfig();}catch(error){if(closed)return;throw error;}
     if(closed)return;
@@ -2069,6 +2125,10 @@ export function createSessionManager(
   const authorizeHumanContinuation = (id:string) => {
     if(closingFailedInquiries.has(id))throw new DomainError('conversation_busy',409,'Receiving Agent is finishing cleanup');
     if(!hasRevokedReceiptHistory(id))authorizeExecutionHistory(id);
+  };
+  // Writing in a Chat is the clearest sign the user wants it to work again.
+  const resumeReceivingForHuman = (id:string) => {
+    if(chat(id).held){store.updateConversation(id,{held:false});store.appendEvent(id,'metadata',{receiving:true});}
   };
   const otherNativeWork=(id:string,inputId?:string)=>Boolean(
     store.database.prepare('SELECT claim_id FROM task_native_uncertainty WHERE conversation_id=?').get(id)||
@@ -2235,7 +2295,7 @@ export function createSessionManager(
         r.usage?.finish('interrupted');r.generation++;live.delete(id);r.controller.abort();await r.client?.close();r.approvals.clear();
         if(r.directoryOwner)resources.releaseUnsubmitted(r.directoryOwner.kind,r.directoryOwner.id);
         if(r.queuedInputId&&scheduler.listUserInputs(id).find(input=>input.id===r.queuedInputId)?.source?.kind==='coordination'&&scheduler.requeueUnsubmittedInput(r.queuedInputId))r.queuedInputId=undefined;
-        state(id,'interrupted',undefined,r.userStopRequested?'user_stopped':undefined);finishTask(id,false,r);queueMicrotask(()=>{void wakeDirectories();});return;
+        state(id,'stopped',undefined,r.userStopRequested?'user_stopped':undefined);finishTask(id,false,r);queueMicrotask(()=>{void wakeDirectories();});return;
       }
       r.stopping = new Promise<void>(resolve => {
         const timer = setTimeout(() => {
@@ -2255,7 +2315,7 @@ export function createSessionManager(
               : 'The CLI did not confirm stopping. The native turn outcome is unknown.',
             code: remote ? 'remote_stop_unconfirmed' : 'native_stop_unconfirmed',
           });
-          state(id,'interrupted');
+          state(id,'unconfirmed');
           if(r.durableRun)tasks.markUnknown(r.durableRun.id);
           if(r.queuedInputId){
             messages.finish(r.queuedInputId,'unknown','');
@@ -2322,7 +2382,7 @@ export function createSessionManager(
     },
     wake(id,confirmedInvocationId,identity){
       if(closed)return;
-      if(confirmedInvocationId&&chat(id).status==='interrupted'&&!otherNativeWork(id)){
+      if(confirmedInvocationId&&chat(id).status==='unconfirmed'&&!otherNativeWork(id)){
         const runtime=live.get(id),current=chat(id);
         const sameNative=!identity||current.nativeId===identity.nativeSessionId&&(!current.turnId||current.turnId===identity.nativeTurnId);
         const latest=identity&&store.database.prepare("SELECT json_extract(data,'$.runId') AS id FROM events WHERE conversationId=? AND kind='metadata' AND json_extract(data,'$.execution')='started' ORDER BY id DESC LIMIT 1").get(id);
@@ -2347,7 +2407,7 @@ export function createSessionManager(
     goals:id=>mandalaContextBoundary(store,id)?[]:conversationGoals(id),
     busy(id){
       const c=chat(id),runtime=live.get(id);
-      const terminal=['idle','error'].includes(c.status)||c.status==='interrupted'&&!!c.nativeId&&hasMandalaTerminal(store,id,c.nativeId);
+      const terminal=c.status==='idle'||c.status==='unconfirmed'&&!!c.nativeId&&hasMandalaTerminal(store,id,c.nativeId);
       return !terminal||queuedSendPending(id)||branching.has(id)||!!runtime?.preparing||!!runtime?.invocation||otherNativeWork(id);
     },
     lock:id=>branching.add(id),unlock:id=>branching.delete(id),wake:id=>{void pump(id);},
@@ -2420,6 +2480,8 @@ export function createSessionManager(
   });
   const handoffTimer=setInterval(()=>{if(!closed)void Promise.resolve(recovery).then(()=>handoffs.resume()).catch(()=>{});},5000);handoffTimer.unref();
   const progressTimer=setInterval(()=>{if(!closed){void progressMonitor.tick().catch(()=>{});void continuity.tick().catch(()=>{});}},60000);progressTimer.unref();
+  // Backstop for any release that did not announce itself: re-run admission for waiting Chats.
+  const admissionTimer=setInterval(()=>{if(!closed)void Promise.resolve(recovery).then(()=>wakeDirectories()).catch(()=>{});},30000);admissionTimer.unref();
   const prepareAutomation = async(taskId:string,input:AutomationRun) => {
     const commandKey=`automation:${input.id}`;
     const prior=tasks.findStart(root,taskId,commandKey);if(prior)return prior;
@@ -2479,7 +2541,7 @@ export function createSessionManager(
             if(!['succeeded','failed'].includes(status))continue;
             resources.confirmTerminal(row.kind as DirectoryOwner['kind'],row.owner_id as string,{invocationId:identity.runId,nativeSessionId:identity.nativeSessionId,nativeTurnId:identity.nativeTurnId});
             const latest=store.listEvents(id,0).filter(e=>e.kind==='metadata'&&(e.data as {execution?:string}).execution==='started').at(-1)?.data as {runId?:string}|undefined;
-            if(latest?.runId===identity.runId&&!hasUnprovenNativeOccupancy(store,id)&&!store.database.prepare('SELECT owner_id FROM task_directory_claims WHERE conversation_id=?').get(id)&&chat(id).status==='interrupted')store.updateConversation(id,{status:'idle',turnId:null});
+            if(latest?.runId===identity.runId&&!hasUnprovenNativeOccupancy(store,id)&&!store.database.prepare('SELECT owner_id FROM task_directory_claims WHERE conversation_id=?').get(id)&&chat(id).status==='unconfirmed')store.updateConversation(id,{status:'idle',turnId:null});
           }
           await handoffs.resume();
           await wakeDirectories();
@@ -2581,8 +2643,8 @@ export function createSessionManager(
       const input=scheduler.resolveUnknownInput(id,action,key);
       const c=chat(input.conversationId);
       const released=canReleaseNativeOccupancy(store,c.id);
-      if(c.status==='interrupted'&&released)store.updateConversation(c.id,{status:'idle',turnId:null});
-      else if(!released&&['idle','error'].includes(c.status))store.updateConversation(c.id,{status:'interrupted'});
+      if(c.status==='unconfirmed'&&released)store.updateConversation(c.id,{status:'idle',turnId:null});
+      else if(!released&&c.status==='idle')store.updateConversation(c.id,{status:'unconfirmed'});
       setImmediate(()=>{if(!closed)void pump(c.id);});return input;
     },
     async retryTask(taskId,expectedRevision,commandKey) {
@@ -2618,16 +2680,16 @@ export function createSessionManager(
           const {project,agent,workspace}=context;
           return {executionConversationId:store.createConversation({...(agent.systemRole==="mandala"?{purpose:"mandala-background" as const,...(!project.id?{cwd:agent.managedWorkspace}:{})}:{}),projectId:project.id,agentId:agent.id,...agentRunDefaults(agent),executionLocation:context.executionLocation,workspaceId:workspace?.id??null,...(workspace?{cwd:workspace.cwd,workspaceName:workspace.name}:{})}).id,mode:'dedicated',destinationConversationId:null};
         }
-        if(old.state==='unknown'||hasUnprovenNativeOccupancy(store,c.id)||chat(c.id).status==='error'||chat(c.id).status==='interrupted'&&!canReleaseNativeOccupancy(store,c.id)){
+        if(old.state==='unknown'||hasUnprovenNativeOccupancy(store,c.id)||chat(c.id).lastOutcome==='failed'||chat(c.id).status==='unconfirmed'&&!canReleaseNativeOccupancy(store,c.id)){
           // Explicit retry gets a fresh native session; never inherit uncertain history/turn.
-          if(!canReleaseNativeOccupancy(store,c.id)&&chat(c.id).status==='idle')store.updateConversation(c.id,{status:'interrupted'});
+          if(!canReleaseNativeOccupancy(store,c.id)&&chat(c.id).status==='idle')store.updateConversation(c.id,{status:'unconfirmed'});
           const execution=store.createConversation({...(context.agent.systemRole==="mandala"?{purpose:"mandala-background" as const}:{}),projectId:c.projectId,agentId:c.agentId,cli:c.cli,model:c.model,effort:c.effort,agentEffort:c.agentEffort,approvalMode:c.approvalMode,workspaceId:c.workspaceId,cwd:c.cwd,workspaceName:c.workspaceName,executionLocation:c.executionLocation});
           return {...old.routing!,executionConversationId:execution.id,mode:'dedicated'};
         }
         return old.routing!;
       });
       const run=await scheduler.dispatchTask(taskId,commandKey,undefined,{selection:prepared.get(taskId),agentId:executor,projectId:executionProject,request,criteria:execution.criteria,createdByAgentId:execution.createdByAgentId,supersedesExecutionId:execution.id});
-      if(chat(c.id).status==='interrupted'&&canReleaseNativeOccupancy(store,c.id))store.updateConversation(c.id,{status:'idle',turnId:null});
+      if(chat(c.id).status==='unconfirmed'&&canReleaseNativeOccupancy(store,c.id))store.updateConversation(c.id,{status:'idle',turnId:null});
       setImmediate(()=>{if(!closed)void pump(run.routing!.executionConversationId);});return run;
     },
     async getLocalCliLauncher(cli) {
@@ -2916,7 +2978,6 @@ export function createSessionManager(
             throw new DomainError('conversation_busy',409,'Receiving Agent has an active or unconfirmed execution');
         }
         const next=messages.retry(id,attemptId);
-        if(next.acceptedNew&&['error','interrupted'].includes(chat(target.id).status))state(target.id,'idle');
         return next;
       });
       if(result.acceptedNew)setImmediate(()=>{if(!closed)void pump(target.id);});
@@ -2977,6 +3038,7 @@ export function createSessionManager(
     enqueueUserInput(id, text, commandKey, attachments = [], references = []) {
       authorizeHumanContinuation(id);
       if(writerRecovery.busy(id))throw new DomainError('conversation_busy',409,'Codex session recovery is in progress; the draft is preserved.');
+      resumeReceivingForHuman(id);
       const c=chat(id);
       const input = scheduler.enqueueUserInput(id, text, commandKey, attachments, references);
       if(input.prestartFailure)return input; // Same-key lookup returns the terminal receipt without a new admission.
@@ -3005,7 +3067,7 @@ export function createSessionManager(
       const input=manager.enqueueUserInput(id,text,commandKey,attachments,references);
       if(prior || queuedSendPending(id) || continuity.blocked(id) || branching.has(id))return input;
       const runtime=live.get(id);
-      if(runtime?.preparing || ['running','approval','interrupted','error'].includes(chat(id).status)){
+      if(runtime?.preparing || chat(id).status!=='idle'){
         // Acknowledge the saved message immediately. Dispatch only after the previous native turn settles.
         const dispatch=manager.sendQueuedInput(id,input.id,manager.executionId(id),true).catch(error=>{
           if(!closed && scheduler.listUserInputs(id).find(item=>item.id===input.id)?.state==='queued')
@@ -3035,7 +3097,7 @@ export function createSessionManager(
       return manager.listUserInputs(id).find(item=>item.id===input.id)!;
     },
     async sendQueuedInput(id,inputId,expectedExecutionId,interjection=false) {
-      authorizeHumanContinuation(id);
+      authorizeHumanContinuation(id);resumeReceivingForHuman(id);
       if(closed||continuity.blocked(id)||branching.has(id))throw new DomainError('conversation_busy',409,'Conversation is not available to send');
       const read=()=>scheduler.listUserInputs(id).find(input=>input.id===inputId);
       let input=read();
@@ -3092,16 +3154,27 @@ export function createSessionManager(
       const oldTurn=active?.preparing||active?.invocation||c.status==='running'||c.status==='approval'||hasUnprovenNativeOccupancy(store,id);
       const head=explicit
         ? oldTurn||closed||continuity.blocked(id)||branching.has(id) ? undefined : explicit
-        : c.status==='idle'&&!closed ? scheduler.peekNextUserInput(id)?.id : undefined;
+        : c.status==='idle'&&!c.held&&!closed ? scheduler.peekNextUserInput(id)?.id : undefined;
       const remoteAdmission=c.executionLocation
         ? queueRemoteAdmission.get(id) ?? (!remoteExecutions.has(id)?'connecting':undefined)
         : undefined;
+      // The first queued item carries the Chat's recorded wait; later items wait behind it.
+      const queueWait=queueWaits.get(id),queued=inputs.filter(input=>input.state==='queued');
+      const wait=(input:QueuedInput):QueueWait|undefined=>{
+        const position=queued.findIndex(item=>item.id===input.id);
+        if(position>0)return {reason:'behind',detail:{position},since:input.createdAt};
+        return queueWait??undefined;
+      };
       return inputs.map(input=>{
         if(input.state!=='queued')return input;
-        if(input.id===background)return {...input,waitingReason:'background',admission:'waiting'};
-        if(waiting.has(input.id))return {...input,waitingReason:'directory',admission:'waiting'};
-        if(input.id!==head)return {...input,admission:'waiting'};
-        return {...input,admission:remoteAdmission ?? 'starting'};
+        // An explicitly selected input starts ahead of the queue once the old turn has ended.
+        if(input.id===head&&explicit)return {...input,admission:remoteAdmission ?? 'starting'};
+        const withWait={...input,...(wait(input)?{wait:wait(input)}:{})};
+        if(input.id===background)return {...withWait,waitingReason:'background',admission:'waiting'};
+        if(waiting.has(input.id))return {...withWait,waitingReason:'directory',admission:'waiting'};
+        if(input.id!==head)return {...withWait,admission:'waiting'};
+        if(remoteAdmission)return {...withWait,admission:remoteAdmission};
+        return {...withWait,admission:queueWait?'waiting':'starting'};
       });
     },
     cancelUserInput: id => {
@@ -3452,11 +3525,11 @@ export function createSessionManager(
       }
       return revise(id, eventId, "", false, true);
     },
-    send: (id, text, attachments, references) => {authorizeHumanContinuation(id);
+    send: (id, text, attachments, references) => {authorizeHumanContinuation(id);resumeReceivingForHuman(id);
       if(queuedSendPending(id)||continuity.blocked(id)){manager.enqueueUserInput(id,text,randomUUID(),attachments?.map(item=>item.id),references);return Promise.resolve();}
       return run(id, text, false, false, undefined, undefined, attachments, references);},
     async continue(id, text, attachments = [], references = [], commandKey) {
-      authorizeHumanContinuation(id);
+      authorizeHumanContinuation(id);resumeReceivingForHuman(id);
       if (commandKey === undefined) {
         if(queuedSendPending(id)||continuity.blocked(id)){manager.enqueueUserInput(id,text,randomUUID(),attachments.map(item=>item.id),references);return;}
         return run(id, text, true, false, undefined, undefined, attachments, references);
@@ -3478,9 +3551,31 @@ export function createSessionManager(
       return run(id,text,true,false,undefined,input.id,attachments,references);
     },
     executionId(id) { return live.get(id)?.runId ?? null; },
-    async stop(id, expectedExecutionId, continueQueued=false, source) {
+    setReceiving(id,receiving) {
+      authorizeConversationRead(id);
+      const c=chat(id);
+      if(c.purpose==='mandala-main')throw new DomainError('primary_conversation',422,'The primary chat always receives your messages');
+      if(Boolean(c.held)!==!receiving){store.updateConversation(id,{held:!receiving});store.appendEvent(id,'metadata',{receiving});}
+      if(receiving)setImmediate(()=>{if(!closed)void pump(id);});else recordQueueWait(id);
+      return chat(id);
+    },
+    confirmStopped(id) {
+      authorizeConversationRead(id);
+      const runtime=live.get(id);
+      if(runtime?.preparing||runtime?.invocation||['running','approval'].includes(chat(id).status))throw new DomainError('conversation_busy',409,'This conversation is still running');
+      if(hasUnprovenNativeOccupancy(store,id))throw new DomainError('native_uncertain',409,'Resolve the uncertain submission in this conversation first');
+      if(chat(id).status==='unconfirmed'){
+        store.updateConversation(id,{status:'idle',lastOutcome:'stopped',turnId:null});
+        store.appendEvent(id,'metadata',{turnConfirmed:'user'});
+      }
+      setImmediate(()=>{if(!closed)void pump(id);});
+      return chat(id);
+    },
+    queueWait(id) { return queueWaits.get(id); },
+    async stop(id, expectedExecutionId, continueQueued=false, source, hold=false) {
       if (expectedExecutionId !== undefined && (live.get(id)?.runId ?? null) !== expectedExecutionId)
         throw new DomainError('execution_changed', 409, 'Execution changed; refresh before stopping');
+      if(hold&&chat(id).purpose!=='mandala-main'&&!chat(id).held){store.updateConversation(id,{held:true});store.appendEvent(id,'metadata',{receiving:false});}
       if(chat(id).purpose==='mandala-main'){
         if(!continueQueued){
           interjections.delete(id);
@@ -3715,14 +3810,14 @@ export function createSessionManager(
     },
     close() {
       if(closing)return closing;
-      closed = true;releaseSkillAuthority();clearInterval(handoffTimer);clearInterval(progressTimer);progressMonitor.close();
+      closed = true;releaseSkillAuthority();clearInterval(handoffTimer);clearInterval(progressTimer);clearInterval(admissionTimer);progressMonitor.close();
       for(const {timer} of backgroundSends.values())clearTimeout(timer);
       backgroundSends.clear();
       // Abort callbacks may remove live entries synchronously; retain the writers first.
       const entries=[...live.entries()],runtimes=entries.map(([,runtime])=>runtime),nativeClients=[...clients];
       for(const [id] of entries)if(['running','approval'].includes(chat(id).status)){
         appendEvent(id,'error',{message:'Mandala service closed; native outcome is unconfirmed and this execution will not restart automatically.',code:'service_closed'});
-        state(id,'interrupted','service_closed');
+        state(id,'unconfirmed','service_closed');
       }
       for (const runtime of runtimes) {
         if(runtime.queuedInputId&&messages.metadata(runtime.queuedInputId))messages.finish(runtime.queuedInputId,'unknown','');

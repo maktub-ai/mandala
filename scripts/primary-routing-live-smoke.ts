@@ -237,7 +237,7 @@ async function run(scenario: Scenario) {
       if (chats.some(c => c.status === 'approval')) throw new Error('Native approval required');
       const running = chats.some(c => c.status === 'running');
       const messages = routes();
-      if (!running && (!messages.length || messages.every(r => r.replyState === 'consumed' || r.replyState === 'parked') || chats.some(c => c.status === 'error'))) break;
+      if (!running && (!messages.length || messages.every(r => r.replyState === 'consumed' || r.replyState === 'parked') || chats.some(c => c.lastOutcome === 'failed'))) break;
       const event = Number(latestEvent.get()?.id);
       if (event > lastEvent) { lastEvent = event; lastActivity = Date.now(); }
       if (Date.now() > deadline || Date.now() - lastActivity > 600_000) throw new Error('Timed out waiting for native route and receipt');

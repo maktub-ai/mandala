@@ -162,23 +162,23 @@ it("persists_manual_completion_separately_from_execution_and_reopens_on_new_work
   let store = openStore(home);
   try {
     const chat = store.createConversation({ projectId: "p", agentId: "a", cli: "codex", model: null });
-    store.updateConversation(chat.id, { status: "interrupted", nativeId: "native-1" });
+    store.updateConversation(chat.id, { status: "unconfirmed", nativeId: "native-1" });
     vi.setSystemTime(new Date("2026-10-01T02:00:00.000Z"));
     store.completeConversation(chat.id, true);
     store.close();
     store = openStore(home);
     expect(store.getConversation(chat.id)).toMatchObject({
-      completedAt: "2026-10-01T02:00:00.000Z", status: "interrupted", nativeId: "native-1",
+      completedAt: "2026-10-01T02:00:00.000Z", status: "unconfirmed", nativeId: "native-1",
     });
     store.appendEvent(chat.id, "task", { status: "completed", result: "Background receipt" });
     expect(store.getConversation(chat.id)?.completedAt).toBe("2026-10-01T02:00:00.000Z");
     store.completeConversation(chat.id, false);
-    expect(store.getConversation(chat.id)).toMatchObject({ completedAt: null, status: "interrupted" });
+    expect(store.getConversation(chat.id)).toMatchObject({ completedAt: null, status: "unconfirmed" });
     store.completeConversation(chat.id, true);
     vi.setSystemTime(new Date("2026-10-01T03:00:00.000Z"));
     store.appendEvent(chat.id, "user", { text: "Continue this work" });
     expect(store.getConversation(chat.id)).toMatchObject({
-      completedAt: null, updatedAt: "2026-10-01T03:00:00.000Z", status: "interrupted",
+      completedAt: null, updatedAt: "2026-10-01T03:00:00.000Z", status: "unconfirmed",
     });
   } finally {
     store.close();
@@ -379,5 +379,16 @@ it('reads only requested context event kinds while retaining order, cursor and h
   expect(store.listContextEvents(chat.id,'user',first.id)).toEqual([next]);
   expect(store.listContextEvents(chat.id,'metadata',0)).toEqual([latest]);
   expect(store.listContextEvents(chat.id,'user',next.id)).toEqual([]);
+ }finally{store.close();rmSync(home,{recursive:true,force:true});}
+});
+it('reads legacy interrupted and error Conversation states as idle with the turn outcome',()=>{
+ const home=mkdtempSync(join(tmpdir(),'mana-legacy-status-')),store=openStore(home);
+ try {
+  const stopped=store.createConversation({projectId:'p',agentId:'a',cli:'codex',model:null});
+  const failed=store.createConversation({projectId:'p',agentId:'a',cli:'codex',model:null});
+  for(const [id,status] of [[stopped.id,'interrupted'],[failed.id,'error']] as const)
+   store.database.prepare("UPDATE conversations SET data=json_set(data,'$.status',?) WHERE id=?").run(status,id);
+  expect(store.getConversation(stopped.id)).toMatchObject({status:'idle',lastOutcome:'stopped'});
+  expect(store.getConversation(failed.id)).toMatchObject({status:'idle',lastOutcome:'failed'});
  }finally{store.close();rmSync(home,{recursive:true,force:true});}
 });

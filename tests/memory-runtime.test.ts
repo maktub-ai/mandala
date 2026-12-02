@@ -288,12 +288,12 @@ test('durable existing-conversation handoff refreshes compatible revisions and p
 
 
 test('startup captures finished error and interrupted rounds with bounded diagnostics',async()=>{
- const s=await setup();const chats=['error','interrupted'].map(status=>{const c=turn(s,false);s.store.appendEvent(c.id,'status',{status});s.store.updateConversation(c.id,{status:status as 'error'|'interrupted'});return c;});
+ const s=await setup();const chats=(['failed','stopped'] as const).map(outcome=>{const c=turn(s,false);s.store.appendEvent(c.id,'status',{status:outcome==='failed'?'error':'interrupted'});s.store.updateConversation(c.id,{status:'idle',lastOutcome:outcome});return c;});
  const legacy=turn(s);s.store.appendEvent(legacy.id,'metadata',{memoryRecall:'old',status:'completed',count:1,entryIds:['missing']});
  await s.runtime.initialize();await s.runtime.scan();await s.runtime.scan();await s.runtime.scan();
  expect(s.runtime.jobs.list({userId:'local'})).toHaveLength(2);
  expect(s.store.listEvents(legacy.id,0).filter(e=>(e.data as any).memoryCapture==='failed')).toHaveLength(1);
- expect(chats.map(c=>s.store.getConversation(c.id)!.status)).toEqual(['error','interrupted']);
+ expect(chats.map(c=>s.store.getConversation(c.id)!.lastOutcome)).toEqual(['failed','stopped']);
 });
 test('after both cutovers malformed legacy JSON cannot override authoritative SQLite memory',async()=>{
  const home=mkdtempSync(join(tmpdir(),'memory-cutover-')),entry={id:'canonical-old',kind:'memory',title:'Synthetic',content:'durable canonical',scope:'global',status:'active',level:'L2',createdAt:'2020-01-01',updatedAt:'2020-01-01'};

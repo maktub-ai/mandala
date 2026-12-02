@@ -108,7 +108,7 @@ it.each(runtimeIds)("%s preserves an explicit standard override and refreshes in
   config.responseStyle = "explanatory"; config.agents[0].responseStyle = "standard"; setup(cli);
   const chat = await manager!.create("p", "a", undefined, cli); await manager!.send(chat.id, "Request before interruption");
   expect(received.at(-1)).toContain("Response style: standard");
-  delete config.agents[0].responseStyle; await manager!.stop(chat.id); expect(store.getConversation(chat.id)?.status).toBe("interrupted");
+  delete config.agents[0].responseStyle; await manager!.stop(chat.id); expect(store.getConversation(chat.id)).toMatchObject({status:"idle",lastOutcome:"stopped"});
   expect(received).toHaveLength(1); await manager!.continue(chat.id, "Continue explicitly");
   expect(received.at(-1)).toContain("Response style: explanatory"); expect(received.at(-1)).not.toContain("Response style: standard"); finish();
 });

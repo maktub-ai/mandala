@@ -2,7 +2,7 @@ import type {Conversation} from './types';
 import type {AgentMessage} from './agent-messages';
 export type ConversationProgressState='running'|'queued'|'waiting'|'attention'|'recent'|'completed';
 export type ConversationProgress=Pick<Conversation,'id'|'title'|'agentId'|'projectId'|'attributedProjectId'|'cli'> & {
- executionStatus?:Conversation['status']|null; latestProgress?:LatestProgress|null; state:ConversationProgressState; reopenState:Exclude<ConversationProgressState,'completed'>; active:boolean; live?:boolean; withinWindow:boolean; activityAt:string; completedAt:string|null;
+ executionStatus?:Conversation['status']|null; lastOutcome?:Conversation['lastOutcome']; queueWait?:import('./conversation-state').QueueWait|null; latestProgress?:LatestProgress|null; state:ConversationProgressState; reopenState:Exclude<ConversationProgressState,'completed'>; active:boolean; live?:boolean; withinWindow:boolean; activityAt:string; completedAt:string|null;
  requestPreview:string|null; hasNewActivity:boolean; taskIds:string[]; relatedConversationIds:string[];
  /** Latest handoff into this chat from a Mandala primary chat; replyState 'consumed' means Mandala has already followed up in that chat. */
  handoff?:{sourceConversationId:string;state:AgentMessage['state'];replyState:AgentMessage['replyState'];createdAt:string}|null;

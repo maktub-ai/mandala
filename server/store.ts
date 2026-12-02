@@ -25,7 +25,7 @@ export interface Store {
   updateConversation(
     id: string,
     patch: Partial<
-      Pick<Conversation, "attributedProjectId" | "cli" | "continuityPending" | "nativeId" | "turnId" | "status" | "title" | "model" | "effort" | "agentEffort" | "approvalMode" | "completedAt">
+      Pick<Conversation, "attributedProjectId" | "cli" | "continuityPending" | "nativeId" | "turnId" | "status" | "title" | "model" | "effort" | "agentEffort" | "approvalMode" | "completedAt" | "lastOutcome" | "held">
     >,
   ): void;
   completeConversation(id: string, completed: boolean): void;
@@ -208,6 +208,12 @@ export function openStore(home: string, maintenanceToken?:symbol): Store {
         : null;
     };
     if (chat.title === undefined) chat.title = firstTitle();
+    // Earlier versions stored turn outcomes as Conversation states. They are outcomes now.
+    const legacyStatus = chat.status as string;
+    if (legacyStatus === "interrupted" || legacyStatus === "error") {
+      chat.status = "idle";
+      chat.lastOutcome = legacyStatus === "error" ? "failed" : "stopped";
+    }
     return {
       ...chat,
       updatedAt: (row.updated_at ?? chat.updatedAt ?? chat.createdAt) as string,

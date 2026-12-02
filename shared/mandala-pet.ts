@@ -11,7 +11,7 @@ export const requiredPetStates = ['idle', 'working', 'waiting', 'error'] as cons
 export const petFallback: Record<PetState, PetState> = { waiting: 'waiting', error: 'error', unknown: 'error', working: 'working', thinking: 'working', done: 'idle', idle: 'idle', sleep: 'idle' };
 
 export type PetSignals = {
-  rows: readonly Pick<ConversationProgress, 'id' | 'state' | 'executionStatus' | 'withinWindow' | 'title'>[];
+  rows: readonly Pick<ConversationProgress, 'id' | 'state' | 'executionStatus' | 'lastOutcome' | 'withinWindow' | 'title'>[];
   tasks: readonly Pick<Task, 'id' | 'state' | 'waitingReason' | 'goal'>[];
   mandalaStatus?: ConversationStatus | null;
   offline?: boolean;
@@ -27,9 +27,10 @@ export function summarizePet({ rows, tasks, mandalaStatus, offline }: PetSignals
   const current = rows.filter(row => row.state !== 'completed' && (row.withinWindow || row.state === 'attention' || row.executionStatus === 'running' || row.executionStatus === 'approval'));
   const waitingRows = current.filter(row => row.executionStatus === 'approval');
   const waitingTasks = tasks.filter(task => task.state === 'review' || task.state === 'waiting' && waitingReasons.has(task.waitingReason));
-  const errorRows = current.filter(row => row.state === 'attention' && row.executionStatus === 'error');
+  const failedRow = (row: PetSignals['rows'][number]) => row.executionStatus === 'idle' && row.lastOutcome === 'failed';
+  const errorRows = current.filter(row => row.state === 'attention' && failedRow(row));
   const errorTasks = tasks.filter(task => task.state === 'waiting' && failedReasons.has(task.waitingReason));
-  const unknownRows = current.filter(row => row.state === 'attention' && row.executionStatus !== 'approval' && row.executionStatus !== 'error' && row.executionStatus !== 'interrupted');
+  const unknownRows = current.filter(row => row.state === 'attention' && (row.executionStatus === 'unconfirmed' || row.executionStatus == null));
   const unknownTasks = tasks.filter(task => task.state === 'waiting' && task.waitingReason === 'host_offline');
   const runningRows = current.filter(row => row.executionStatus === 'running' || row.state === 'running' || row.state === 'queued');
   const runningTasks = tasks.filter(task => task.state === 'running' && !runningRows.length);

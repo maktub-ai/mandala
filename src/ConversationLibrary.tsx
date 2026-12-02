@@ -1,3 +1,4 @@
+import { occupancyLabel, lastTurnFailed } from '../shared/conversation-state';
 import Button from './ui/Button';
 import Input from './ui/Input';
 import { runtimeLabel } from "../shared/runtimes";
@@ -29,9 +30,6 @@ const views: { value: string; label: Message }[] = [
   { value: "agents", label: "按 Agent" },
   { value: "archived", label: "已归档" },
 ];
-const statuses: Record<Conversation["status"], Message> = {
-  idle: "就绪", running: "执行中", approval: "等待审批", interrupted: "已中断", error: "失败",
-};
 
 export default function ConversationLibrary({ chats, projects, agents, selectedId, projectId, search,
   onSearch, onOpen, onArchive, onReference, canReference, draft, onOpenDraft, draftCurrent, view, onView, sort, onSort }: Props) {
@@ -89,8 +87,8 @@ export default function ConversationLibrary({ chats, projects, agents, selectedI
       groupName ?? (chat.workspaceId === null || !projectIdentity ? environment.cwd?.split(/[\\/]/).filter(Boolean).at(-1) ?? t("无工作目录") : undefined)]
       .filter(Boolean).join(" · ");
     const time = sort === "created" ? chat.createdAt : chat.updatedAt || chat.createdAt;
-    const state = t(statuses[chat.status]);
-    const notable = ["running", "approval", "error"].includes(chat.status);
+    const state = occupancyLabel(chat.status, chat.lastOutcome, localize);
+    const notable = chat.status !== "idle" || lastTurnFailed(chat);
     const canDrag=referenceable(chat.id);
     const tooltip=[title, agent, project, groupName, location?.machineName, location?.host, location?.cwd ?? environment.cwd, runtimeLabel(chat.cli), state].filter(Boolean).join(" · ");
     return <li key={chat.id} className={"library-item " + (selectedId === chat.id ? "active " : "") + ""}>

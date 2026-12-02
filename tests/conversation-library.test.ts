@@ -20,8 +20,8 @@ const chats = [
   chat("photo", { title: "Photo export", projectId: "studio", status: "running", createdAt: "2026-09-30T12:00:00.000Z" }),
   chat("reading", { title: "Reading list", projectId: "studio", agentId: "reader", cli: "omp", status: "approval" }),
   chat("finished", { title: "Finished checklist", completedAt: "2026-09-29T12:00:00.000Z" }),
-  chat("interrupted", { status: "interrupted" }),
-  chat("failed", { status: "error" }),
+  chat("interrupted", { status: "unconfirmed" }),
+  chat("failed", { status: "idle", lastOutcome: "failed" }),
 ];
 const ids = (groups: ReturnType<typeof buildConversationGroups>) => groups.flatMap((group) => group.chats.map((item) => item.id));
 

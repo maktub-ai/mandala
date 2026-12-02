@@ -60,7 +60,7 @@ export async function getWorkbench({home,store,manager,config,memoryRuntime,proj
   const state=hasBlockingApprovals(approvals)?'approval':chat.status==='running'?'running':chat.status==='approval'?'unknown':null;
   if(state&&!inputs.some(input=>input.state==='running'))addExecution({id:chat.id,kind:'conversation',conversationId:chat.id,taskId:null,projectId:project,agentId,state,title,href,time,accessible:true});
   addApprovals(chat.id,title,project,agentId,time);
-  if(chat.status==='error'||chat.status==='interrupted')pending({kind:'error',id:chat.id,title,href,time,projectId:project,agentId});
+  if(chat.status==='unconfirmed'||chat.status==='idle'&&chat.lastOutcome==='failed')pending({kind:'error',id:chat.id,title,href,time,projectId:project,agentId});
   result.recentConversations.push({id:chat.id,title,href,time,projectId:project,agentId});
  }
  try {

@@ -1,3 +1,4 @@
+import {turnEndedEarly} from '../shared/conversation-state';
 import { createHash } from 'node:crypto';
 import { constants, readFileSync } from 'node:fs';
 import { open, rm } from 'node:fs/promises';
@@ -342,7 +343,7 @@ export function createTelegramWorkspace(home:string,store:Store,manager:SessionM
         const proposals=manager.coordination.proposals(chat.id).filter(p=>p.status==='pending');
         const revision=proposals.length?currentConfigRevision():undefined;
         cards.push(...proposals.filter(p=>p.configRevision===revision).map(p=>proposalCard(chat,p)));
-        if (['error','interrupted'].includes(chat.status)) {
+        if (turnEndedEarly(chat)) {
           const end=store.listEvents(chat.id,0).filter(e=>e.kind==='status').at(-1),runId=(end?.data as EventData|undefined)?.runId;
           const source=runId?invocationEvents(chat.id,runId).find(e=>e.kind==='user')?.data as EventData|undefined:undefined;
           if(end&&end.createdAt>=since&&source?.source?.kind!=='telegram')

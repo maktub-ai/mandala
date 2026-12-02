@@ -1,3 +1,4 @@
+import {lastTurnFailed} from '../shared/conversation-state';
 import type {Task} from '../shared/tasks';
 import type {ConversationProgress} from '../shared/conversation-progress';
 import type {MandalaGoal} from '../shared/mandala-coordination';
@@ -30,7 +31,8 @@ export const collabChatLabels=(t:(zh:string,en:string)=>string):Record<CollabCha
 export function collabChatStatus(row:ConversationProgress,tasks:readonly Task[]):CollabChatStatus{
  if(row.executionStatus==='approval')return 'approval';
  if(row.executionStatus==='running')return 'running';
- if(row.executionStatus==='error')return 'failed';
+ if(row.executionStatus==='unconfirmed')return 'attention';
+ if(lastTurnFailed(row))return 'failed';
  const handoff=row.handoff,direct=!!row.directUserAt&&(!handoff||row.directUserAt>handoff.createdAt);
  if(handoff&&!direct){
   if(handoff.state==='queued')return 'queued';

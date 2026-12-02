@@ -40,7 +40,7 @@ try{
   const status=store.getConversation(chat.id)!.status;statuses.add(status);
   if(text.includes(prefix)&&status==='running'){snapshots.add(text);duringRun=true;}
   if(text.includes(prefix+'_30')&&status==='idle')break;
-  if(status==='error'||status==='interrupted')throw new Error('Real browser turn '+status);
+  const chatNow=store.getConversation(chat.id)!;if(status==='unconfirmed'||chatNow.status==='idle'&&chatNow.lastOutcome!=='completed'&&chatNow.lastOutcome!=null)throw new Error('Real browser turn '+(chatNow.lastOutcome??status));
   if(Date.now()>end)throw new Error('Real browser turn timed out');await page.waitForTimeout(50);
  }
  const text=(await page.locator('.agent-reply .message-content, .agent-reply .run-commentary[data-source=output], .agent-reply .explicit-progress[data-progress-source=output]').allTextContents()).join('\n');

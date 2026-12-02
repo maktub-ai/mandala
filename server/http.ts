@@ -695,7 +695,7 @@ export function createHttpServer({
         }
       }
       const match = path.match(
-        /^\/api\/conversations\/([a-zA-Z0-9_-]+)(?:\/(workspace|environment|workspace-file|local-file|local-files|attachments|model|queue|results|messages|edit|branch|fork|stop|continue|events|history|reference-summary|references|questions|approvals|completion|archive|title|memory|compact|approval-mode|codex-writer-recovery)(?:\/([a-zA-Z0-9_:-]+))?)?$/,
+        /^\/api\/conversations\/([a-zA-Z0-9_-]+)(?:\/(workspace|environment|workspace-file|local-file|local-files|attachments|model|queue|results|messages|edit|branch|fork|stop|continue|receiving|confirm-stopped|events|history|reference-summary|references|questions|approvals|completion|archive|title|memory|compact|approval-mode|codex-writer-recovery)(?:\/([a-zA-Z0-9_:-]+))?)?$/,
       );
       if (match) {
         const [, id, action, approvalId] = match;
@@ -705,7 +705,7 @@ export function createHttpServer({
         if(action==='results'&&method==='GET')return json(res,200,readScope(()=>(url.searchParams.get('view')==='chat'?chatDeliveries:conversationResults)(store,manager.taskService,{userId:store.ownerUserId},id,manager.authorizeConversationRead)));
         if (action === "reference-summary" && method === "GET") return json(res,200,await manager.listReferenceSummary(id,url.searchParams.get("view")==="outputs"));
         const assertSameNativeAssociation = () => {
-          if (conversation.purpose === 'mandala-main' && conversation.cli === 'codex' && conversation.status === 'error' &&
+          if (conversation.purpose === 'mandala-main' && conversation.cli === 'codex' && conversation.status === 'idle' && conversation.lastOutcome === 'failed' &&
               conversation.nativeId && store.getConversation(id)?.nativeId !== conversation.nativeId)
             throw new DomainError('execution_changed', 409, 'Codex session association changed. Review the draft before sending.');
         };
@@ -1024,9 +1024,15 @@ export function createHttpServer({
             if (b.expectedExecutionId !== undefined && b.expectedExecutionId !== null && typeof b.expectedExecutionId !== 'string')
               throw new DomainError('invalid_execution_id',400,'Invalid execution identity');
             if(b.continueQueued!==undefined&&typeof b.continueQueued!=='boolean')throw new DomainError('invalid_stop_options',400,'Invalid stop options');
-            const stopConfirmed=await manager.stop(id,b.expectedExecutionId,b.continueQueued===true,"user");
+            if(b.hold!==undefined&&typeof b.hold!=='boolean')throw new DomainError('invalid_stop_options',400,'Invalid stop options');
+            const stopConfirmed=await manager.stop(id,b.expectedExecutionId,b.continueQueued===true,"user",b.hold===true);
             return json(res,200,{conversation:store.getConversation(id),approvals:manager.getApprovals(id),stopConfirmed});
           }
+          else if (action === "receiving") {
+            if (typeof b.receiving !== "boolean") throw new DomainError("invalid_receiving", 400, "receiving must be a boolean");
+            manager.setReceiving(id, b.receiving);
+          }
+          else if (action === "confirm-stopped") manager.confirmStopped(id);
           else if (action === "questions" && approvalId) await manager.answerQuestions(id,approvalId,b.answers);
           else if (action === "approvals" && approvalId) {
             if (!["approve", "reject", "reject-stop", "approve-session", "approve-rule", "approve-always", "approve-conversation"].includes(b.decision))

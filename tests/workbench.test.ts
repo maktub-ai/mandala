@@ -20,7 +20,7 @@ function setup(){
  const denied=new Set<string>(),approvals=new Map<string,Approval[]>(),dedicated=new Set<string>();
  const manager={listUserInputs:()=>[],taskService:tasks,authorizeConversationRead:(id:string)=>{if(denied.has(id))throw new Error('denied');},getApprovals:(id:string)=>approvals.get(id)??[],isDedicatedConversation:(id:string)=>dedicated.has(id)} as unknown as SessionManager;
  const memoryRuntime=memoryServices(home,store,(_p,id)=>manager.authorizeConversationRead(id)) as MemoryRuntime;
- const chat=(id:string,status:Conversation['status']='running',projectId='p',agentId='a')=>{const c:Conversation={id,projectId,agentId,title:'Chat '+id,cli:'codex',model:null,nativeId:null,turnId:null,status,createdAt:'2026-10-09T00:00:00Z'};store.database.prepare("INSERT INTO conversations(id,data) VALUES (?,?)").run(c.id,JSON.stringify(c));return c;};
+ const chat=(id:string,state:Conversation['status']|'failed'='running',projectId='p',agentId='a')=>{const status=state==='failed'?'idle':state;const c:Conversation={id,projectId,agentId,title:'Chat '+id,cli:'codex',model:null,nativeId:null,turnId:null,status,...(state==='failed'?{lastOutcome:'failed' as const}:{}),createdAt:'2026-10-09T00:00:00Z'};store.database.prepare("INSERT INTO conversations(id,data) VALUES (?,?)").run(c.id,JSON.stringify(c));return c;};
  const run=(id:string,state='running',projectId:string|null='p')=>{chat(id,'running',projectId??'');dedicated.add(id);const t=tasks.createTask(p,{goal:'Task '+id,projectId,assigneeAgentId:'a'},'create-'+id),prepared=tasks.prepareStart(p,t.id,1,'start-'+id),r=store.transaction(()=>prepared.commit({executionConversationId:id,mode:'dedicated',destinationConversationId:null}));store.database.prepare('UPDATE task_runs SET state=? WHERE id=?').run(state,r.id);return {t,r};};
  return {home,store,config,manager,memoryRuntime,chat,run,denied,approvals,tasks,snapshot:()=>getWorkbench({home,store,config,manager,memoryRuntime})};
 }
@@ -55,7 +55,7 @@ test.each(['cancelled','completed'])('terminal %s task retains genuinely live or
  expect(x.pending).toEqual([]);
 });
 test('filters project scope across executions pending and recent objects including unassigned Agent',async()=>{
- const s=setup();s.chat('outside','running','other');s.chat('inside','error','p','');s.run('outside-run','running','other');
+ const s=setup();s.chat('outside','running','other');s.chat('inside','failed','p','');s.run('outside-run','running','other');
  const x=await getWorkbench({...s,projectId:'p'});expect(x.agents.flatMap(a=>a.executions).map(e=>e.id)).toEqual([]);expect(x.agents.find(a=>a.id===null)).toBeDefined();expect(x.pending.map(i=>i.id)).toEqual(['inside']);expect(x.recentConversations.map(i=>i.id)).toEqual(['inside']);
 });
 test('deduplicates approvals and distinguishes input review and actual failure from queued execution',async()=>{
@@ -92,7 +92,7 @@ test('ordinary restored inputs retain unknown execution controls after recovery'
  try{
   const input=manager.enqueueUserInput(chat.id,'unproven input','recover-input');s.store.database.prepare("UPDATE task_user_inputs SET state='running' WHERE id=?").run(input.id);
   await manager.close();s.store.updateConversation(chat.id,{status:'idle'});manager=createSessionManager(s.store,async()=>s.config,undefined,undefined,s.home);await manager.reconcileRuns('local');
-  expect(manager.listUserInputs(chat.id)[0].state).toBe('unknown');expect(s.store.getConversation(chat.id)?.status).toBe('interrupted');
+  expect(manager.listUserInputs(chat.id)[0].state).toBe('unknown');expect(s.store.getConversation(chat.id)?.status).toBe('unconfirmed');
   const x=await getWorkbench({...s,manager});expect(x.agents.find(a=>a.id==='a')?.counts).toEqual({running:0,approval:0,queued:0,unknown:1});expect(x.agents.flatMap(a=>a.executions)).toEqual([expect.objectContaining({conversationId:'recovered',state:'unknown',href:'/?conversation=recovered&project=p'})]);
  }finally{await manager.close();}
 });
@@ -126,7 +126,7 @@ test('existing-conversation Run retains a distinct queued ordinary follow-up wit
 });
 
 test('Agent browsing keeps scope choices and filters before limiting recent conversations',async()=>{
- const s=setup();s.config.agents.push({...s.config.agents[0],id:'b',name:'Other'});s.chat('old-a','error','p','old');
+ const s=setup();s.config.agents.push({...s.config.agents[0],id:'b',name:'Other'});s.chat('old-a','failed','p','old');
  for(let n=0;n<7;n++)s.chat('new-b-'+n,'idle','p','b');
  const snapshot=await getWorkbench({...s,projectId:'p',agentId:'old'});
  expect(snapshot.recentConversations.map(c=>c.id)).toEqual(['old-a']);expect(snapshot.pending.map(c=>c.id)).toEqual(['old-a']);

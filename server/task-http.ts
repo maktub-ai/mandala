@@ -62,7 +62,7 @@ export function createTaskHttp(home:string,manager:SessionManager,store:Store,dr
   } else if(req.method==='GET'&&parts.length===1){
    const task=readableTask(tasks.getTask(p,id)),runs=tasks.listRuns(p,id),contexts=runs.map(r=>tasks.getContextSnapshot(p,r.id)).filter(Boolean);
    const readableAssociatedChats=task.conversationIds.flatMap(conversationId=>{
-    try {const chat=store.getConversation(conversationId);if(!chat)return [];manager.authorizeConversationRead(conversationId);const executionId=manager.executionId(conversationId);return [{id:chat.id,title:chat.title,agentId:chat.agentId,projectId:chat.projectId,cli:chat.cli,status:chat.status,updatedAt:chat.updatedAt,...executionId?{executionId}:{}}];}
+    try {const chat=store.getConversation(conversationId);if(!chat)return [];manager.authorizeConversationRead(conversationId);const executionId=manager.executionId(conversationId);return [{id:chat.id,title:chat.title,agentId:chat.agentId,projectId:chat.projectId,cli:chat.cli,status:chat.status,lastOutcome:chat.lastOutcome??null,updatedAt:chat.updatedAt,...executionId?{executionId}:{}}];}
     catch(error){if(error instanceof DomainError&&[403,404].includes(error.status))return [];throw error;}
    });
    result={task,runs,contexts,readableAssociatedChats,receipts:tasks.listReceipts(p,id),executions:task.executions,planVersions:tasks.planVersions(p,id)};

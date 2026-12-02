@@ -33,7 +33,7 @@ it('preserves the existing writer association and queued history until the user 
  store.updateConversation(chat.id,{nativeId:held});
  store.appendEvent(chat.id,'user',{text:'Remember the project name Larch.'});
  manager.enqueueUserInput(chat.id,'What is the project name?','one-request');
- await vi.waitFor(()=>expect(store.getConversation(chat.id)?.status).toBe('error'));
+ await vi.waitFor(()=>expect(store.getConversation(chat.id)?.lastOutcome).toBe('failed'));
  expect(resume).toHaveBeenCalledTimes(1);
  expect(entries[0].turn).toBe(0);
  expect(store.getConversation(chat.id)?.nativeId).toBe(held);
@@ -264,7 +264,7 @@ it('rejects a known too-small target before submission, keeps the request, and h
  await expect(manager.continue(chat.id,body,[],[],'retry-request')).rejects.toMatchObject({code:'handoff_input_too_large'});
  expect(manager.listUserInputs(chat.id).find(i=>i.commandKey==='retry-request')?.waitingReason).toBe('context-window');
  expect(entries.at(-1)!.turn).toBe(0);
- expect(store.getConversation(chat.id)).toMatchObject({status:'error',nativeId:null,continuityPending:true});
+ expect(store.getConversation(chat.id)).toMatchObject({status:'idle',lastOutcome:'failed',nativeId:null,continuityPending:true});
  const input=manager.listUserInputs(chat.id).find(i=>i.commandKey==='retry-request')!;
  expect(input).toMatchObject({text:body,state:'queued'});
  window=64000;await manager.sendQueuedInput(chat.id,input.id);
@@ -286,7 +286,7 @@ it.each([{codexErrorInfo:'contextWindowExceeded',message:'Context window exceede
  await manager.send(chat.id,'Original goal');finish();await manager.compactMandalaContext(chat.id);
  await manager.send(chat.id,'New input');
  const e=entries.at(-1)!;e.options.onEvent({method:'turn/completed',params:{threadId:e.native,turn:{id:'turn-'+e.turn,status:'failed',error:nativeError}}});
- expect(store.getConversation(chat.id)).toMatchObject({status:'error',continuityPending:true});
+ expect(store.getConversation(chat.id)).toMatchObject({status:'idle',lastOutcome:'failed',continuityPending:true});
  await manager.continue(chat.id,'Shorter request');
  expect(entries.at(-1)!.text).toContain('conversations history '+chat.id);
  expect(entries.at(-1)!.text.endsWith('Shorter request')).toBe(true);

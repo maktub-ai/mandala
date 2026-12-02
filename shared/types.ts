@@ -1,3 +1,4 @@
+import type { ConversationOccupancy, TurnOutcome } from './conversation-state';
 import type { ResponseStyle } from "./response-style";
 import { skillIdentity, skillResources, type SkillResource } from "./skills";
 import type { AgentEffort, ChatDefaults, ReasoningEffort } from "./chat-input";
@@ -111,12 +112,7 @@ export type LegacyConfig = {
     models: { codex?: string };
   })[];
 };
-export type ConversationStatus =
-  | "idle"
-  | "running"
-  | "approval"
-  | "interrupted"
-  | "error";
+export type ConversationStatus = ConversationOccupancy;
 export type Conversation = {
   origin?: "chat" | "task";
   purpose?: "mandala-main" | "mandala-background";
@@ -141,6 +137,10 @@ export type Conversation = {
   nativeId: string | null;
   turnId: string | null;
   status: ConversationStatus;
+  /** How the most recent turn ended. Never blocks new input. */
+  lastOutcome?: TurnOutcome | null;
+  /** The user asked this Chat to stop receiving queued work until they resume it. */
+  held?: boolean;
   createdAt: string;
   updatedAt?: string;
   completedAt?: string | null;

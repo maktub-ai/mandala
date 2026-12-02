@@ -32,7 +32,7 @@ test('current execution progress overrides its latest run and task acceptance st
 });
 test.each(['failed','unknown','interrupted'] as const)('a superseded %s execution stays visible without moving a successful retry out of review',state=>{
  const old={...execution('old',state),supersededByExecutionId:'retry'},retry=execution('retry','succeeded'),goal={...task([old,retry]),state:'review' as const};
- const rows=[row('old',{state:'attention',executionStatus:'error'}),row('retry')];
+ const rows=[row('old',{state:'attention',executionStatus:'idle',lastOutcome:'failed'}),row('retry')];
  expect(executionChatsFor(goal.id,[goal],rows).map(item=>item.id)).toEqual(['old','retry']);
  expect(taskHasAttention(goal,[goal],rows)).toBe(false);
  expect(taskLaneState(goal,[goal],rows)).toBe('review');

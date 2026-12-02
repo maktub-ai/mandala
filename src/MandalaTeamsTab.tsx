@@ -1,3 +1,4 @@
+import { lastTurnFailed } from '../shared/conversation-state';
 import {useState,type ReactNode} from 'react';
 import type {Config,Agent,Project} from '../shared/types';
 import type {Task} from '../shared/tasks';
@@ -25,10 +26,10 @@ type Drag=(kind:ComposerReferenceItem['kind'],id:string)=>object;
 /** What one Agent is doing right now, from its chats' raw execution status (never inferred from closed markers). */
 export function agentActivity(agentId:string,rows:readonly ConversationProgress[],now=Date.now()):AgentActivity{
  const chats=rows.filter(row=>row.agentId===agentId),running=runningConversationCount(chats);
- const approvals=chats.filter(row=>row.executionStatus==='approval').length,failed=chats.filter(row=>row.executionStatus==='error').length,unknown=chats.filter(row=>row.executionStatus==null).length;
+ const approvals=chats.filter(row=>row.executionStatus==='approval').length,failed=chats.filter(lastTurnFailed).length,unknown=chats.filter(row=>row.executionStatus==null).length;
  const lastActiveAt=chats.map(row=>row.activityAt).filter(Boolean).sort().at(-1)??null,recentSince=now-recentWindowMs;
  const working=running>0||approvals>0,recent=working||(!!lastActiveAt&&Date.parse(lastActiveAt)>=recentSince);
- const visible=chats.filter(row=>row.executionStatus==='running'||row.executionStatus==='approval'||row.executionStatus==='error'||row.active||Date.parse(row.activityAt)>=recentSince).sort((a,b)=>b.activityAt.localeCompare(a.activityAt));
+ const visible=chats.filter(row=>row.executionStatus==='running'||row.executionStatus==='approval'||lastTurnFailed(row)||row.active||Date.parse(row.activityAt)>=recentSince).sort((a,b)=>b.activityAt.localeCompare(a.activityAt));
  return {running,approvals,failed,unknown,chats:visible,lastActiveAt,working,recent,rank:running?0:approvals?1:failed?2:recent?3:4};
 }
 export function matchesAgentFilter(activity:AgentActivity,filter:AgentFilter){return filter==='all'||(filter==='working'?activity.working:activity.recent);}

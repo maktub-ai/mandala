@@ -94,10 +94,10 @@ test('projects only readable associated Chats with explicit Chat Agent and no un
  const authorize=manager.authorizeConversationRead.bind(manager);
  vi.spyOn(manager,'authorizeConversationRead').mockImplementation(id=>{if(id===denied.id)throw new DomainError('forbidden',403,'Revoked source');authorize(id);});
  const detail=await(await request('/api/v2/tasks/'+task.id)).json();
- expect(detail.readableAssociatedChats).toEqual([{id:readable.id,title:'Readable target',agentId:readable.agentId,projectId:readable.projectId,cli:readable.cli,status:readable.status,updatedAt:store.getConversation(readable.id)!.updatedAt}]);
+ expect(detail.readableAssociatedChats).toEqual([{id:readable.id,title:'Readable target',agentId:readable.agentId,projectId:readable.projectId,cli:readable.cli,status:readable.status,lastOutcome:null,updatedAt:store.getConversation(readable.id)!.updatedAt}]);
  expect(detail.task.conversationIds).toEqual([readable.id]);expect(detail.executions.map((e:any)=>e.conversationId)).toEqual([readable.id]);
  expect(JSON.stringify(detail.readableAssociatedChats)).not.toContain(unrelated.id);
- expect(Object.keys(detail.readableAssociatedChats[0]).sort()).toEqual(['agentId','cli','id','projectId','status','title','updatedAt']);
+ expect(Object.keys(detail.readableAssociatedChats[0]).sort()).toEqual(['agentId','cli','id','lastOutcome','projectId','status','title','updatedAt']);
  expect(await(await request('/api/v2/tasks?conversationId='+denied.id)).json()).toEqual([]);
  const edited=await(await request('/api/v2/tasks/'+task.id,'PATCH',{expectedRevision:task.revision,goal:'Updated readable task'},{'Idempotency-Key':'safe-metadata-edit'})).json();expect(edited.conversationIds).toEqual([readable.id]);expect(edited.executions.map((e:any)=>e.conversationId)).toEqual([readable.id]);
 });

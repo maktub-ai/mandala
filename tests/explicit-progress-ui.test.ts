@@ -67,7 +67,7 @@ it('selects the newest report by received event rather than an earlier tool anch
 });
 
 it('does not count failed parents with live children or legacy display state as running; approval remains separate',()=>{
- const rows=[{...chat('失败且子任务运行',null),executionStatus:'error' as const,live:true,reopenState:'attention' as const},{...chat('等待审批',null),executionStatus:'approval' as const},{...chat('历史字段',null),executionStatus:undefined}];
+ const rows=[{...chat('失败且子任务运行',null),executionStatus:'idle' as const,lastOutcome:'failed' as const,live:true,reopenState:'attention' as const},{...chat('等待审批',null),executionStatus:'approval' as const},{...chat('历史字段',null),executionStatus:undefined}];
  const html=renderChineseMarkup(React.createElement(TaskConversationProgress,{rows}));
  expect(html).not.toContain('个运行对话');expect(html).toContain('执行失败');expect(html).toContain('等待审批');expect(html).toContain('执行状态未知');
 });

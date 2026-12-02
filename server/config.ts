@@ -195,7 +195,7 @@ export function validateConfig(value: unknown): asserts value is Config {
     if (!settings || Object.keys(settings).some(key => !["agentId", "soul", "maxParallel", "showExecutionDetails"].includes(key)) ||
         managed.length !== 1 || managed[0].id !== settings.agentId ||
         typeof settings.soul !== "string" || settings.soul.length > 30000 ||
-        !Number.isSafeInteger(settings.maxParallel) || settings.maxParallel < 1 ||
+        !Number.isSafeInteger(settings.maxParallel) || settings.maxParallel < 1 || settings.maxParallel > 20 ||
         (settings.showExecutionDetails !== undefined && typeof settings.showExecutionDetails !== "boolean")) invalid();
   } else if (managed.length) invalid();
   const agentIds = new Set(c.agents.map((a) => a.id));
@@ -286,7 +286,7 @@ export function validateConfig(value: unknown): asserts value is Config {
   }
   for (const a of c.agents)
     if (
-      (a.maxParallel !== undefined && (!Number.isSafeInteger(a.maxParallel) || a.maxParallel < 1)) ||
+      (a.maxParallel !== undefined && (!Number.isSafeInteger(a.maxParallel) || a.maxParallel < 1 || a.maxParallel > 20)) ||
       (a.responseStyle !== undefined && !responseStyles.includes(a.responseStyle)) ||
       typeof a.instructions !== "string" ||
       (a.routingRemit !== undefined && (typeof a.routingRemit !== "string" || a.routingRemit.length > 200 || /[\p{Cc}\p{Zl}\p{Zp}]/u.test(a.routingRemit))) ||

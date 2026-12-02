@@ -36,13 +36,13 @@ test('shutdown marks a submitted Run unknown without inventing terminal success 
  const f=setup(),p={userId:'local'};await f.manager.reconcileRuns('local');await vi.waitFor(()=>expect(f.starts).toEqual(['fixed input']));
  await f.manager.close();expect(f.tasks.getRun(p,f.run.id).state).toBe('unknown');
  expect(f.tasks.listReceipts(p,f.task.id)).toEqual([]);
- await f.restart().reconcileRuns('local');expect(f.starts).toEqual(['fixed input']);expect(f.store.getConversation(f.c.id)?.status).toBe('interrupted');
+ await f.restart().reconcileRuns('local');expect(f.starts).toEqual(['fixed input']);expect(f.store.getConversation(f.c.id)?.status).toBe('unconfirmed');
 });
 test('shutdown preserves submitted queued input uncertainty and does not send the following input on restart',async()=>{
  const f=setup(),one=f.manager.enqueueUserInput(f.c.id,'first input','first'),two=f.manager.enqueueUserInput(f.c.id,'next input','next');
  await vi.waitFor(()=>expect(f.starts).toEqual(['first input']));await f.manager.close();
  expect(f.manager.listUserInputs(f.c.id)).toMatchObject([{id:one.id,state:'unknown'},{id:two.id,state:'queued'}]);
- await f.restart().reconcileRuns('local');expect(f.starts).toEqual(['first input']);expect(f.store.getConversation(f.c.id)?.status).toBe('interrupted');
+ await f.restart().reconcileRuns('local');expect(f.starts).toEqual(['first input']);expect(f.store.getConversation(f.c.id)?.status).toBe('unconfirmed');
 });
 test('native disconnect leaves a submitted Run unknown with its reason instead of a fabricated failed receipt',async()=>{
  const f=setup(),p={userId:'local'};await f.manager.reconcileRuns('local');await vi.waitFor(()=>expect(f.starts).toEqual(['fixed input']));
@@ -53,7 +53,7 @@ test('native disconnect leaves a submitted Run unknown with its reason instead o
 test('native disconnect does not mark a submitted queued input completed or wake the next input',async()=>{
  const f=setup(),one=f.manager.enqueueUserInput(f.c.id,'first input','first'),two=f.manager.enqueueUserInput(f.c.id,'next input','next');
  await vi.waitFor(()=>expect(f.starts).toEqual(['first input']));f.exit('CLI exited (3)');
- expect(f.manager.listUserInputs(f.c.id)).toMatchObject([{id:one.id,state:'unknown'},{id:two.id,state:'queued'}]);expect(f.starts).toEqual(['first input']);expect(f.store.getConversation(f.c.id)?.status).toBe('interrupted');
+ expect(f.manager.listUserInputs(f.c.id)).toMatchObject([{id:one.id,state:'unknown'},{id:two.id,state:'queued'}]);expect(f.starts).toEqual(['first input']);expect(f.store.getConversation(f.c.id)?.status).toBe('unconfirmed');
 });
 test('lost start response becomes unknown and is never resent',async()=>{const f=setup();f.store.database.prepare("UPDATE task_runs SET state='starting' WHERE id=?").run(f.run.id);const m=f.restart();await m.reconcileRuns('local');await m.reconcileRuns('local');expect(f.tasks.getRun({userId:'local'},f.run.id).state).toBe('unknown');expect(f.starts).toEqual([]);});
 test('exact native terminal only repairs one receipt and missing delivery stays waiting',async()=>{const f=setup();f.tasks.bindRunIdentity({runId:f.run.id,hostId:'local',nativeSessionId:'session',nativeTurnId:'old-turn'});f.setOutcome('succeeded');const m=f.restart();await m.reconcileRuns('local');await m.reconcileRuns('local');expect(f.tasks.listReceipts({userId:'local'},f.task.id)).toHaveLength(1);expect(f.tasks.getTask({userId:'local'},f.task.id)).toMatchObject({state:'waiting',waitingReason:'delivery_missing'});expect(f.starts).toEqual([]);});
@@ -61,7 +61,7 @@ test('old claimed input without exact invocation is uncertain and never automati
 test('restart approval is unknown; old approval cannot authorize a new explicit attempt',async()=>{
  const f=setup();f.tasks.bindRunIdentity({runId:f.run.id,hostId:'local',nativeSessionId:'session',nativeTurnId:'old-turn'});f.store.database.prepare("UPDATE task_runs SET state='approval' WHERE id=?").run(f.run.id);f.store.updateConversation(f.c.id,{status:'approval',nativeId:'session',turnId:'old-turn'});
  const m=f.restart();await m.reconcileRuns('local');expect(m.getApprovals(f.c.id)).toEqual([]);await expect(m.approve(f.c.id,'old-approval','approve')).rejects.toThrow();
- const waiting=f.tasks.getTask({userId:'local'},f.task.id);const newer=await m.retryTask(waiting.id,waiting.revision,'explicit-new-attempt');expect(newer.id).not.toBe(f.run.id);expect(newer.attempt).toBe(2);await vi.waitFor(()=>expect(f.starts).toEqual(['goal']));expect(newer.routing?.executionConversationId).not.toBe(f.c.id);expect(f.store.getConversation(f.c.id)).toMatchObject({status:'interrupted',nativeId:'session',turnId:'old-turn'});expect(m.getApprovals(newer.routing!.executionConversationId)).toEqual([]);await expect(m.approve(newer.routing!.executionConversationId,'old-approval','approve')).rejects.toThrow();await expect(m.approve(f.c.id,'old-approval','approve')).rejects.toThrow();
+ const waiting=f.tasks.getTask({userId:'local'},f.task.id);const newer=await m.retryTask(waiting.id,waiting.revision,'explicit-new-attempt');expect(newer.id).not.toBe(f.run.id);expect(newer.attempt).toBe(2);await vi.waitFor(()=>expect(f.starts).toEqual(['goal']));expect(newer.routing?.executionConversationId).not.toBe(f.c.id);expect(f.store.getConversation(f.c.id)).toMatchObject({status:'unconfirmed',nativeId:'session',turnId:'old-turn'});expect(m.getApprovals(newer.routing!.executionConversationId)).toEqual([]);await expect(m.approve(newer.routing!.executionConversationId,'old-approval','approve')).rejects.toThrow();await expect(m.approve(f.c.id,'old-approval','approve')).rejects.toThrow();
 });
 test('queued input association uses server invocation, never conversation latest turn',async()=>{
  const f=setup();const input=f.manager.enqueueUserInput(f.c.id,'first input','exact-input');
@@ -72,7 +72,7 @@ test('queued input association uses server invocation, never conversation latest
 });
 test('uncertain input dismissal preserves native occupancy and following queued input order',async()=>{
  const f=setup();const one=f.manager.enqueueUserInput(f.c.id,'uncertain','one'),two=f.manager.enqueueUserInput(f.c.id,'second','two');f.store.database.prepare("UPDATE task_user_inputs SET state='running' WHERE id=?").run(one.id);f.store.updateConversation(f.c.id,{status:'running'});
- const m=f.restart();await m.reconcileRuns('local');expect(f.starts).toEqual([]);m.resolveUnknownInput(one.id,'dismiss','dismiss-one');await new Promise(r=>setImmediate(r));expect(f.starts).toEqual([]);expect(m.listUserInputs(f.c.id)).toMatchObject([{id:one.id,state:'cancelled'},{id:two.id,state:'queued'}]);expect(f.store.getConversation(f.c.id)?.status).toBe('interrupted');
+ const m=f.restart();await m.reconcileRuns('local');expect(f.starts).toEqual([]);m.resolveUnknownInput(one.id,'dismiss','dismiss-one');await new Promise(r=>setImmediate(r));expect(f.starts).toEqual([]);expect(m.listUserInputs(f.c.id)).toMatchObject([{id:one.id,state:'cancelled'},{id:two.id,state:'queued'}]);expect(f.store.getConversation(f.c.id)?.status).toBe('unconfirmed');
 });
 test('actual subprocess crash after native send with no response never repeats the action',async()=>{
  const home=mkdtempSync(join(tmpdir(),'mana-crash-start-')),config=fixtureConfig(home);
@@ -112,15 +112,15 @@ test.each([false,true])('restart reconstructs same-task origin continuation only
 test('an old terminal Run cannot release a newer uncorrelated interrupted invocation',async()=>{
  const f=setup();const identity={runId:f.run.id,hostId:'local',nativeSessionId:'session',nativeTurnId:'old-turn'};f.tasks.bindRunIdentity(identity);f.tasks.applyRunEvent({...identity,eventKey:'old',outcome:'succeeded',summary:'old result',artifactVersions:[]});
  f.store.appendEvent(f.c.id,'metadata',{execution:'started',runId:'new-ordinary-invocation'});f.store.updateConversation(f.c.id,{status:'running',nativeId:'session',turnId:'old-turn'});f.manager.enqueueUserInput(f.c.id,'wait for uncertain native','fresh');
- await f.restart().reconcileRuns('local');expect(f.starts).toEqual([]);expect(f.store.getConversation(f.c.id)?.status).toBe('interrupted');
+ await f.restart().reconcileRuns('local');expect(f.starts).toEqual([]);expect(f.store.getConversation(f.c.id)?.status).toBe('unconfirmed');
 });
 test('OMP local generation identity is unsupported and stays unknown without a native call',async()=>{const f=setup('omp');f.tasks.bindRunIdentity({runId:f.run.id,hostId:'local',nativeSessionId:'omp-session',nativeTurnId:'local-generation-turn'});f.setOutcome('succeeded');const result=await f.restart().reconcileRuns('local');expect(result.unknown).toBe(1);expect(f.tasks.getRun({userId:'local'},f.run.id).state).toBe('unknown');expect(f.starts).toEqual([]);expect(f.ompFactory).not.toHaveBeenCalled();});
 test('F2 retry of old failed Task preserves newer unrelated invocation occupancy',async()=>{
  const f=setup(),p={userId:'local'},identity={runId:f.run.id,hostId:'local',nativeSessionId:'session',nativeTurnId:'old-turn'};f.tasks.bindRunIdentity(identity);f.tasks.applyRunEvent({...identity,eventKey:'terminal:old',outcome:'failed',summary:'failed old task',artifactVersions:[]});f.store.appendEvent(f.c.id,'metadata',{execution:'started',runId:'newer-native'});f.store.updateConversation(f.c.id,{status:'running',nativeId:'session',turnId:'newer-turn'});const m=f.restart();await m.reconcileRuns('local');const current=f.tasks.getTask(p,f.task.id),retry=await m.retryTask(current.id,current.revision,'retry-old');
- expect(f.store.getConversation(f.c.id)).toMatchObject({status:'interrupted',nativeId:'session',turnId:'newer-turn'});expect(retry.routing?.executionConversationId).not.toBe(f.c.id);await vi.waitFor(()=>expect(f.starts).toHaveLength(1));expect(f.store.getConversation(f.c.id)?.turnId).toBe('newer-turn');expect(f.nativeCalls).toEqual([{method:'startThread',id:'fresh-session'}]);expect(f.store.getConversation(retry.routing!.executionConversationId)?.nativeId).toBe('fresh-session');
+ expect(f.store.getConversation(f.c.id)).toMatchObject({status:'unconfirmed',nativeId:'session',turnId:'newer-turn'});expect(retry.routing?.executionConversationId).not.toBe(f.c.id);await vi.waitFor(()=>expect(f.starts).toHaveLength(1));expect(f.store.getConversation(f.c.id)?.turnId).toBe('newer-turn');expect(f.nativeCalls).toEqual([{method:'startThread',id:'fresh-session'}]);expect(f.store.getConversation(retry.routing!.executionConversationId)?.nativeId).toBe('fresh-session');
 });
 test.each(['dismiss','retry'] as const)('F2 unknown input %s cannot release newer unrelated native occupancy',async(action)=>{
- const f=setup();f.store.updateConversation(f.c.id,{status:'running',nativeId:'session',turnId:'newer-turn'});const input=f.manager.enqueueUserInput(f.c.id,'old uncertain input','old-input');f.store.database.prepare("UPDATE task_user_inputs SET state='unknown' WHERE id=?").run(input.id);f.manager.enqueueUserInput(f.c.id,'waiting new input','new-input');f.store.appendEvent(f.c.id,'metadata',{execution:'started',runId:'newer-unrelated'});const m=f.restart();await m.reconcileRuns('local');m.resolveUnknownInput(input.id,action,'resolve-old');await new Promise(r=>setImmediate(r));expect(f.starts).toEqual([]);expect(f.store.getConversation(f.c.id)).toMatchObject({status:'interrupted',nativeId:'session',turnId:'newer-turn'});
+ const f=setup();f.store.updateConversation(f.c.id,{status:'running',nativeId:'session',turnId:'newer-turn'});const input=f.manager.enqueueUserInput(f.c.id,'old uncertain input','old-input');f.store.database.prepare("UPDATE task_user_inputs SET state='unknown' WHERE id=?").run(input.id);f.manager.enqueueUserInput(f.c.id,'waiting new input','new-input');f.store.appendEvent(f.c.id,'metadata',{execution:'started',runId:'newer-unrelated'});const m=f.restart();await m.reconcileRuns('local');m.resolveUnknownInput(input.id,action,'resolve-old');await new Promise(r=>setImmediate(r));expect(f.starts).toEqual([]);expect(f.store.getConversation(f.c.id)).toMatchObject({status:'unconfirmed',nativeId:'session',turnId:'newer-turn'});
 });
 function failedExecution(f:ReturnType<typeof setup>){
  const p={userId:'local'},continuation={taskId:f.task.id,conversationId:f.c.id,epoch:0,policy:'resume' as const};f.store.database.prepare('UPDATE work_tasks SET future_auto_resume=1,origin_conversation_id=? WHERE id=?').run(f.c.id,f.task.id);
@@ -142,7 +142,7 @@ test('F2 matching latest proven native terminal may reuse the original session s
  const f=setup(),p={userId:'local'},identity={runId:f.run.id,hostId:'local',nativeSessionId:'session',nativeTurnId:'old-turn'};f.tasks.bindRunIdentity(identity);f.tasks.applyRunEvent({...identity,eventKey:'terminal:old',outcome:'failed',summary:'failed',artifactVersions:[]});f.store.appendEvent(f.c.id,'metadata',{execution:'started',runId:f.run.id});f.store.updateConversation(f.c.id,{status:'running',nativeId:'session',turnId:'old-turn'});const m=f.restart(),task=f.tasks.getTask(p,f.task.id),retry=await m.retryTask(task.id,task.revision,'same-session-retry');expect(retry.routing?.executionConversationId).toBe(f.c.id);await vi.waitFor(()=>expect(f.starts).toEqual(['goal']));expect(f.nativeCalls.some(call=>call.method==='startThread')).toBe(false);expect(f.nativeCalls.some(call=>call.method==='resumeThread'&&call.id==='session')).toBe(true);expect(f.tasks.getRun(p,retry.id)).toMatchObject({nativeSessionId:'session',nativeTurnId:'new-turn'});
 });
 test('F2 dismissing a claimed input without persisted conversation status still preserves unknown occupancy',async()=>{
- const f=setup(),input=f.manager.enqueueUserInput(f.c.id,'claimed before crash','claim-only');f.store.database.prepare("UPDATE task_user_inputs SET state='running' WHERE id=?").run(input.id);const m=f.restart();await m.reconcileRuns('local');m.resolveUnknownInput(input.id,'dismiss','dismiss-claim-only');await new Promise(r=>setImmediate(r));expect(f.starts).toEqual([]);expect(f.store.getConversation(f.c.id)?.status).toBe('interrupted');
+ const f=setup(),input=f.manager.enqueueUserInput(f.c.id,'claimed before crash','claim-only');f.store.database.prepare("UPDATE task_user_inputs SET state='running' WHERE id=?").run(input.id);const m=f.restart();await m.reconcileRuns('local');m.resolveUnknownInput(input.id,'dismiss','dismiss-claim-only');await new Promise(r=>setImmediate(r));expect(f.starts).toEqual([]);expect(f.store.getConversation(f.c.id)?.status).toBe('unconfirmed');
 });
 
 test.each(['dismiss','retry'] as const)('F2 older terminal proof cannot release a newer claim after %s or later Task retry',async(action)=>{
@@ -154,11 +154,11 @@ test.each(['dismiss','retry'] as const)('F2 older terminal proof cannot release 
  m.resolveUnknownInput(b.id,action,'resolve-B');await new Promise(r=>setImmediate(r));
  expect(f.starts).toEqual([]);expect(f.nativeCalls).toEqual([]);expect(canReleaseNativeOccupancy(f.store,f.c.id)).toBe(false);
  expect(()=>m.resolveUnknownInput(b.id,action,'resolve-B')).toThrow('input_not_unknown');expect(canReleaseNativeOccupancy(f.store,f.c.id)).toBe(false);
- expect(m.listUserInputs(f.c.id).find(i=>i.id===c.id)?.state).toBe('queued');expect(f.store.getConversation(f.c.id)?.status).toBe('interrupted');
+ expect(m.listUserInputs(f.c.id).find(i=>i.id===c.id)?.state).toBe('queued');expect(f.store.getConversation(f.c.id)?.status).toBe('unconfirmed');
  m=f.restart();await m.reconcileRuns('local');const task=f.tasks.getTask(p,f.task.id),retry=await m.retryTask(task.id,task.revision,'retry-A-after-dismiss');
  expect(retry.routing?.executionConversationId).not.toBe(f.c.id);expect((await m.retryTask(task.id,task.revision,'retry-A-after-dismiss')).id).toBe(retry.id);await vi.waitFor(()=>expect(f.starts).toEqual(['goal']));
  expect(f.nativeCalls).toEqual([{method:'startThread',id:'fresh-session'}]);expect(canReleaseNativeOccupancy(f.store,f.c.id)).toBe(false);
- expect(f.store.getConversation(f.c.id)).toMatchObject({status:'interrupted',nativeId:'session',turnId:'old-turn'});
+ expect(f.store.getConversation(f.c.id)).toMatchObject({status:'unconfirmed',nativeId:'session',turnId:'old-turn'});
 });
 test.each(['dismiss','retry'] as const)('F2 internal %s retains a claimed occupancy even before startup recovery',async(action)=>{
  const f=setup(),identity={runId:f.run.id,hostId:'local',nativeSessionId:'session',nativeTurnId:'old-turn'};

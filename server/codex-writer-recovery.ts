@@ -31,7 +31,7 @@ export function createCodexWriterRecovery(options: {
     return typeof row?.record === 'string' ? JSON.parse(row.record) as CodexWriterRecovery : undefined;
   };
   const conflict = (c: Conversation) => {
-    if (c.status !== 'error') return;
+    if (c.status !== 'idle' || c.lastOutcome !== 'failed') return;
     const event = recentError.get(c.id, mandalaContextBoundary(store, c.id));
     if (!event) return;
     const data = JSON.parse(event.data as string);

@@ -57,7 +57,7 @@ test('remote execution preserves the original host, uses remote business paths, 
   expect(store.getConversation(chat.id)?.nativeId).toBe('remote-native');
   await manager.stop(chat.id);
   expect(native.interrupt).toHaveBeenCalledWith('remote-native','remote-turn');
-  expect(store.getConversation(chat.id)?.status).toBe('interrupted');
+  expect(store.getConversation(chat.id)).toMatchObject({status:'idle',lastOutcome:'stopped'});
   expect(store.listEvents(chat.id,0).some(event=>(event.data as any).code==='remote_stop_unconfirmed')).toBe(false);
   expect(localFactory).not.toHaveBeenCalled();
 });

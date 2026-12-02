@@ -11,8 +11,9 @@ let home:string,store:Store,manager:SessionManager;
 const now='2026-10-22T09:00:00.000Z',old='2026-10-21T21:00:00.000Z';
 beforeEach(()=>{home=mkdtempSync(join(tmpdir(),'mana-progress-'));store=openStore(home);const config:Config={version:2,projects:[],agents:[]};manager=createSessionManager(store,async()=>config);});
 afterEach(async()=>{await manager.close();store.close();rmSync(home,{recursive:true,force:true});});
-function chat(title:string,status:Conversation['status']='idle',agentId=''){
- const c=store.createConversation({projectId:'',agentId,cli:'codex',model:null});store.renameConversation(c.id,title);store.appendEvent(c.id,'user',{text:title},old);store.updateConversation(c.id,{status});store.database.prepare("UPDATE conversations SET updated_at=?,data=json_set(data,'$.createdAt',?) WHERE id=?").run(old,old,c.id);return c;
+function chat(title:string,state:Conversation['status']|'failed'|'stopped'='idle',agentId=''){
+ const status=state==='failed'||state==='stopped'?'idle':state,lastOutcome=state==='failed'||state==='stopped'?state:null;
+ const c=store.createConversation({projectId:'',agentId,cli:'codex',model:null});store.renameConversation(c.id,title);store.appendEvent(c.id,'user',{text:title},old);store.updateConversation(c.id,{status,lastOutcome});store.database.prepare("UPDATE conversations SET updated_at=?,data=json_set(data,'$.createdAt',?) WHERE id=?").run(old,old,c.id);return c;
 }
 test('unchanged progress polls do not rescan transcript activity, while edits invalidate it',()=>{
  const c=chat('Cached activity'),prepare=store.database.prepare.bind(store.database);
@@ -47,7 +48,7 @@ test('exposes the project inferred from a readable chat separately from its exec
  vi.spyOn(manager,'authorizeConversationRead').mockImplementation(()=>{throw Error('unavailable');});
  expect(progress.list({now})).toEqual([]);
 });
-test.each(['idle','running','approval','interrupted'] as const)('primary coordination chat is absent from task progress even when %s',status=>{
+test.each(['idle','running','approval','unconfirmed'] as const)('primary coordination chat is absent from task progress even when %s',status=>{
  const primary=store.createConversation({projectId:'',agentId:'',cli:'codex',model:null,purpose:'mandala-main'}),execution=chat('Mandala execution','running');
  store.updateConversation(primary.id,{status});
  store.appendEvent(primary.id,'user',{text:'Keep coordinating'},now);
@@ -57,7 +58,7 @@ test.each(['idle','running','approval','interrupted'] as const)('primary coordin
  expect(store.listEvents(primary.id,0)).toContainEqual(expect.objectContaining({kind:'user',data:{text:'Keep coordinating'}}));
 });
 test('standalone idle and historical interrupted chats expire, actual running stays visible without Tasks',()=>{
- const a=chat('Idle'),b=chat('Running','running'),c=chat('Unknown','interrupted'),p=createConversationProgress(store,manager);
+ const a=chat('Idle'),b=chat('Running','running'),c=chat('Unknown','unconfirmed'),p=createConversationProgress(store,manager);
  const rows=p.list({now,windowMinutes:60});expect(rows.find(r=>r.id===a.id)).toMatchObject({active:false,state:'recent',taskIds:[]});
  expect(rows.find(r=>r.id===b.id)).toMatchObject({active:true,state:'running'});expect(rows.find(r=>r.id===c.id)).toMatchObject({active:false,state:'attention'});
  expect(store.database.prepare('SELECT count(*) n FROM work_tasks').get()!.n).toBe(0);
@@ -86,7 +87,7 @@ test('legacy visit markers expire without losing explicit completion records on 
  expect(rows.find(row=>row.id===b.id)).toMatchObject({active:false,withinWindow:true,state:'completed',completedAt:now});
 });
 test('runtime lifecycle events keep attention current without pretending a new message arrived',()=>{
- const c=chat('Recovery','error'),p=createConversationProgress(store,manager);
+ const c=chat('Recovery','failed'),p=createConversationProgress(store,manager);
  store.appendEvent(c.id,'error',{code:'service_restarted',message:'Service restarted'},now);
  store.appendEvent(c.id,'status',{status:'interrupted'},now);
  expect(p.list({now})[0]).toMatchObject({activityAt:old,active:true});
@@ -141,21 +142,21 @@ test('a native completed-only final answer after completion is shown as new acti
 });
 
 test('old errors and interruptions expire, fresh failures and genuine pending approvals stay visible',()=>{
- const interrupted=chat('Interrupted','interrupted'),failed=chat('Failed','error'),approval=chat('Approval','approval'),p=createConversationProgress(store,manager);
+ const interrupted=chat('Interrupted','unconfirmed'),failed=chat('Failed','failed'),approval=chat('Approval','approval'),p=createConversationProgress(store,manager);
  let rows=p.list({now});expect(rows.find(r=>r.id===interrupted.id)?.active).toBe(false);expect(rows.find(r=>r.id===failed.id)?.active).toBe(false);expect(rows.find(r=>r.id===approval.id)?.active).toBe(true);
  store.appendEvent(failed.id,'error',{message:'Fresh failure'},now);expect(p.list({now}).find(r=>r.id===failed.id)).toMatchObject({state:'attention',active:true});
  expect(p.list({now:'2026-10-22T15:00:00.000Z'}).find(r=>r.id===failed.id)?.active).toBe(false);
 });
 
 test('an old unknown input is historical uncertainty, not a live queue',()=>{
- const c=chat('Historical unknown','interrupted'),p=createConversationProgress(store,manager);
+ const c=chat('Historical unknown','unconfirmed'),p=createConversationProgress(store,manager);
  manager.enqueueUserInput(c.id,'Old unresolved input','unknown');store.database.prepare("UPDATE task_user_inputs SET state='unknown',created_at=? WHERE conversation_id=?").run(old,c.id);
  expect(p.list({now})[0]).toMatchObject({state:'attention',active:false});
  p.update(c.id,{action:'visit'},now);expect(p.list({now})[0].active).toBe(false);
 });
 
 test('a stopped source does not stay active because its helper still runs independently',()=>{
- const a=chat('Stopped source','interrupted'),b=chat('Independent helper','running'),p=createConversationProgress(store,manager);
+ const a=chat('Stopped source','stopped'),b=chat('Independent helper','running'),p=createConversationProgress(store,manager);
  store.database.prepare("INSERT INTO agent_messages VALUES ('parked-helper',?,?,1,'inv','Question','resume','running',NULL,'parked',0,'input',NULL,'key',?)").run(a.id,b.id,old);
  expect(p.list({now}).find(r=>r.id===a.id)?.active).toBe(false);expect(p.list({now}).find(r=>r.id===b.id)?.active).toBe(true);
 });
@@ -199,13 +200,13 @@ test('completed display records expose the exact recent-window boundary without 
  }
 });
 
-for(const [status,expected] of [['idle','recent'],['interrupted','attention']] as const)test(`completed ${status} keeps its factual reopen destination`,()=>{
+for(const [status,expected] of [['idle','recent'],['unconfirmed','attention']] as const)test(`completed ${status} keeps its factual reopen destination`,()=>{
  const c=chat('Drag destination',status),p=createConversationProgress(store,manager);p.update(c.id,{action:'complete'},now);
  expect(p.list({now})[0]).toMatchObject({state:'completed',reopenState:expected});
  p.update(c.id,{action:'reopen'},now);expect(p.list({now})[0].state).toBe(expected);
 });
 
-for(const windowMinutes of [60,240,1440])for(const status of ['idle','error','interrupted','completed'] as const)test(`${windowMinutes} minute ${status} activity expires exactly at the window`,()=>{
+for(const windowMinutes of [60,240,1440])for(const status of ['idle','failed','unconfirmed','completed'] as const)test(`${windowMinutes} minute ${status} activity expires exactly at the window`,()=>{
  const c=chat('Window boundary',status==='completed'?'idle':status),p=createConversationProgress(store,manager);store.appendEvent(c.id,'user',{text:'Real activity'},now);p.update(c.id,{action:status==='completed'?'complete':'visit'},now);
  for(const [offset,withinWindow] of [[-1,true],[0,false],[1,false]] as const){
   const at=new Date(Date.parse(now)+windowMinutes*60000+offset).toISOString(),row=p.list({now:at,windowMinutes})[0];
@@ -230,7 +231,7 @@ test('an unknown resumed reply is actionable uncertainty but does not pretend to
  expect(p.list({now}).find(row=>row.id===a.id)).toMatchObject({active:true,live:true,state:'queued'});
 });
 test('a presented receipt with an unknown coordinator is historical uncertainty rather than a permanent live wait',()=>{
- const a=chat('Uncertain coordinator','interrupted'),p=createConversationProgress(store,manager),root={userId:store.ownerUserId};
+ const a=chat('Uncertain coordinator','unconfirmed'),p=createConversationProgress(store,manager),root={userId:store.ownerUserId};
  const task=manager.taskService.createTask(root,{goal:'Goal',originConversationId:a.id},'uncertain-goal');
  const worker=store.createConversation({projectId:'',agentId:'worker',cli:'codex',model:null}),coordinator=store.createConversation({projectId:'',agentId:'coordinator',cli:'codex',model:null});
  const one=manager.taskService.createExecution(root,task.id,{conversationId:coordinator.id,agentId:'coordinator',projectId:null,request:'Summarize'},'coordinator');
@@ -254,12 +255,12 @@ test('latest native commentary survives restart as history and reading appends n
 });
 
 test('raw lifecycle survives display completion and does not confuse a live child with a running parent',()=>{
- const running=chat('Marked closed','running'),failed=chat('Failed parent','error'),approval=chat('Approval','approval'),child=chat('Child','running'),p=createConversationProgress(store,manager);
+ const running=chat('Marked closed','running'),failed=chat('Failed parent','failed'),approval=chat('Approval','approval'),child=chat('Child','running'),p=createConversationProgress(store,manager);
  p.update(running.id,{action:'complete'},now);
  store.database.prepare("INSERT INTO agent_messages VALUES ('raw-child',?,?,1,'inv','Question','resume','running',NULL,'pending',1,'input',NULL,'raw-key',?)").run(failed.id,child.id,old);
  const rows=p.list({now});
  expect(rows.find(r=>r.id===running.id)).toMatchObject({state:'completed',executionStatus:'running'});
- expect(rows.find(r=>r.id===failed.id)).toMatchObject({live:true,state:'attention',executionStatus:'error'});
+ expect(rows.find(r=>r.id===failed.id)).toMatchObject({live:true,state:'attention',executionStatus:'idle',lastOutcome:'failed'});
  expect(rows.find(r=>r.id===approval.id)).toMatchObject({executionStatus:'approval'});
 });
 

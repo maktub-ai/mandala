@@ -27,7 +27,7 @@ try {
   if (!peer) throw new Error('Same-project peer reference missing');
   evidence.reference = true; evidence.sourceConversationId = chat.id;
   await manager.send(chat.id, 'Delegate to the selected @peer Agent using the provided Mandala CLI tasks delegate command with policy notify and stable key a2a-live-peer. Ask the peer to reply exactly MANDALA_PEER_RESULT, use no tools and do not delegate further. This explicitly authorizes this one delegation. Do not do the peer task yourself. Once delegation is accepted, reply DELEGATION_SENT and finish your turn.', [], [{ id: peer.id }]);
-  await wait(() => manager.listTasks().length > 0 || store.getConversation(chat.id)!.status === 'error', 'real delegation');
+  await wait(() => manager.listTasks().length > 0 || store.getConversation(chat.id)!.lastOutcome === 'failed', 'real delegation');
   const task = manager.listTasks().find(t => t.sourceConversationId === chat.id);
   if (!task) throw new Error('No real delegation task');
   evidence.taskId = task.id;

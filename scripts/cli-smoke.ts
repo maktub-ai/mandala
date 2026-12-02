@@ -85,7 +85,7 @@ try {
   );
   await manager.stop(chat.id);
   await wait(() => done(chat.id), "interrupt");
-  if (store.getConversation(chat.id)!.status !== "interrupted")
+  if (store.getConversation(chat.id)!.lastOutcome !== "stopped")
     throw new Error("Stop did not interrupt the native turn");
   console.log("PASS native turn interrupt");
   await manager.close();

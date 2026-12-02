@@ -11,7 +11,7 @@ const manager=createSessionManager(store,async()=>({version:2,projects:[],agents
  const client=await startCodex(options);
  return {...client,async startTurn(id,text,mode,roots,turnOptions){sent.push(turnOptions);return client.startTurn(id,text,mode,roots,turnOptions);}};
 },undefined,home);
-const wait=async(id:string)=>{const until=Date.now()+120000;while(['running','approval'].includes(store.getConversation(id)!.status)){if(Date.now()>until)throw new Error('Native input smoke timeout');await new Promise(r=>setTimeout(r,100));}if(store.getConversation(id)?.status==='error')throw new Error('Native input failed; inspect temporary events');};
+const wait=async(id:string)=>{const until=Date.now()+120000;while(['running','approval'].includes(store.getConversation(id)!.status)){if(Date.now()>until)throw new Error('Native input smoke timeout');await new Promise(r=>setTimeout(r,100));}if(store.getConversation(id)?.lastOutcome==='failed')throw new Error('Native input failed; inspect temporary events');};
 const answer=(id:string)=>store.listEvents(id,0).filter(e=>e.kind==='text').map(e=>(e.data as {text:string}).text).join('');
 try{
  const models=await manager.listModels();

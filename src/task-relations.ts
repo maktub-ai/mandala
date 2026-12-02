@@ -1,3 +1,4 @@
+import { lastTurnFailed } from '../shared/conversation-state';
 import type {Task} from '../shared/tasks';
 import type {OperationResult} from '../shared/operation-results';
 import type {ConversationProgress} from '../shared/conversation-progress';
@@ -18,7 +19,8 @@ export type ChatState='running'|'queued'|'approval'|'attention'|'replied'|'faile
 export function executionChatState(row:ConversationProgress,tasks:readonly Task[]):ChatState{
  if(row.executionStatus==='approval')return 'approval';
  if(row.executionStatus==='running')return 'running';
- if(row.executionStatus==='error')return 'failed';
+ if(row.executionStatus==='unconfirmed')return 'attention';
+ if(lastTurnFailed(row))return 'failed';
  const execution=tasks.flatMap(task=>task.executions??[]).find(item=>item.conversationId===row.id),run=execution?.latestRun;
  if(run){
   if(run.state==='succeeded')return 'replied';

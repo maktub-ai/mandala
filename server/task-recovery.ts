@@ -94,10 +94,10 @@ export function createTaskRecovery({store,tasks,scheduler,inspect,wake,onInputRe
   for(const row of db.prepare("SELECT DISTINCT destination_conversation_id FROM task_receipts WHERE (delivery_state IN ('pending','presented') OR (delivery_state='parked' AND claim_error='forbidden' AND claimed_by_run_id IS NULL)) AND destination_conversation_id IS NOT NULL").all())conversations.add(row.destination_conversation_id as string);
   for(const id of conversations){
    const uncertain=hasUnprovenNativeOccupancy(store,id);
-   // A plain interrupted conversation has no correlated terminal proof and stays interrupted.
+   // A Chat without correlated terminal proof stays unconfirmed until the user or recovery proves its end.
    const c=store.getConversation(id);
-   if(uncertain&&c&&['idle','error'].includes(c.status))store.updateConversation(id,{status:'interrupted'});
-   if(!uncertain&&canReleaseNativeOccupancy(store,id,terminalInputs.get(id))&&c?.status==='interrupted')store.updateConversation(id,{status:'idle',turnId:null});
+   if(uncertain&&c&&c.status==='idle')store.updateConversation(id,{status:'unconfirmed'});
+   if(!uncertain&&canReleaseNativeOccupancy(store,id,terminalInputs.get(id))&&c?.status==='unconfirmed')store.updateConversation(id,{status:'idle',turnId:null});
    if(!uncertain)await wake(id);
   }
   return report;

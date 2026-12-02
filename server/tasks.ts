@@ -1,3 +1,4 @@
+import {turnEndStatus} from '../shared/conversation-state';
 import { openSync, readSync, closeSync, fstatSync, constants } from 'node:fs';
 import { createHash, randomUUID } from 'node:crypto';
 import type { Store } from './store';
@@ -636,7 +637,7 @@ function commitUserCommand(p:Principal,id:string,revision:number,action:'complet
     const inputs=exists('task_user_inputs')&&db.prepare("SELECT id FROM task_user_inputs WHERE conversation_id=? AND (state IN ('queued','running','unknown','completed') OR id IN (SELECT input_id FROM task_input_invocations)) LIMIT 1").get(chat.id);
     const history=store.listEvents(chat.id,0).some(event=>['text','tool','hook','approval','error','progress'].includes(event.kind)||event.kind==='status'&&['running','approval'].includes((event.data as {status?:string}).status??''));
     const occupied=['task_native_uncertainty','task_directory_claims','file_execution_scopes'].some(table=>exists(table)&&db.prepare(`SELECT 1 FROM ${table} WHERE conversation_id=? LIMIT 1`).get(chat.id));
-    if(execution.supersededByExecutionId||chat.nativeId||chat.turnId||['running','approval','interrupted','error'].includes(chat.status)||history||inputs||occupied||
+    if(execution.supersededByExecutionId||chat.nativeId||chat.turnId||turnEndStatus(chat)!=='idle'||history||inputs||occupied||
       db.prepare('SELECT id FROM task_runs WHERE execution_id=? LIMIT 1').get(executionId)||
       db.prepare("SELECT id FROM task_receipts WHERE execution_id=? OR destination_conversation_id=? AND delivery_state IN ('pending','presented') LIMIT 1").get(executionId,chat.id))fail('execution_has_history',409);
     db.prepare('DELETE FROM task_executions WHERE id=?').run(executionId);

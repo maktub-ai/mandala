@@ -32,7 +32,7 @@ test('confirmed OMP shutdown releases ordinary input occupancy for explicit cont
  expect(f.manager.listUserInputs(f.conversation.id)).toMatchObject([{id:first.id,state:'cancelled'},{id:next.id,state:'queued'}]);
  expect(f.store.database.prepare('SELECT owner_id FROM task_directory_claims').all()).toEqual([]);
  expect(f.store.database.prepare('SELECT claim_id FROM task_native_uncertainty').all()).toEqual([]);
- expect(f.store.getConversation(f.conversation.id)).toMatchObject({status:'interrupted',nativeId:'native-session',turnId:null});
+ expect(f.store.getConversation(f.conversation.id)).toMatchObject({status:'unconfirmed',nativeId:'native-session',turnId:null});
  expect(f.store.listEvents(f.conversation.id,0).some(e=>e.kind==='error'&&(e.data as {code?:string}).code==='service_closed')).toBe(true);
  const manager=f.restart();await manager.reconcileRuns('local');
  expect(f.starts).toEqual(['original request']);

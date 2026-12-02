@@ -1,3 +1,4 @@
+import {turnEndStatus} from '../shared/conversation-state';
 import {liveInquiryWaitSql} from './task-progress-view';
 import type {Store} from './store';
 import type {SessionManager} from './sessions';
@@ -74,7 +75,7 @@ export function createConversationProgress(store:Store,manager:SessionManager){
     const receipt=db.prepare("SELECT r.id FROM task_receipts r JOIN work_tasks t ON t.id=r.task_id WHERE destination_conversation_id=? AND policy='resume' AND (r.delivery_state='pending' OR r.delivery_state='presented' AND EXISTS(SELECT 1 FROM task_runs c WHERE c.id=r.claimed_by_run_id AND c.state IN ('queued','starting','running','approval'))) AND t.future_auto_resume=1 AND r.captured_epoch=t.continuation_epoch AND t.state NOT IN ('completed','cancelled') LIMIT 1").get(chat.id);
     const live=chat.status==='running'||chat.status==='approval'||hasBlockingApprovals(approvals)||Boolean(inputs.pending_input)||Boolean(helper?.live_helper)||Boolean(delegated?.live_run)||Boolean(receipt)||Boolean(inquiry);
     const reopenState:ConversationProgress['reopenState']=hasBlockingApprovals(approvals)||chat.status==='approval'?'attention':chat.status==='running'?'running':
-     Boolean(inputs.unknown_input)||['error','interrupted'].includes(chat.status)||Boolean(helper?.unknown_helper)||Boolean(delegated?.unknown_run)?'attention':
+     Boolean(inputs.unknown_input)||chat.status==='unconfirmed'||chat.status==='idle'&&chat.lastOutcome==='failed'||Boolean(helper?.unknown_helper)||Boolean(delegated?.unknown_run)?'attention':
      Boolean(inputs.pending_input)?'queued':helper||delegated||receipt||inquiry?'waiting':'recent';
     const state:ConversationProgress['state']=reopenState==='attention'&&(hasBlockingApprovals(approvals)||chat.status==='approval')?'attention':completed?'completed':reopenState;
     // Viewing history never extends its recent window; explicit complete/reopen actions do.
@@ -96,14 +97,14 @@ export function createConversationProgress(store:Store,manager:SessionManager){
      const head=turnHead.get(chat.id),runId=head?(JSON.parse(head.data as string) as {runId?:string}).runId:undefined;
      const turnEvents=store.listEvents(chat.id,head?Number(head.id)-1:0).filter(event=>!runId||!(event.data as {runId?:string}).runId||(event.data as {runId?:string}).runId===runId);
      const turn=groupChatTurns(turnEvents).at(-1);
-     latestProgress=turn?presentTurnText(turn,chat.status).latestProgress:null;
+     latestProgress=turn?presentTurnText(turn,turnEndStatus(chat)).latestProgress:null;
      if(report&&data&&(!runId||data.runId===runId)&&(!latestProgress||Number(report.id)>latestProgress.sourceEventId))latestProgress={text:data.text,updatedAt:report.createdAt as string,source:data.source,runId:data.runId,sourceEventId:Number(report.id),...(data.steps?{steps:data.steps}:{}),historical:false};
      if(latestProgress&&!latestProgress.runId)latestProgress.runId=runId??'';
      if(!db.isTransaction)latestOutputs.set(chat.id,{revision,status:chat.status,value:latestProgress});
     }
     if(latestProgress)latestProgress={...latestProgress};
     if(latestProgress)latestProgress.historical=!['running','approval'].includes(chat.status)||!manager.executionId(chat.id)||manager.executionId(chat.id)!==latestProgress.runId;
-    rows.push({executionStatus:chat.status??null,latestProgress,id:chat.id,title:chat.title,agentId:chat.agentId,projectId:chat.projectId,attributedProjectId:chat.attributedProjectId,cli:chat.cli,state,reopenState,
+    rows.push({executionStatus:chat.status??null,lastOutcome:chat.lastOutcome??null,latestProgress,id:chat.id,title:chat.title,agentId:chat.agentId,projectId:chat.projectId,attributedProjectId:chat.attributedProjectId,cli:chat.cli,state,reopenState,
      live,active:state!=='completed'&&(live||withinWindow),withinWindow,activityAt:at,
      requestPreview:preview.get(chat.id)?.text as string??null,completedAt:completed?marker!.completed_at as string:null,hasNewActivity:completed&&Number(events.reply_cursor)>Number(marker!.event_cursor),taskIds,relatedConversationIds,handoff,directUserAt:events.direct_at as string??null});
    }

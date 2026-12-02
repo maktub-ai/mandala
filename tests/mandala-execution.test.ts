@@ -132,7 +132,7 @@ it('recovers a primary-chat input shut down before native binding and delivers t
  store.database.prepare("INSERT INTO task_native_uncertainty VALUES ('input',?,?)").run(old.id,chat.id);
  store.appendEvent(chat.id,'user',{queuedInputId:old.id,invocationId:'old-run',runId:'old-run',text:'Old question'});
  store.appendEvent(chat.id,'error',{runId:'old-run',code:'service_closed'});
- store.updateConversation(chat.id,{status:'interrupted'});
+ store.updateConversation(chat.id,{status:'unconfirmed'});
  await manager.reconcileRuns('local');
  expect(manager.listUserInputs(chat.id).find(item=>item.id===old.id)?.state).toBe('cancelled');
  const next=manager.interject(chat.id,'Current question','current');
@@ -411,7 +411,7 @@ it('unknown native occupancy retains capacity after process recovery',async()=>{
  const {manager,home,store,factory}=await setup(1);const first=await manager.create('','worker');await manager.send(first.id,'Uncertain work');await manager.close();
  const recovered=createSessionManager(store,async()=>(await readConfig(home)).config,factory,undefined,home);cleanup.push(()=>recovered.close());
  await recovered.reconcileRuns('local');const next=await recovered.create('','worker');await recovered.send(next.id,'Wait for certainty');
- expect(store.getConversation(first.id)?.status).toBe('interrupted');
+ expect(store.getConversation(first.id)?.status).toBe('unconfirmed');
  expect(recovered.listUserInputs(next.id).some(input=>input.state==='queued')).toBe(true);
  expect(store.getConversation(next.id)?.status).toBe('idle');
 });
