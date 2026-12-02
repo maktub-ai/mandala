@@ -1,4 +1,4 @@
-import RuntimeSetup from './RuntimeSetup';
+import RuntimeSetup, { RuntimeProbeSummary } from './RuntimeSetup';
 import RuntimeEvidenceBadge from './RuntimeEvidenceBadge';
 import { useEffect, useRef, useState, type KeyboardEvent } from 'react';
 import type { Cli, Config } from '../shared/types';
@@ -47,11 +47,14 @@ export default function GettingStarted({ config, onOpenPath, onStart }: {
     }, enabled);
   }, [round]);
 
-  const rank = (cli: Cli) => probes[cli]?.status === 'ready' ? 0 : 1;
+  // A tool that is installed but failed a check (old version, broken bridge, failed handshake) is
+  // still the user's tool: list it with the reason instead of hiding it among the absent ones.
+  const installed = (cli: Cli) => { const probe = probes[cli]; return probe?.status === 'unavailable' && !!probe.diagnostics && (probe.diagnostics.executable !== 'missing' || !!probe.diagnostics.requiredDependency); };
+  const rank = (cli: Cli) => probes[cli]?.status === 'ready' ? 0 : probes[cli]?.status === 'login-required' ? 1 : 2;
   const order = (list: Cli[]) => [...list].sort((a, b) => rank(a) - rank(b) || preference(a) - preference(b) || Number(!enabled.includes(a)) - Number(!enabled.includes(b)) || runtimeLabel(a).localeCompare(runtimeLabel(b)));
   const checked = runtimeIds.filter(cli => probes[cli] !== undefined).length, scanning = checked < runtimeIds.length;
-  const found = order(runtimeIds.filter(cli => probes[cli]?.status === 'ready' || probes[cli]?.status === 'login-required'));
-  const missing = runtimeIds.filter(cli => probes[cli]?.status === 'unavailable' || probes[cli] === null);
+  const found = order(runtimeIds.filter(cli => probes[cli]?.status === 'ready' || probes[cli]?.status === 'login-required' || installed(cli)));
+  const missing = runtimeIds.filter(cli => !installed(cli) && (probes[cli]?.status === 'unavailable' || probes[cli] === null));
   const ready = found.filter(cli => probes[cli]?.status === 'ready');
   const recommended = ready.find(cli => canSuggestRuntime(probes[cli]));
   const allFailed = !scanning && runtimeIds.every(cli => probes[cli] === null);
@@ -102,7 +105,8 @@ export default function GettingStarted({ config, onOpenPath, onStart }: {
             <RuntimeIcon cli={cli} size={20}/>
             <span className="getting-started-choice-text">
               <strong>{runtimeLabel(cli)}</strong>
-              {!canStart && (probe.diagnostics?.auth === 'configuration-required'
+              {canStart && probe.version && <span>{probe.version}</span>}
+              {probe.status === 'unavailable' ? <RuntimeProbeSummary status={probe}/> : !canStart && (probe.diagnostics?.auth === 'configuration-required'
                 ? <span>{l('在它自己的设置里完成配置，然后重新检测', 'Finish setup in the tool itself, then check again')}</span>
                 : <span>{l('在终端运行 ', 'Run ')}<code>{loginCommand(cli)}</code>{l(' 登录，然后重新检测', ' to sign in, then check again')}</span>)}
             </span>
@@ -110,7 +114,7 @@ export default function GettingStarted({ config, onOpenPath, onStart }: {
             <RuntimeEvidenceBadge status={probe}/>
           </button>;
         })}
-        {!scanning && found.some(cli => probes[cli]?.status !== 'ready') && <button type="button" className="getting-started-link getting-started-recheck" onClick={rescan}>{l('登录好了，重新检测', 'Signed in? Check again')}</button>}
+        {!scanning && found.some(cli => probes[cli]?.status !== 'ready') && <button type="button" className="getting-started-link getting-started-recheck" onClick={rescan}>{l('处理好了，重新检测', 'Fixed it? Check again')}</button>}
         {scanning && <span className="getting-started-scan-more" role="status">{l(`还在检测其他工具… ${checked}/${runtimeIds.length}`, `Still checking other tools… ${checked}/${runtimeIds.length}`)}</span>}
       </div>}
 

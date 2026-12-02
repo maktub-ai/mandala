@@ -44,3 +44,13 @@ it.skipIf(process.platform === 'win32')('rejects redirects even when the target 
   await symlink(target, file);
   await expect(verifyClaudeBridge(file, expected)).rejects.toMatchObject({code: 'claude-bridge-integrity'});
 });
+
+it.skipIf(process.platform === 'win32')('finds Claude Code installed outside PATH by its own installers', async () => {
+  const home = await scratch(), empty = await scratch();
+  await import('node:fs/promises').then(fs => fs.mkdir(join(home, '.claude', 'local'), {recursive: true}));
+  expect(resolveClaudeLauncher({PATH: empty, HOME: home})).toEqual({state: 'missing'});
+  await writeFile(join(home, '.claude', 'local', 'claude'), '', {mode: 0o700});
+  expect(resolveClaudeLauncher({PATH: empty, HOME: home})).toEqual({state: 'executable', path: join(home, '.claude', 'local', 'claude')});
+  // An explicit override is never silently replaced.
+  expect(resolveClaudeLauncher({PATH: empty, HOME: home, CLAUDE_CODE_EXECUTABLE: join(empty, 'claude')})).toEqual({state: 'missing'});
+});

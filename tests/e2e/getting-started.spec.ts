@@ -54,7 +54,7 @@ test('a CLI that finishes signing in becomes selectable after checking again', a
   const guide = page.getByRole('region', { name: '开始使用 Mandala', exact: true });
   await expect(guide.getByRole('button', { name: '先选一个工具', exact: true })).toBeDisabled();
   signedIn = true;
-  await guide.getByRole('button', { name: '登录好了，重新检测', exact: true }).click();
+  await guide.getByRole('button', { name: '处理好了，重新检测', exact: true }).click();
   await expect(guide.getByRole('radio', { name: /^Codex/ })).toHaveAttribute('aria-checked', 'true');
   await expect(guide.getByRole('button', { name: '开始使用', exact: true })).toBeEnabled();
 });
@@ -166,4 +166,22 @@ test('onboarding distinguishes runtime evidence without claiming first-task read
  await guide.getByRole('radio',{name:/^Gemini CLI/}).click();
  await expect(guide.getByRole('button',{name:'开始使用',exact:true})).toBeEnabled();
  expect(posts).toEqual([]);
+});
+
+test('an installed tool that fails a check stays listed with its reason instead of hiding', async ({ page, request }) => {
+  await emptyWorkspace(page, request);
+  const detail = { host: 'local', executable: 'executable', probe: 'failed', auth: 'not-verified' } as const;
+  await probes(page, () => ({
+    claude: { status: 'unavailable', version: null, diagnostics: { ...detail, requiredDependency: 'claude-version-incompatible', nativeVersion: '2.0.1' } },
+    codex: { status: 'ready', version: 'codex-cli 0.9.0', diagnostics: { ...detail, probe: 'account', auth: 'native-account-ready' } },
+  }));
+  await page.goto('/?welcome=1');
+  const guide = page.getByRole('region', { name: '开始使用 Mandala', exact: true });
+  const claude = guide.getByRole('radio', { name: /^Claude Code/ });
+  await expect(claude).toHaveAttribute('aria-disabled', 'true');
+  await expect(claude).toContainText('版本不兼容');
+  await expect(claude).toContainText('更新原生 Claude Code');
+  await expect(guide.getByRole('radio', { name: /^Codex/ })).toContainText('codex-cli 0.9.0');
+  await expect(guide.getByRole('radio', { name: /^Codex/ })).toHaveAttribute('aria-checked', 'true');
+  await expect(guide.getByRole('button', { name: '处理好了，重新检测', exact: true })).toBeVisible();
 });

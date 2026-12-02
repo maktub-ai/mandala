@@ -28,7 +28,7 @@
 .getting-started-choice[aria-disabled] .getting-started-radio { border-style:dashed; opacity:.6; }
 .getting-started-choice-text { flex:1; min-width:0; display:grid; gap:2px; }
 .getting-started-choice-text strong { font-size:var(--type-ui); font-weight:500; color:var(--text); }
-.getting-started-choice-text > span { font-size:var(--type-meta); color:var(--muted); line-height:1.5; overflow-wrap:anywhere; }
+.getting-started-choice-text > :is(span,small) { font-size:var(--type-meta); color:var(--muted); line-height:1.5; overflow-wrap:anywhere; }
 .getting-started-choice-text code, .getting-started code { font-size:var(--type-meta); font-family:var(--font-mono, ui-monospace, monospace); padding:0 4px; border-radius:4px; background:var(--raised); color:var(--text); }
 .getting-started-choice .workspace-status { flex:none; }
 

@@ -39,7 +39,15 @@ export function resolveClaudeLauncher(env: NodeJS.ProcessEnv): NativeCliDetectio
   if (!(isAbsolute(command) || process.platform === 'win32' && win32.isAbsolute(command) || /^[a-z0-9_.-]+$/i.test(command))) {
     return {state: 'missing'};
   }
-  return diagnoseNativeCli(command, env);
+  const found = diagnoseNativeCli(command, env);
+  if (found.state !== 'missing' || env.CLAUDE_CODE_EXECUTABLE || process.platform === 'win32' || !env.HOME || !isAbsolute(env.HOME)) return found;
+  // Claude Code's own installers can leave the launcher outside PATH: the local install is reached
+  // through a shell alias, and ~/.local/bin is often added only in an interactive shell's rc file.
+  for (const path of [join(env.HOME, '.claude', 'local', 'claude'), join(env.HOME, '.local', 'bin', 'claude')]) {
+    const known = diagnoseNativeCli(path, env);
+    if (known.state === 'executable') return known;
+  }
+  return found;
 }
 
 export function diagnoseRuntimePrerequisites(cli: Cli, env: NodeJS.ProcessEnv = process.env): Pick<NonNullable<CliStatus['diagnostics']>, 'executable' | 'requiredDependency'> {
