@@ -1,4 +1,4 @@
-import {lastTurnFailed} from '../shared/conversation-state';
+import {lastTurnFailed,lastTurnStopped} from '../shared/conversation-state';
 import type {Task} from '../shared/tasks';
 import type {ConversationProgress} from '../shared/conversation-progress';
 import type {MandalaGoal} from '../shared/mandala-coordination';
@@ -10,7 +10,7 @@ import {executionChatState,executionChatsFor} from './task-relations';
 export const collabFocusEvent='mandala:focus-collab';
 
 /** A Chat is the smallest unit the user works with; a Task is only its parent. */
-export type CollabChatStatus='queued'|'running'|'approval'|'attention'|'failed'|'replied'|'summarized'|'idle';
+export type CollabChatStatus='queued'|'running'|'approval'|'unconfirmed'|'attention'|'failed'|'stopped'|'replied'|'idle';
 export type CollabChat={row:ConversationProgress;status:CollabChatStatus};
 export type CollabItem=
  |{kind:'chat';id:string;at:string;chat:CollabChat}
@@ -19,27 +19,29 @@ export type CollabItem=
 export type CollabSections={needs:CollabItem[];active:CollabItem[];done:CollabItem[]};
 export type CollabScope='conversation'|'all';
 
-export const collabChatNeedsYou=(status:CollabChatStatus)=>status==='approval'||status==='attention'||status==='failed';
-export const collabChatTone:Record<CollabChatStatus,'neutral'|'active'|'success'|'warning'|'danger'>={queued:'active',running:'active',approval:'warning',attention:'warning',failed:'danger',replied:'success',summarized:'success',idle:'neutral'};
-export const collabChatShape:Record<CollabChatStatus,StatusShape>={queued:'clock',running:'play',approval:'alert',attention:'alert',failed:'cross',replied:'reply',summarized:'check',idle:'minus'};
-export const collabChatLabels=(t:(zh:string,en:string)=>string):Record<CollabChatStatus,string>=>({queued:t('排队中','Queued'),running:t('处理中','Working'),approval:t('等你审批','Needs approval'),attention:t('需要你处理','Needs you'),failed:t('执行失败','Failed'),replied:t('已回复','Replied'),summarized:t('已汇总','Summarized'),idle:t('空闲','Idle')});
+export const collabChatNeedsYou=(status:CollabChatStatus)=>status==='approval'||status==='unconfirmed'||status==='attention'||status==='failed';
+export const collabChatTone:Record<CollabChatStatus,'neutral'|'active'|'success'|'warning'|'danger'>={queued:'active',running:'active',approval:'warning',unconfirmed:'warning',attention:'warning',failed:'danger',stopped:'neutral',replied:'success',idle:'neutral'};
+export const collabChatShape:Record<CollabChatStatus,StatusShape>={queued:'clock',running:'play',approval:'alert',unconfirmed:'alert',attention:'alert',failed:'cross',stopped:'minus',replied:'reply',idle:'ring'};
+export const collabChatLabels=(t:(zh:string,en:string)=>string):Record<CollabChatStatus,string>=>({queued:t('排队中','Queued'),running:t('执行中','Running'),approval:t('等你审批','Needs approval'),unconfirmed:t('待确认','Unconfirmed'),attention:t('需要你处理','Needs you'),failed:t('执行失败','Failed'),stopped:t('已停止','Stopped'),replied:t('已回复','Replied'),idle:t('就绪','Ready')});
 
 /**
- * A Mandala handoff keeps its own reply state ("replied" until Mandala has followed up, then "summarized")
- * until the user writes in the chat directly; after that the chat's own execution decides.
+ * The Chat's real state comes first: occupancy, then a queue that is waiting, then how the last
+ * turn ended. Only an idle Chat with nothing waiting falls back to its Mandala handoff ("replied")
+ * or Task. The same vocabulary as the chat header: 执行中 / 等你审批 / 待确认 / 排队中 / 执行失败 / 已停止.
  */
 export function collabChatStatus(row:ConversationProgress,tasks:readonly Task[]):CollabChatStatus{
  if(row.executionStatus==='approval')return 'approval';
  if(row.executionStatus==='running')return 'running';
- if(row.executionStatus==='unconfirmed')return 'attention';
- if(lastTurnFailed(row))return 'failed';
+ if(row.executionStatus==='unconfirmed')return 'unconfirmed';
+ if(row.queueWait)return 'queued';
  const handoff=row.handoff,direct=!!row.directUserAt&&(!handoff||row.directUserAt>handoff.createdAt);
+ if(handoff&&!direct&&(handoff.state==='queued'||handoff.state==='running'))return handoff.state;
+ if(lastTurnFailed(row))return 'failed';
+ if(lastTurnStopped(row))return 'stopped';
  if(handoff&&!direct){
-  if(handoff.state==='queued')return 'queued';
-  if(handoff.state==='running')return 'running';
   if(handoff.state==='failed')return 'failed';
   if(handoff.state==='unknown')return 'attention';
-  return handoff.replyState==='consumed'?'summarized':'replied';
+  return 'replied';
  }
  if(direct){
   if(row.state==='queued')return 'queued';

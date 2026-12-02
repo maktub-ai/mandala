@@ -205,3 +205,13 @@ test('lists a tracked goal from its readable source before any execution',async(
  vi.spyOn(manager,'authorizeConversationRead').mockImplementation(()=>{throw new DomainError('forbidden',403,'Revoked source');});
  expect(await list()).toEqual([]);
 });
+test('a conversation search covers Task execution chats and labels where each result comes from',async()=>{
+ const plain=chat(),execution=chat();store.renameConversation(plain.id,'Ledger review');store.renameConversation(execution.id,'Ledger repair');
+ vi.spyOn(manager,'isDedicatedConversation').mockImplementation(id=>id===execution.id);
+ const list=await(await request('/api/conversations')).json();
+ expect(list.map((c:{id:string})=>c.id)).toContain(plain.id);expect(list.map((c:{id:string})=>c.id)).not.toContain(execution.id);
+ const found=await(await request('/api/conversations?query=ledger')).json();
+ expect(found.map((c:{id:string;origin:string})=>[c.id,c.origin]).sort()).toEqual([[plain.id,'chat'],[execution.id,'task']].sort());
+ const chatsOnly=await(await request('/api/conversations?query=ledger&origin=chat')).json();
+ expect(chatsOnly.map((c:{id:string})=>c.id)).toEqual([plain.id]);
+});

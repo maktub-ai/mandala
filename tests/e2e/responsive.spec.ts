@@ -93,7 +93,7 @@ test(`chat stays operable at ${width}×320 through approval, stop and rotation`,
   await page.setViewportSize({ width: 320, height: 568 });
   await expect(page.getByRole('button', { name: '停止执行', exact: true })).toBeInViewport();
   await page.getByRole('button', { name: '停止执行', exact: true }).click();
-  await expect(page.getByTestId('chat-status')).toHaveText('已中断');
+  await expect(page.getByTestId('chat-status')).toHaveText('已停止');
   await composer.fill('保留手机草稿');
   await openArea(page, '任务');
   await openArea(page, '对话');

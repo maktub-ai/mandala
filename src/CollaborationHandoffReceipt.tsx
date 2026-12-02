@@ -5,6 +5,7 @@ import IdentityAvatar from './IdentityAvatar';
 import Icon from './ui/Icon';
 import StatusLabel from './ui/StatusLabel';
 import {useLanguage} from './i18n';
+import {occupancyLabel} from '../shared/conversation-state';
 import './collaboration-handoff.css';
 
 const states = {
@@ -72,15 +73,24 @@ export function CollaborationReceipt({title, label=title, children, footer}:{tit
   </section>;
 }
 
-function PartyRow({party, fallback, detail, state, config, chats, onOpen}:ReceiptContext & {
+const occupancyStatus = {
+  running: {tone:'active', shape:'play'},
+  approval: {tone:'warning', shape:'alert'},
+  unconfirmed: {tone:'warning', shape:'alert'},
+} as const;
+
+function PartyRow({party, fallback, detail, state, live=false, config, chats, onOpen}:ReceiptContext & {
   party:HandoffParty; fallback:string; detail?:string; state:keyof typeof states;
+  /** Once the transfer is done, the receiving chat's own state is the truth. */
+  live?:boolean;
 }) {
   const {text:t} = useLanguage();
   const agent = config.agents.find(item=>item.id===party.agentId);
   const name = agent?.name || party.agentName || fallback;
   // The current workspace index is filtered by conversation read permission, including archived chats.
   const chat = party.conversationId ? chats.get(party.conversationId) : undefined;
-  const status = handoffStatus(state,t);
+  const occupied = live && chat && chat.status!=='idle' ? occupancyStatus[chat.status] : undefined;
+  const status = occupied && chat ? {...occupied, icon:'clock' as const, label:occupancyLabel(chat.status, chat.lastOutcome, t)} : handoffStatus(state,t);
   return <CollaborationReceiptRow agent={agent} name={name} detail={detail || chat?.title} chat={chat} onOpen={onOpen}
     linkLabel={t(`查看${name}的对话`,`Open chat with ${name}`)}
     status={<StatusLabel filled icon={status.icon} tone={status.tone} shape={status.shape}>{status.label}</StatusLabel>}/>;
@@ -95,7 +105,7 @@ export default function CollaborationHandoffReceipt({handoff, ...context}:Receip
   return <CollaborationReceipt title={t(heading[0],heading[1])} label={t('分工变更','Assignment change')}
     footer={failure && <p className="handoff-failure">{failure}</p>}>
       <PartyRow {...context} party={handoff.from} fallback={t('原执行智能体','Previous Agent')} state={fromState} detail={handoff.taskTitle}/>
-      {handoff.action==='reassign' && handoff.to && <PartyRow {...context} party={handoff.to} fallback={t('接收智能体','Receiving Agent')} state={toState}
+      {handoff.action==='reassign' && handoff.to && <PartyRow {...context} party={handoff.to} fallback={t('接收智能体','Receiving Agent')} state={toState} live={phase==='transferred'}
         detail={phase==='stopping' ? t('等待原委派结束','Waiting for the original assignment to stop') : undefined}/>}
   </CollaborationReceipt>;
 }

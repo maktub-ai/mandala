@@ -104,7 +104,7 @@ export function createConversationProgress(store:Store,manager:SessionManager){
     }
     if(latestProgress)latestProgress={...latestProgress};
     if(latestProgress)latestProgress.historical=!['running','approval'].includes(chat.status)||!manager.executionId(chat.id)||manager.executionId(chat.id)!==latestProgress.runId;
-    rows.push({executionStatus:chat.status??null,lastOutcome:chat.lastOutcome??null,latestProgress,id:chat.id,title:chat.title,agentId:chat.agentId,projectId:chat.projectId,attributedProjectId:chat.attributedProjectId,cli:chat.cli,state,reopenState,
+    rows.push({executionStatus:chat.status??null,lastOutcome:chat.lastOutcome??null,queueWait:manager.queueWait(chat.id),held:chat.held===true,latestProgress,id:chat.id,title:chat.title,agentId:chat.agentId,projectId:chat.projectId,attributedProjectId:chat.attributedProjectId,cli:chat.cli,state,reopenState,
      live,active:state!=='completed'&&(live||withinWindow),withinWindow,activityAt:at,
      requestPreview:preview.get(chat.id)?.text as string??null,completedAt:completed?marker!.completed_at as string:null,hasNewActivity:completed&&Number(events.reply_cursor)>Number(marker!.event_cursor),taskIds,relatedConversationIds,handoff,directUserAt:events.direct_at as string??null});
    }

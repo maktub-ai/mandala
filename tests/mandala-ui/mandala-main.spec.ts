@@ -10,7 +10,7 @@ test('Mandala keeps one chat, allows only its settings, and preserves composed C
   await expect(page).toHaveURL(/\/settings\/mandala$/);
   await page.getByRole('textbox', { name: '名字', exact:true }).fill('Mandala 测试');
   await page.getByRole('textbox', { name: 'soul.md', exact:true }).fill('简明地协作，保留中文偏好。');
-  await page.getByRole('spinbutton', { name: '后台总并行上限', exact:true }).fill('4');
+  await page.getByRole('spinbutton', { name: '并发上限', exact:true }).fill('4');
   await expect(page.locator('.mandala-settings-page .settings-autosave')).toHaveText('已保存');
   await page.goBack();
   await expect(page.getByRole('button', { name:'Mandala 测试 设置',exact:true })).toBeVisible();

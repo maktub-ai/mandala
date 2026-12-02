@@ -561,6 +561,20 @@ export function createSessionManager(
       contextWindowHold:head?.waitingReason==='context-window',
       ...(remote?{host:{state:remote==='connecting'?'connecting' as const:'unavailable' as const,name:c.executionLocation?.machineName??c.executionLocation?.host}}:{})};
   };
+  /** Why the queue head would wait right now, before admission has recorded anything. */
+  const liveWait=(id:string):QueueWait|null=>{
+    const snapshot=admissionSnapshot(id);if(!snapshot)return null;
+    const own=admitConversation(snapshot),wait=own.go?claimRefusals.get(id):own.wait;
+    return wait?{...wait,since:new Date().toISOString()}:null;
+  };
+  /** A queued inquiry carries its request's visible wait reason. */
+  const messageWait=(message:AgentMessage):AgentMessage=>{
+    if(message.state!=='queued')return message;
+    const row=store.database.prepare('SELECT request_input_id FROM agent_messages WHERE id=?').get(message.id);
+    const input=row?manager.listUserInputs(message.targetConversationId).find(item=>item.id===row.request_input_id):undefined;
+    const wait=input?.state==='queued'?input.wait??(input.admission==='waiting'?queueWaits.get(message.targetConversationId)??liveWait(message.targetConversationId):undefined):undefined;
+    return wait?{...message,wait}:message;
+  };
   /** Persist why this Chat's queue head is not running, or clear it when nothing waits. */
   const recordQueueWait=(id:string)=>{
     if(closed||!store.getConversation(id))return;
@@ -2917,7 +2931,7 @@ export function createSessionManager(
       if(prior){
         if(primary)return manager.getAgentMessage(prior.id,source.agentId,source.projectId);
         authorizeInquiryEvidence(prior.targetConversationId,0,source);
-        return prior;
+        return messageWait(prior);
       }
       const previousOrigin=runtime?.queuedInputId?messages.metadata(runtime.queuedInputId):undefined;
       const events=store.listEvents(sourceId,0);
@@ -2946,7 +2960,7 @@ export function createSessionManager(
         if(input.targetConversationId&&messages.isDedicated(target.id))markConversationProgress(store,target.id,false);
         return {message:accepted,acceptedNew:true};
       });
-      if(acceptedNew)setImmediate(()=>{if(!closed)void pump(message.targetConversationId);});return message;
+      if(acceptedNew)setImmediate(()=>{if(!closed)void pump(message.targetConversationId);});return messageWait(message);
     },
     getAgentMessage(id,agentId,projectId){
       const message=messages.get(id),source=chat(message.sourceConversationId),target=chat(message.targetConversationId);
@@ -2958,7 +2972,7 @@ export function createSessionManager(
       const boundary=reader.id===source.id?mandalaContextBoundary(store,source.id):0;
       // New inquiries created in the rebuilt native context do not inherit earlier revoked material.
       authorizeConversationRead(reader.id,true,(message.sourceRequestEventId??0)>boundary?boundary:0,actor);
-      return message;
+      return messageWait(message);
     },
     async retryAgentMessage(id,attemptId){
       if(typeof attemptId!=='string'||!/^[a-f0-9-]{36}$/.test(attemptId))throw new DomainError('invalid_message',422,'Invalid inquiry attempt');
@@ -3377,11 +3391,11 @@ export function createSessionManager(
           authorizeConversationRead(id,true,mandalaWriterBoundary(store,id)?.id??0,bound);
           return c;
         };
-        const conversationInfo=({id,title,projectId,agentId,status}:Conversation)=>({id,title,projectId,agentId,status});
+        const conversationInfo=({id,title,projectId,agentId,status,lastOutcome}:Conversation)=>({id,title,projectId,agentId,status,lastOutcome:lastOutcome??null,origin:manager.isDedicatedConversation(id)?'task' as const:'chat' as const,queueWait:queueWaits.get(id)});
         const query=String(args.query??'').trim().toLowerCase();
         const shared=(target:Conversation)=>isSystemAgent(config,source.agentId)?requestedOriginalChat(source,target,runtime.humanEventId):undefined;
         const listConversations=()=>store.listConversations().filter(c=>{
-          if(args.projectId&&c.projectId!==args.projectId||args.agentId&&c.agentId!==args.agentId||query&&!(c.title??'').toLowerCase().includes(query))return false;
+          if(args.projectId&&c.projectId!==args.projectId||args.agentId&&c.agentId!==args.agentId||query&&!`${c.title??''}\n${c.id}`.toLowerCase().includes(query))return false;
           try{
             if(c.agentId===source.agentId)canRead(c.id);
             else {

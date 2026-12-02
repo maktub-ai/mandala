@@ -39,10 +39,10 @@ test('keeps composer settings in place while status changes and actions remain a
   }
   await page.setViewportSize({ width: 1280, height: 850 });
   await page.getByRole('button', { name: '停止执行', exact: true }).click();
-  await expect(status).toHaveText('已中断');
+  await expect(status).toHaveText('已停止');
   await expect.poll(async () => (await model.boundingBox())!.x).toBe(idleLeft);
   await composer.fill('approval');
-  await page.getByRole('button', { name: '继续执行', exact: true }).click();
+  await page.getByRole('button', { name: '发送消息', exact: true }).click();
   await expect(status).toHaveText('等待审批');
   await expect(page.getByRole('button', { name: '允许本次', exact: true })).toBeVisible();
   await expect.poll(async () => (await model.boundingBox())!.x).toBe(idleLeft);

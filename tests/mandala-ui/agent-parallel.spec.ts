@@ -8,7 +8,7 @@ for(const mode of ['light','dark'] as const)for(const width of [1440,390])test(`
  await page.addInitScript(mode=>localStorage.setItem('mana-theme',mode),mode);
  await page.setViewportSize({width,height:1000});
  await page.goto('/agents/'+agent.id+'?tab=execution');
- const limit=page.getByRole('spinbutton',{name:'后台并行上限',exact:true});
+ const limit=page.getByRole('spinbutton',{name:'并发上限',exact:true});
  await expect(limit).toBeVisible();
  await limit.fill('2');
  await expect.poll(async()=>{const body=await(await request.get('/api/config')).json();return(body.config??body).agents.find((a:{id:string})=>a.id===agent.id).maxParallel;}).toBe(2);

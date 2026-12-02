@@ -611,13 +611,14 @@ export function createHttpServer({
       }
       if (path === "/api/conversations") {
         if (method === "GET") {
-          const origin=url.searchParams.get('origin')??'chat';
+          // A search looks everywhere unless the caller narrows it; the plain list shows Chats only.
+          const origin=url.searchParams.get('origin')??(url.searchParams.get('query')?.trim()?'all':'chat');
           if(!['chat','task','all'].includes(origin)||url.searchParams.getAll('origin').length>1)throw new DomainError('invalid_query',422,'Invalid conversation source');
           const conversations=readScope(()=>store.listConversations().flatMap(c=>{
             const source=manager.isDedicatedConversation(c.id)?'task' as const:'chat' as const;
             if(origin!=='all'&&source!==origin)return [];
             try{manager.authorizeConversationRead(c.id);}catch(error){if(error instanceof DomainError&&error.status===403)return [];throw error;}
-            return [{...c,...(url.searchParams.has('origin')?{origin:source}:{})}];
+            return [{...c,...(url.searchParams.has('origin')||origin==='all'?{origin:source}:{})}];
           }));
           const normalize = (text: string) => text.normalize('NFKC').toLowerCase();
           const terms = normalize(url.searchParams.get('query') ?? '').trim().split(/\s+/).filter(Boolean);

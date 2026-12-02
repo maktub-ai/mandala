@@ -323,7 +323,7 @@ for(const interrupt of [false,true])test(`lost keyed continuation receipt is rea
  await page.goto(`/?project=resilience&conversation=${chat.id}`);
  const composer=page.getByRole('textbox',{name:'消息',exact:true});
  await composer.fill('Continue exactly once');
- if (interrupt) await interruptSend(page); else await page.getByRole('button', { name: '继续执行', exact: true }).click();
+ if (interrupt) await interruptSend(page); else await page.getByRole('button', { name: '发送消息', exact: true }).click();
  await expect(composer).toHaveValue('');
  await expect(page.getByRole('alert')).toHaveCount(0);
  await expect(page.getByText('Fixture reply: Continue exactly once',{exact:true})).toBeVisible();
@@ -487,7 +487,7 @@ writerConflictTest('queued writer conflict restores a draft in the same chat and
  expect((await request.put('/api/config',{data:released})).ok()).toBe(true);
  await expect(page.getByText('Fixture reply: '+text,{exact:true})).toHaveCount(0);
  expect(submissions).toEqual([]);
- await page.getByRole('button',{name:'继续执行',exact:true}).click();
+ await page.getByRole('button',{name:'发送消息',exact:true}).click();
  await expect(page.getByText('Fixture reply: '+text,{exact:true})).toHaveCount(1);
  expect(submissions).toEqual([{path:'/api/conversations/'+chat.id+'/continue',body:expect.objectContaining({text,attachments:[expect.any(String)],references:[{id:referenceId}]})}]);
  const preservedAttachment=await request.get(attachmentPath+'/'+submissions[0].body.attachments[0]+'?download=1');
@@ -534,7 +534,7 @@ writerConflictTest('the primary chat can cancel or explicitly link an empty nati
   await expect(restore).toBeDisabled();
   await expect(page.locator('.composer-attachments')).toContainText('selected.txt');
   await expect(page.getByText('Prior visible history for isolated continuation', { exact: true })).toBeVisible();
-  await page.getByRole('button', { name: '继续执行', exact: true }).click();
+  await page.getByRole('button', { name: '发送消息', exact: true }).click();
   await expect(page.getByText(/Fixture reply: Manual input after review/)).toBeVisible();
   expect((await read()).nativeId).toBe(next);
   expect((await history()).filter((event: { kind: string }) => event.kind === 'user')).toHaveLength(turnCount + 1);

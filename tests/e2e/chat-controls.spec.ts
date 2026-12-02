@@ -45,7 +45,7 @@ test("the workbench updates when a background conversation stops", async ({ page
   const conversation = page.locator(".project-chat-row").filter({ hasText: "hold" });
   await expect(conversation).toContainText("执行中");
   await request.post(`/api/conversations/${chat.id}/stop`, { data: {} });
-  await expect(conversation).toContainText("已中断");
+  await expect(conversation).toContainText("已停止");
 });
 
 test("locks an approval while submitting and restores it after a failed request", async ({ page }) => {
@@ -154,7 +154,7 @@ test("a delayed archive response cannot hide a newer running turn or replace cur
     await page.keyboard.press("Escape");
     expect((await (await request.get(`/api/conversations/${id}`)).json()).conversation.archivedAt).toBeNull();
     await page.getByRole("button", { name: "停止执行", exact: true }).click();
-    await expect(page.getByTestId("chat-status")).toHaveText("已中断");
+    await expect(page.getByTestId("chat-status")).toHaveText("已停止");
   } finally {
     release();
     await request.post(`/api/conversations/${id}/stop`);
@@ -214,12 +214,12 @@ test("an unresponsive CLI stops within a bounded time and explicit continuation 
   await stop.click();
   await expect(stop).toBeDisabled();
   await expect(stop).toHaveAttribute("title", "正在停止…");
-  await expect(page.getByTestId("chat-status")).toHaveText("已中断", { timeout: 6000 });
+  await expect(page.getByTestId("chat-status")).toHaveText("待确认", { timeout: 6000 });
   await page.getByLabel("消息", { exact: true }).fill("Continue personal reading");
   const continued = page.waitForResponse(response => response.request().method() === "POST" && response.url().endsWith("/continue"));
-  await page.getByRole("button", { name: "继续执行", exact: true }).click();
+  await page.getByRole("button", { name: "确认已停止并继续", exact: true }).click();
   expect((await continued).ok()).toBe(true);
-  await expect(page.getByTestId("chat-status")).toHaveText("已中断");
+  await expect(page.getByTestId("chat-status")).toHaveText("待确认");
   const queued=await(await request.get('/api/conversations/'+id+'/queue')).json();expect(queued.find((input:any)=>input.text==='Continue personal reading')).toMatchObject({state:'queued'});await expect(page.getByText('Fixture reply: Continue personal reading',{exact:true})).toHaveCount(0);
   const other=await(await request.post('/api/conversations',{data:{projectId:'controls',agentId:'worker',cli:'codex',workspaceId:null}})).json();expect((await request.post('/api/conversations/'+other.id+'/messages',{data:{text:'Other independent directory'}})).ok()).toBe(true);await expect.poll(async()=>(await(await request.get('/api/conversations/'+other.id)).json()).conversation.status).toBe('idle');expect((await(await request.get('/api/conversations/'+id+'/queue')).json()).find((input:any)=>input.text==='Continue personal reading').state).toBe('queued');
 });
@@ -236,7 +236,7 @@ test("stop remains available before the native turn has started", async ({ page,
   const id = new URL(page.url()).searchParams.get("conversation");
   expect((await (await request.get(`/api/conversations/${id}`)).json()).conversation.turnId).toBeNull();
   await stop.click();
-  await expect(page.getByTestId("chat-status")).toHaveText("已中断", { timeout: 6000 });
+  await expect(page.getByTestId("chat-status")).toHaveText("已停止", { timeout: 6000 });
   // Keep this intentionally empty history from colliding with the global New chat button in later cases.
   expect((await request.patch(`/api/conversations/${id}`, { data: { title: "Stopped personal startup" } })).ok()).toBe(true);
 });
@@ -269,5 +269,5 @@ test("a stale idle snapshot cannot hide Stop for a newer running turn", async ({
   await expect(page.getByTestId("chat-status")).toHaveText("执行中");
   await expect(page.getByRole("button", { name: "停止执行", exact: true })).toBeEnabled();
   await page.getByRole("button", { name: "停止执行", exact: true }).click();
-  await expect(page.getByTestId("chat-status")).toHaveText("已中断");
+  await expect(page.getByTestId("chat-status")).toHaveText("已停止");
 });

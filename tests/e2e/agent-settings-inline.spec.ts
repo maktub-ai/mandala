@@ -70,11 +70,11 @@ test('advanced permissions retain inherited policy and validate concurrency with
  const advanced=page.locator('.agent-settings-advanced');await expect(advanced).not.toHaveAttribute('open','');
  await expect(advanced.locator(':scope > summary')).toContainText('3');await advanced.locator(':scope > summary').click();
  await expect(page.getByRole('region',{name:'审批规则',exact:true})).toBeVisible();
- await page.getByRole('spinbutton',{name:'后台并行上限',exact:true}).fill('2');await waitForAutosave(page);
+ await page.getByRole('spinbutton',{name:'并发上限',exact:true}).fill('2');await waitForAutosave(page);
  await page.reload();await page.locator('.agent-settings-advanced > summary').click();
- await expect(page.getByRole('spinbutton',{name:'后台并行上限',exact:true})).toHaveValue('2');
- await page.getByRole('spinbutton',{name:'后台并行上限',exact:true}).fill('0');
- await expect(page.getByRole('spinbutton',{name:'后台并行上限',exact:true})).toHaveValue('2');
+ await expect(page.getByRole('spinbutton',{name:'并发上限',exact:true})).toHaveValue('2');
+ await page.getByRole('spinbutton',{name:'并发上限',exact:true}).fill('0');
+ await expect(page.getByRole('spinbutton',{name:'并发上限',exact:true})).toHaveValue('2');
  expect((await(await request.get('/api/config')).json()).config.agents[0].runtime).toBeUndefined();
 });
 

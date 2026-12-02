@@ -84,7 +84,7 @@ test('defaults to folded activity, opens tool bodies only on inspection, and fol
  await expect(group.locator('.operation-output')).toContainText('Synthetic file contents: src/export-billing.ts');
  await expect(page.locator('.composer-toolbar')).toContainText('Fixture');await expect(page.getByText('读取草稿…',{exact:true})).toHaveCount(0);await page.screenshot({path:testInfo.outputPath('grouped-active.png')});
  await page.getByRole('button',{name:'停止执行',exact:true}).click();
- await expect(page.getByTestId('chat-status')).toHaveText('已中断');
+ await expect(page.getByTestId('chat-status')).toHaveText('已停止');
  await expect(current.locator('.operation-content')).toHaveCount(0);
  await current.locator(':scope > summary').click();
  await expect(current.locator('.operation-output')).toContainText('记录数校验：执行中');

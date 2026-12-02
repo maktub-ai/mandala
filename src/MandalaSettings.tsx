@@ -51,7 +51,7 @@ export default function MandalaSettings({ onSaved }: { onSaved: (config: Config,
       .catch(reason => { if (active) setCatalog({ choices: [], loading: false, error: reason.message }); });
     return () => { active = false; };
   }, [loaded, cli, catalogRefresh]);
-  const valid = !!values && !!values.name.trim() && !!values.cli && Number(values.maxParallel) >= 1 && Number.isInteger(Number(values.maxParallel));
+  const valid = !!values && !!values.name.trim() && !!values.cli && Number(values.maxParallel) >= 1 && Number(values.maxParallel) <= 20 && Number.isInteger(Number(values.maxParallel));
   const save = async (next: Values) => {
     if (inFlight.current) return;
     inFlight.current = true; setSaveState('saving'); setError('');
@@ -100,8 +100,8 @@ export default function MandalaSettings({ onSaved }: { onSaved: (config: Config,
       <SettingRow label={say('默认思考强度','Default reasoning effort')}>
         <AgentEffortPicker cli={cli} model={effortCatalog.model} value={values.defaultEffort} pending={effortCatalog.pending} reverted={effortReverted} onChange={defaultEffort=>{setEffortReverted(false);patch({defaultEffort});}}/>
       </SettingRow>
-      <SettingRow label={say('后台总并行上限', 'Background concurrency limit')} htmlFor="mandala-parallel" hint={say('主对话不占用后台名额。降低上限不会打断正在执行的工作。', 'The main chat does not use a background slot. Lowering the limit never interrupts running work.')}>
-        <Input id="mandala-parallel" className="setting-row-field" type="number" min={1} step={1} required value={values.maxParallel} onChange={event => patch({ maxParallel: event.target.value }, true)} />
+      <SettingRow label={say('并发上限', 'Concurrency limit')} htmlFor="mandala-parallel" hint={say('Mandala 自己的后台对话最多同时执行几个（1–20）。主对话不占名额；其他 Agent 在各自设置里调整。超出时排队并显示原因，降低上限不会打断正在执行的工作。', 'How many of Mandala\'s own background chats may run at once (1–20). The main chat never uses a slot; other Agents have their own limits. Extra work queues with a visible reason, and lowering the limit never interrupts running work.')}>
+        <Input id="mandala-parallel" className="setting-row-field" type="number" min={1} max={20} step={1} required value={values.maxParallel} onChange={event => patch({ maxParallel: event.target.value }, true)} />
       </SettingRow>
       <SettingSwitch label={say('显示执行详情', 'Show execution details')} hint={say('在主对话中展示工具调用与执行过程。', 'Show tool calls and execution steps in the main chat.')} checked={values.showExecutionDetails} onChange={checked => patch({ showExecutionDetails: checked })} />
     </SettingsGroup>

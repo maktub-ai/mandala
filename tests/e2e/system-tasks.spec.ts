@@ -84,7 +84,7 @@ test("automatic title appears while the first turn is still running", async ({ p
   expect(memory.ok()).toBe(true);
   expect((await memory.json()).records).toEqual([]);
   await page.getByRole("button", { name: "停止执行", exact: true }).click();
-  await expect(page.getByTestId("chat-status")).toHaveText("已中断");
+  await expect(page.getByTestId("chat-status")).toHaveText("已停止");
 });
 
 

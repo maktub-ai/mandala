@@ -1,3 +1,4 @@
+import {waitLabel} from '../shared/conversation-state';
 import {useEffect,useRef,useState,type MouseEvent,type ReactNode} from 'react';
 import type {Config} from '../shared/types';
 import type {Task} from '../shared/tasks';
@@ -72,7 +73,7 @@ export default function MandalaCollabTab({conversationId,config,goals,tasks,rows
      {reference('chat',row.id,title)}
     </div>
     {/* A Task's chats follow their Task; a standalone collaboration chat carries its own done state. */}
-    <p className="mandala-chat-status" data-tone={collabChatTone[status]}>{nested?<><StatusMark tone={collabChatTone[status]} shape={collabChatShape[status]}/><span>{labels[status]}</span></>:<ChatStatusMenu id={row.id} title={title} completed={row.state==='completed'} tone={collabChatTone[status]} trigger={<><StatusMark tone={collabChatTone[status]} shape={collabChatShape[status]}/><span>{labels[status]}</span></>} {...menuProps('chat:'+row.id)} onChanged={onChanged}/>}{agent&&<><span aria-hidden="true">·</span><span>{agent.name}</span></>}</p>
+    <p className="mandala-chat-status" data-tone={collabChatTone[status]} title={row.queueWait?waitLabel(row.queueWait,t):undefined}>{nested?<><StatusMark tone={collabChatTone[status]} shape={collabChatShape[status]}/><span>{labels[status]}</span></>:<ChatStatusMenu id={row.id} title={title} completed={row.state==='completed'} statusLabel={labels[status]} facts={row} tone={collabChatTone[status]} trigger={<><StatusMark tone={collabChatTone[status]} shape={collabChatShape[status]}/><span>{labels[status]}</span></>} {...menuProps('chat:'+row.id)} onChanged={onChanged}/>}{agent&&<><span aria-hidden="true">·</span><span>{agent.name}</span></>}</p>
     {preview&&<p className="mandala-chat-preview" data-open={open||undefined}>{speaker&&<strong>{speaker}{t('：',': ')}</strong>}{preview}</p>}
     {open&&<div className="mandala-chat-actions">
      <a className="mandala-chat-action" data-primary href={path} onClick={follow(path)}><Icon name="send" size={13}/>{t('打开对话继续追问','Open chat to follow up')}</a>

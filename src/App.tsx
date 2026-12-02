@@ -1,4 +1,4 @@
-import {turnEndedEarly} from '../shared/conversation-state';
+import {occupancyLabel, turnEndedEarly} from '../shared/conversation-state';
 import VoiceInput from './VoiceInput';
 import {appendVoiceText} from '../shared/voice';
 import { useUiExtensions } from './UiExtensions';
@@ -120,12 +120,6 @@ import { questionReplyPresenter } from "../shared/questions";
 const emptyReferenceItems: ComposerReferenceItem[] = [];
 const composerDragTypes = [quoteDragType, conversationDragType, referenceDragType];
 
-const labels = {
-  idle: "就绪",
-  running: "执行中",
-  approval: "等待审批",
-  unconfirmed: "待确认",
-} as const;
 function normalizeOrganizationRoute() {
   const current=location.pathname+location.search+location.hash,canonical=canonicalObjectPath(current);
   if(canonical!==current)history.replaceState(history.state,"",canonical);
@@ -2055,8 +2049,8 @@ export default function App({ account, userInitial, draftIdentity = "fixture" }:
             />
             <ComposerDraftNotice draft={composerDraft} onReselect={()=>fileInput.current?.click()}/>
             {!pending && <ComposerRecovery draft={composerDraft} onResolved={()=>retrySubmissions.current.delete(selected)}/>}
-            <span className="composer-status" role="status" data-testid="chat-status" hidden={!pending && (!chat || chat.status === "idle")}>
-              {t(pending ? "启动中" : labels[chat?.status ?? "idle"])}
+            <span className="composer-status" role="status" data-testid="chat-status" hidden={!pending && (!chat || chat.status === "idle" && !turnEndedEarly(chat))}>
+              {pending ? t("启动中") : occupancyLabel(chat?.status ?? "idle", chat?.lastOutcome, localize)}
             </span>
             <div className="composer-toolbar">
               <Button type="button" variant="ghost" className="attachment-button" aria-label={t("上传附件")} title={t("上传附件")} disabled={pending || branchPending} onClick={() => fileInput.current?.click()}><Icon name="plus" size={18} /></Button>

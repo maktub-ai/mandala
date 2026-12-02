@@ -46,11 +46,11 @@ test("saves config, chats, approves, stops, continues, reloads and changes theme
   await page.getByRole("textbox", { name: "消息", exact: true }).fill("hold");
   await page.getByRole("button", { name: "发送消息" }).click();
   await page.getByRole("button", { name: "停止执行" }).click();
-  await expect(page.getByTestId("chat-status")).toHaveText("已中断");
+  await expect(page.getByTestId("chat-status")).toHaveText("已停止");
   await page
     .getByRole("textbox", { name: "消息", exact: true })
     .fill("continue");
-  await page.getByRole("button", { name: "继续执行" }).click();
+  await page.getByRole("button", { name: "发送消息" }).click();
   await expect(
     page.getByText("Fixture reply: continue", { exact: true }),
   ).toBeVisible();

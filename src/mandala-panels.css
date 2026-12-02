@@ -240,6 +240,8 @@ a.mandala-rule-last:hover > svg:last-child,.mandala-rule:focus-within a.mandala-
 @media(pointer:coarse) { .mandala-panels button.collab-status-trigger > svg:last-child { opacity:1; } }
 [data-slot="dropdown-menu-content"].collab-status-menu { width:auto; min-width:184px; max-width:260px; }
 .collab-status-menu .collab-status-menu-label { padding:4px 6px 2px; color:var(--muted); font-size:var(--type-meta); font-weight:500; }
+.collab-status-menu-current { display:flex; align-items:center; gap:8px; padding:4px 6px 6px; font-size:var(--type-body, 13px); font-weight:500; color:var(--text); }
+.collab-status-menu-current > .status-mark, .collab-status-menu-current svg { flex:none; }
 .collab-status-menu .collab-status-menu-text { flex:1; min-width:0; }
 .collab-status-menu .status-mark { width:14px; height:14px; }
 .collab-status-menu-hint, .collab-status-menu-error { margin:2px 6px 4px; color:var(--muted); font-size:var(--type-meta); line-height:16px; }

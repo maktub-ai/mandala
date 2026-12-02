@@ -46,14 +46,14 @@ test("Agent defaults and per-chat overrides persist and cannot change during a t
   const read = async () => (await (await request.get(`/api/conversations/${id}`)).json()).conversation;
   expect((await read()).approvalMode).toBe("auto");
   await page.getByRole("button", { name: "停止执行", exact: true }).click();
-  await expect(page.getByTestId("chat-status")).toHaveText("已中断");
+  await expect(page.getByTestId("chat-status")).toHaveText("已停止");
   await chooseOption(page, mode, "default");
   await expect(mode).toBeEnabled();
   await expect.poll(async () => (await read()).approvalMode).toBe("default");
   await page.reload();
   await expect(mode).toHaveAttribute("data-value", "default");
   await page.getByLabel("消息", { exact: true }).fill("Read a personal sample");
-  await page.getByRole("button", { name: "继续执行", exact: true }).click();
+  await page.getByRole("button", { name: "发送消息", exact: true }).click();
   await expect(page.getByTestId("chat-status")).toHaveText("就绪");
   await chooseOption(page, mode, "");
   await expect.poll(async () => (await read()).approvalMode).toBeNull();

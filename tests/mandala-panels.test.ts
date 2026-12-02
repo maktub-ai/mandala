@@ -59,8 +59,8 @@ import type {MandalaGoal} from '../shared/mandala-coordination';
 import type {AutomationRun} from '../shared/automations';
 const progress=(id:string,extra:Partial<ConversationProgress>={})=>({id,title:id,agentId:'a',projectId:'',cli:'codex',executionStatus:'idle',state:'recent',reopenState:'recent',active:true,live:false,withinWindow:true,activityAt:'2026-11-20T10:00:00Z',completedAt:null,requestPreview:null,hasNewActivity:false,taskIds:[],relatedConversationIds:[],handoff:null,directUserAt:null,...extra}) as ConversationProgress;
 const handoff=(state:'queued'|'running'|'succeeded'|'failed'|'unknown',replyState:'pending'|'queued'|'consumed'|'parked'='pending',source='main')=>({sourceConversationId:source,state,replyState,createdAt:'2026-11-20T09:00:00Z'});
-it('tells a reply Mandala has followed up apart from one still waiting, and lets a direct follow-up speak for itself',()=>{
- expect(collabChatStatus(progress('c',{handoff:handoff('succeeded','consumed')}),[])).toBe('summarized');
+it('shows a handoff reply once, and lets the Chat\'s own state and a direct follow-up speak for themselves',()=>{
+ expect(collabChatStatus(progress('c',{handoff:handoff('succeeded','consumed')}),[])).toBe('replied');
  expect(collabChatStatus(progress('c',{handoff:handoff('succeeded','parked')}),[])).toBe('replied');
  expect(collabChatStatus(progress('c',{handoff:handoff('running')}),[])).toBe('running');
  expect(collabChatStatus(progress('c',{handoff:handoff('failed')}),[])).toBe('failed');
@@ -70,6 +70,14 @@ it('tells a reply Mandala has followed up apart from one still waiting, and lets
  expect(collabChatStatus(progress('c',{...direct,executionStatus:'running'}),[])).toBe('running');
  expect(collabChatStatus(progress('c',{...direct,activityAt:'2026-11-20T09:40:00Z'}),[])).toBe('replied');
  expect(collabChatStatus(progress('c',{...direct,activityAt:'2026-11-20T09:30:00Z'}),[])).toBe('idle');
+});
+it('reads the Chat\'s real state before its handoff: unconfirmed, queued with a reason, failed and stopped',()=>{
+ const done={handoff:handoff('succeeded','consumed')};
+ expect(collabChatStatus(progress('c',{...done,executionStatus:'unconfirmed'}),[])).toBe('unconfirmed');
+ expect(collabChatStatus(progress('c',{...done,queueWait:{reason:'agent_capacity',since:'2026-11-20T10:00:00Z'}}),[])).toBe('queued');
+ expect(collabChatStatus(progress('c',{...done,lastOutcome:'failed'}),[])).toBe('failed');
+ expect(collabChatStatus(progress('c',{...done,lastOutcome:'stopped'}),[])).toBe('stopped');
+ expect(collabChatStatus(progress('c',{lastOutcome:'stopped'}),[])).toBe('stopped');
 });
 it('puts Chats first-class beside Tasks: needs you, then activity by latest change, then wrapped up',()=>{
  const task=(id:string,state:Task['state'],conversationIds:string[]=[],activityAt='2026-11-20T08:00:00Z')=>({id,goal:id+'\nmore',state,waitingReason:null,assigneeAgentId:'a',projectIds:[],conversationIds,executions:conversationIds.map(conversationId=>({id:'e-'+conversationId,conversationId,agentId:'a',title:conversationId,createdAt:activityAt})),activityAt,createdAt:activityAt}) as unknown as Task;
