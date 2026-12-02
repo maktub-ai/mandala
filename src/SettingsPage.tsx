@@ -22,6 +22,7 @@ import Input from './ui/Input';
 import ThemeSettings from "./ThemeSettings";
 import LoadingState from './ui/LoadingState';
 import Disclosure from './ui/Disclosure';
+import { resetHints } from './hints';
 import React, { useEffect, useRef, useState } from "react";
 import type { Agent, Cli, Config, ModelChoice, Project, RuntimeConfig } from "../shared/types";
 import AppSidebar, { SidebarToggle, type SidebarNavigation } from "./AppSidebar";
@@ -118,6 +119,7 @@ export default function SettingsPage({ navigation, mobileNav, onMobileNav, secti
   const section = requestedSection === "agents" && initialProjectId && !initialAgentId ? "projects" : requestedSection;
   const {text: localize,  t, language, setLanguage, languages, errorText } = useLanguage();
   const [desktopCliBusy,setDesktopCliBusy]=useState(false);
+  const [hintsReset,setHintsReset]=useState(false);
   useEffect(()=>{if(section!=='cli')return;onNavigationLockChange(desktopCliBusy);return()=>onNavigationLockChange(false);},[desktopCliBusy,onNavigationLockChange,section]);
   const locked = loading || runtimeSaving || desktopCliBusy;
   const [projectId, setProjectId] = useState(initialProjectId);
@@ -268,7 +270,8 @@ export default function SettingsPage({ navigation, mobileNav, onMobileNav, secti
           <SettingsGroup title={localize('帮助', 'Help')}>
             <SettingRow label={localize('命令面板', 'Command palette')} hint={localize('搜索对话、页面和命令。', 'Search chats, pages and commands.')}><Button type="button" onClick={onPalette}>{localize('打开命令面板', 'Open command palette')}<kbd className="shortcut-key" aria-hidden="true">{shortcutLabel('palette')}</kbd></Button></SettingRow>
             <SettingRow label={localize('快捷键', 'Keyboard shortcuts')} hint={localize('查看对话和导航的快捷键。', 'View shortcuts for chats and navigation.')}><Button type="button" onClick={onShortcuts}>{localize('快捷键', 'Keyboard shortcuts')}</Button></SettingRow>
-            <SettingRow label={localize('新手指引', 'Getting started')} hint={localize('重新检测本机 CLI，并按首次使用的步骤走一遍。不会改动已有对话、Agent 和项目。', 'Check the CLIs on this computer again and walk through first-use setup. Existing chats, Agents and Projects stay as they are.')}><Button type="button" onClick={() => onOpenPath('/?welcome=1')}>{localize('打开新手指引', 'Open getting started')}</Button></SettingRow>
+            <SettingRow label={localize('新手指引', 'Getting started')} hint={localize('重新检测本机的 AI 编程工具，并按首次使用的步骤走一遍。不会改动已有对话、Agent 和项目。', 'Check the AI coding tools on this computer again and walk through first-use setup. Existing chats, Agents and Projects stay as they are.')}><Button type="button" onClick={() => onOpenPath('/?welcome=1')}>{localize('打开新手指引', 'Open getting started')}</Button></SettingRow>
+            <SettingRow label={localize('使用提示', 'Usage hints')} hint={localize('第一次碰到协作面板、验收等功能时出现的一句话提示。关掉后可以在这里重新显示。', 'One-line hints shown the first time you meet the collaboration panel, review and similar features. Show them again here after dismissing.')}><Button type="button" disabled={hintsReset} onClick={() => { resetHints(); setHintsReset(true); }}>{hintsReset ? localize('已重新显示', 'Hints restored') : localize('重新显示提示', 'Show hints again')}</Button></SettingRow>
           </SettingsGroup>
         </>}
         {section === "appearance" && <>

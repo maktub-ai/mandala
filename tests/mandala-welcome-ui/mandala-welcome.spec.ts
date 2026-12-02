@@ -20,37 +20,35 @@ for(const language of ['zh-CN','en'] as const) for(const width of [1440,1024,768
   });
 }
 
-test('suggestions prepare an editable draft, preserve it on reload, and disappear after sending',async({page,request})=>{
+test('Mandala greets first; starters fill or send, the draft survives reload, and the greeting leaves after sending',async({page,request})=>{
   await page.goto('/mandala');
   const guide=page.locator('.mandala-welcome'),composer=page.getByRole('textbox',{name:'消息',exact:true});
+  await expect(guide.getByText(/你好，我是 Mandala/)).toBeVisible();
+  await expect(guide.getByText(/先交给我一件具体的事试试/)).toBeVisible();
+  await expect(composer).toHaveAttribute('placeholder',/例如：/);
   const system=await(await request.get('/api/mandala')).json();
   const before=await(await request.get('/api/conversations/'+system.conversation.id+'/history')).json();
   const executions:string[]=[];
   page.on('request',req=>{if(req.method()==='POST'&&/\/api\/conversations\/[^/]+\/(messages|queue)$/.test(new URL(req.url()).pathname))executions.push(req.url());});
-  await guide.getByRole('button',{name:/梳理现有工作/}).focus();
+  await guide.getByRole('button',{name:'交给你一件事…',exact:true}).focus();
   await page.keyboard.press('Enter');
   await expect(composer).toBeFocused();
-  await expect(composer).toHaveValue(/按业务整理 Project.*知识可复用的模块建议 Agent/);
+  await expect(composer).toHaveValue('帮我');
   await expect(guide.getByRole('button').first()).toBeDisabled();
-  await composer.fill('保留我自己编辑的业务描述');
+  await composer.fill('保留我自己编辑的草稿');
   await page.reload();
-  await expect(composer).toHaveValue('保留我自己编辑的业务描述');
+  await expect(composer).toHaveValue('保留我自己编辑的草稿');
   await expect(guide.getByRole('button').first()).toBeDisabled();
   expect(executions).toEqual([]);
   expect(await(await request.get('/api/conversations/'+system.conversation.id+'/history')).json()).toEqual(before);
   await composer.fill('');
-  await guide.getByRole('button',{name:/介绍我的业务/}).click();
-  await expect(composer).toHaveValue(/先问我主要负责哪些业务/);
-  await composer.fill('');
-  await guide.getByRole('button',{name:/先推进一件事/}).click();
-  await expect(composer).toHaveValue(/相关工作路径和完成标准/);
-  expect(executions).toEqual([]);
-  await composer.fill('hello');
-  await page.getByRole('button',{name:'发送消息',exact:true}).click();
-  await expect(page.getByText('Fixture reply: hello',{exact:true})).toBeVisible();
+  await guide.getByRole('button',{name:'你能做什么？',exact:true}).click();
+  await expect(page.getByText('Fixture reply: 你能做什么？',{exact:true})).toBeVisible();
+  expect(executions).toHaveLength(1);
   await expect(guide).toHaveCount(0);
+  await expect(composer).toHaveValue('');
   await page.reload();
-  await expect(page.getByText('Fixture reply: hello',{exact:true})).toBeVisible();
+  await expect(page.getByText('Fixture reply: 你能做什么？',{exact:true})).toBeVisible();
   await expect(guide).toHaveCount(0);
   await page.goto('/?project=&agent=');
   await expect(guide).toHaveCount(0);

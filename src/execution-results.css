@@ -24,3 +24,7 @@
 .execution-result-task:hover { border-color:var(--border-strong); }
 .execution-result-task:focus-visible { outline:2px solid var(--focus); outline-offset:2px; }
 @media (pointer:coarse) { .execution-result-task { min-height:44px; } }
+
+/* One-time hint the first time a task awaits review. */
+.execution-review-hint { display:flex; align-items:center; gap:8px; margin:8px 0 0; padding-top:8px; border-top:1px dashed var(--border-soft); color:var(--muted); font-size:var(--type-meta); line-height:1.5; }
+.execution-review-hint > span { flex:1; min-width:0; }

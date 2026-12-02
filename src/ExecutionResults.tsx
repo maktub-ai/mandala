@@ -5,6 +5,7 @@ import Button from './ui/Button';
 import {useLanguage} from './i18n';
 import {executionResultHref,type ChatDeliveries,type ChatTaskReview,type ConversationResult} from '../shared/conversation-results';
 import Icon,{type IconName} from './ui/Icon';
+import {useHint} from './hints';
 import StatusLabel from './ui/StatusLabel';
 import MarkdownMessage from './MarkdownMessage';
 import IdentityAvatar from './IdentityAvatar';
@@ -48,8 +49,8 @@ function AcceptTask({taskId,revision,runId,onRefresh}:{taskId:string;revision:nu
 
 /** A task awaiting review is one row: what was delivered, its state, and the two ways to act on it. */
 export function ChatReviewRequests({reviews,onRefresh,onOpen}:{reviews:ChatTaskReview[];onRefresh:()=>void;onOpen:(path:string)=>void}){
- const {text:t}=useLanguage();
- return <>{reviews.map(review=>{
+ const {text:t}=useLanguage(),[hintVisible,dismissHint]=useHint('first-review');
+ return <>{reviews.map((review,index)=>{
   const href='/tasks/'+encodeURIComponent(review.taskId),title=review.goal.split('\n')[0];
   return <article key={review.taskId} className="operation-card execution-review" data-attention="true" aria-label={t('待验收任务','Task awaiting review')}>
    <div className="operation-row">
@@ -58,9 +59,11 @@ export function ChatReviewRequests({reviews,onRefresh,onOpen}:{reviews:ChatTaskR
     <div className="operation-row-side">
      <StatusLabel filled icon="approval" tone="warning">{t('待验收','Awaiting review')}</StatusLabel>
      <a className="operation-icon-link" href={href} aria-label={t('查看任务','View task')} title={t('查看任务','View task')} onClick={event=>{if(event.button||event.metaKey||event.ctrlKey||event.shiftKey||event.altKey)return;event.preventDefault();onOpen(href);}}><Icon name="external-link" size={15}/></a>
-     <AcceptTask key={review.revision} {...review} onRefresh={onRefresh}/>
+     <AcceptTask key={review.revision} {...review} onRefresh={()=>{dismissHint();onRefresh();}}/>
     </div>
    </div>
+   {index===0&&hintVisible&&<p className="execution-review-hint" role="note"><span>{t('跑完不等于完成，由你来判断：满意就点「确认完成」，不满意直接在对话里回复。','A finished run is not a finished job. You decide: confirm completion if it is right, or reply in the chat if not.')}</span>
+    <Button type="button" size="sm" variant="ghost" className="icon-button" aria-label={t('知道了','Got it')} title={t('知道了','Got it')} onClick={dismissHint}><Icon name="close" size={14}/></Button></p>}
   </article>;
  })}</>;
 }

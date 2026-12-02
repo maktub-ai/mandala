@@ -263,6 +263,7 @@ Review is required for each changed module, independent of tests: light and dark
 
 | Date | Change |
 | --- | --- |
+| 2026-12-02 | First use: one decision (which AI coding tool, recommended one preselected, one Get started button), then the Mandala main chat opens with a host-written greeting bubble and three short starters. Concepts (Collaboration panel, review) get one dismissible in-place hint each, reset from Settings › General. |
 | 2026-11-25 | Settings grouped into Preferences / Workspace / Connections / App with a grouped rail; one row grammar (standard, switch, segmented, stacked, status, resource) and save-as-you-go; Mandala settings move from a dialog to a page. |
 | 2026-11-25 | First-use empty states: in-place dashed blueprint of the first item replaces the centred layered illustration on Tasks, Projects, Agents, Schedules and the Mandala side panel. |
 | 2026-11-25 | Chat operation cards: one header line and always-visible rows; replies summarized by Mandala with originals folded under the summary. |

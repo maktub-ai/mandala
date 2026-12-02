@@ -1203,6 +1203,14 @@ export default function App({ account, userInitial, draftIdentity = "fixture" }:
     if (mandalaMain && queued.id===selected && queued.view===navigationVersion.current && !composerDraft.pending &&
       queued.fingerprint===composerDraftFingerprint(composerDraft.value)) void send();
   },[composerReadyToSend,selected]);
+  // A welcome starter fills the composer, then sends once the draft state holds exactly that text.
+  const starterSend = useRef<string | null>(null);
+  useEffect(()=>{
+    const starter=starterSend.current;
+    if (starter===null || !composerReadyToSend) return;
+    starterSend.current=null;
+    if (mandalaMain && text===starter) void send();
+  },[text,composerReadyToSend]);
   const editMessage = async () => {
     if (!editingMessage?.text.trim() || busy || branchPending || !selected) return;
     const source = selected, view = navigationVersion.current, request = ++branchRequest.current;
@@ -1529,18 +1537,15 @@ export default function App({ account, userInitial, draftIdentity = "fixture" }:
       return open(conversation);
     } catch(reason){setError((reason as Error).message);} finally{setMandalaLoading(false);}
   };
-  // First use ends by adopting the chosen CLI everywhere it is needed, then handing off; nothing is sent.
-  const finishOnboarding = async (chosen: Cli, action: "mandala" | "chat" | "agent") => {
-    const saved = await adoptRuntime(chosen, action === "mandala");
+  // First use ends by adopting the chosen CLI for Mandala, then opening its main chat; nothing is sent.
+  const finishOnboarding = async (chosen: Cli) => {
+    const saved = await adoptRuntime(chosen, true);
     settingsSaved.current = saved.config; configRevision.current = saved.revision; latestDraft.current = structuredClone(saved.config);
     setConfig(saved.config); setDraft(latestDraft.current); setSettingsRevision(saved.revision);
     devicePreferences.setItem("mana-chat-preferences", JSON.stringify({ projectId, agentId: "", cli: chosen, model: "", effort: "", onboardingCompleted: true }));
     setOnboardingDismissed(true);
     if (welcomeRequested(location.pathname + location.search)) { history.replaceState(null, "", "/"); setRouteLocation("/"); }
-    if (action === "mandala") { await openMandala(); return; }
-    if (action === "agent") { openWorkspacePath("/agents?new=1&runtime=" + chosen); return; }
-    setCli(chosen); setAgentId(""); setModel(""); setEffort("");
-    requestAnimationFrame(() => composerInput.current?.focus());
+    await openMandala();
   };
   useEffect(()=>{
     if(!configLoaded)return;
@@ -1787,7 +1792,7 @@ export default function App({ account, userInitial, draftIdentity = "fixture" }:
             lastScrollTop.current = element.scrollTop;
           }}
         >
-          {mandalaMain&&historyReady&&!events.some(event=>event.kind==='user'||event.kind==='text')&&<MandalaWelcome name={agent?.name??'Mandala'} disabled={!composerDraft.loaded||pending||navigationLocked||busy} hasDraft={existingComposerDraft} onPrepare={prompt=>{if(!composerDraft.loaded||existingComposerDraft||pending||navigationLocked||busy)return;setText(prompt);requestAnimationFrame(()=>composerInput.current?.focus());}}/>}
+          {mandalaMain&&historyReady&&!events.some(event=>event.kind==='user'||event.kind==='text')&&<MandalaWelcome name={agent?.name??'Mandala'} teamEmpty={!config.agents.some(item=>!item.systemRole&&!item.temporary&&!item.archivedAt)} disabled={!composerDraft.loaded||pending||navigationLocked||busy} hasDraft={existingComposerDraft} onPrepare={prompt=>{if(!composerDraft.loaded||existingComposerDraft||pending||navigationLocked||busy)return;setText(prompt);requestAnimationFrame(()=>{const input=composerInput.current;if(!input)return;input.focus();input.setSelectionRange(prompt.length,prompt.length);});}} onSend={prompt=>{if(!composerDraft.loaded||existingComposerDraft||pending||navigationLocked||busy)return;starterSend.current=prompt;setText(prompt);}}/>}
           {firstUseGuide && <GettingStarted config={config} onOpenPath={openWorkspacePath} onStart={finishOnboarding}/>}
           {!selected && !firstUseGuide && <section className="chat-setup" aria-label={t("新对话准备")}>
             {(chats.length > 0 || config.agents.length > 0) && <div className="chat-introduction"><BrandMark /><h1>{t("从一个想法开始")}</h1><p>{t("让每次对话，积累为下一步的上下文。")}</p></div>}
@@ -2004,7 +2009,7 @@ export default function App({ account, userInitial, draftIdentity = "fixture" }:
               rows={2}
               aria-label={t("消息")} disabled={!mandalaMain && !composerDraft.loaded}
               placeholder={
-                mandalaMain ? localize(`给 ${mandalaAgent?.name ?? "Mandala"} 发消息…`,`Message ${mandalaAgent?.name ?? "Mandala"}…`) : agent
+                mandalaMain ? (events.some(event=>event.kind==='user') ? localize(`给 ${mandalaAgent?.name ?? "Mandala"} 发消息…`,`Message ${mandalaAgent?.name ?? "Mandala"}…`) : localize('例如：帮我查一下这个仓库最近为什么构建失败','For example: find out why this repo’s builds started failing')) : agent
                   ? t("给「{agent}」分派工作…", { agent: agent.name })
                   : t("描述你希望完成的任务…")
               }

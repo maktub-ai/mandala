@@ -1,3 +1,4 @@
+import {defaultMandalaSoul} from '../shared/mandala-soul';
 import { useEffect, useRef, useState } from 'react';
 import type { Cli, Config, ModelChoice } from '../shared/types';
 import { enabledRuntimes, runtimeLabel } from '../shared/runtimes';
@@ -80,7 +81,7 @@ export default function MandalaSettings({ onSaved }: { onSaved: (config: Config,
         <Input id="mandala-name" value={values.name} maxLength={100} required aria-invalid={!values.name.trim() || undefined} onChange={event => patch({ name: event.target.value }, true)} />
       </SettingRow>
       <SettingRow stacked label="soul.md" htmlFor="mandala-soul" hint={say('性格、表达与协作偏好。系统规则和权限始终生效。', 'Personality, expression and collaboration preferences. System rules and permissions always apply.')}>
-        <Textarea id="mandala-soul" rows={7} value={values.soul} maxLength={30000} onChange={event => patch({ soul: event.target.value }, true)} />
+        <Textarea id="mandala-soul" rows={7} value={values.soul} placeholder={say('留空时使用内置性格：','Empty uses the built-in soul: ')+defaultMandalaSoul} maxLength={30000} onChange={event => patch({ soul: event.target.value }, true)} />
       </SettingRow>
     </SettingsGroup>
     <SettingsGroup title={say('运行', 'Running')} scope={say('从下一轮对话生效', 'Applies from the next turn')} description={say('正在执行的工作保持当前设置。', 'Work already running keeps its current settings.')}>

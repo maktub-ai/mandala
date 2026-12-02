@@ -250,3 +250,8 @@ a.mandala-rule-last:hover > svg:last-child,.mandala-rule:focus-within a.mandala-
 .collab-status-mark[data-tone=warning] { color:var(--warning); }
 .collab-status-mark[data-tone=danger] { color:var(--danger); }
 .collab-status-menu .collab-status-mark .status-mark { width:14px; height:14px; }
+
+/* One-time hint after the first hand-off. */
+.mandala-collab-hint { display:flex; align-items:center; gap:6px; margin:0 0 8px; padding:6px 8px; border:1px dashed var(--border); border-radius:var(--control-radius, 8px); color:var(--muted); font-size:var(--type-meta); line-height:1.5; }
+.mandala-collab-hint > span { flex:1; min-width:0; }
+.mandala-collab-hint .icon-button { width:24px; min-height:24px; padding:0; flex-shrink:0; }

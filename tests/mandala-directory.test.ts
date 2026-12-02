@@ -32,7 +32,7 @@ it('provides a bounded, current coordinator introduction without granting direct
  const many={...config,agents:[config.agents[0],...Array.from({length:100},(_,i)=>({...config.agents[1],id:'worker-'+i,name:'N'.repeat(2000)}))]};
  const text=mandalaInstructions(many,{agentId:'main',purpose:'mandala-main'} as Conversation);
  expect(text).toContain("user's system coordinator");expect(text).toContain('Before asking the user to restate');
- expect(text).toContain('MANDALA_DIRECTORY_SUMMARY_JSON');expect(text.length).toBeLessThan(14600);
+ expect(text).toContain('MANDALA_DIRECTORY_SUMMARY_JSON');expect(text.length).toBeLessThan(16000);
  expect(text).not.toContain('PRIVATE');expect(text).toContain('metadata, never filesystem or memory access');
  config.agents[1].name='Renamed researcher';
  expect(mandalaInstructions(config,{agentId:'main'} as Conversation)).toContain('Renamed researcher');
@@ -215,4 +215,15 @@ it('preserves the best route in a tight budget and treats short Latin names as w
  expect(result.truncated).toBe(true);
  expect(mandalaRoutingDirectory(team,{query:'please audit evidence',projectId:null}).candidates[0].id).toBe('owner');
  expect(mandalaRoutingDirectory(team,{query:'ask IT',projectId:null}).candidates[0].id).toBe('it');
+});
+
+it('tells the coordinator when the team is still empty and keeps a default soul until the user writes one',()=>{
+ const empty={...config,agents:config.agents.filter(agent=>agent.systemRole),mandala:{...config.mandala!,soul:''}} as Config;
+ const text=mandalaInstructions(empty,{agentId:'main',purpose:'mandala-main'} as Conversation);
+ expect(text).toContain('MANDALA_FIRST_USE_JSON: {"maintainedAgents":0');
+ expect(text).toMatch(/never ask the user to set up Agents or Projects first/);
+ expect(text).toContain('Calm, reliable chief of staff');
+ expect(text).not.toContain('When introducing yourself');
+ const custom=mandalaInstructions({...empty,mandala:{...empty.mandala!,soul:'Be terse.'}},{agentId:'main',purpose:'mandala-main'} as Conversation);
+ expect(custom).toContain('"Be terse."');expect(custom).not.toContain('Calm, reliable chief of staff');
 });
