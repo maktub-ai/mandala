@@ -51,7 +51,7 @@ it('allows manual paths without native registration or history access',async()=>
 });
 it('reports unsupported adapters and missing sources without making native files',async()=>{
  const {home,host}=await fixture();const result=await discoverWorkDirectories({runtimes:['codex','omp','claude','gemini','opencode']},{},host);
- expect(result.sources.map(s=>s.status)).toEqual(['missing','missing','unsupported','unsupported','unsupported']);expect(await readdir(home)).toEqual([]);
+ expect(result.sources.map(s=>s.status)).toEqual(['missing','missing','missing','unsupported','unsupported']);expect(await readdir(home)).toEqual([]);
 });
 it('deduplicates normalized paths, ignores home/root/internal directories, and marks missing directories',async()=>{
  const {home,host}=await fixture(),project=join(home,'project');await mkdir(project);await symlink(project,join(home,'alias'));
@@ -164,4 +164,20 @@ it('bounds Codex rows and OMP files and reports partial inventories',async()=>{
  const bucket=join(home,'.omp/agent/sessions/bucket');await mkdir(bucket,{recursive:true});const header=JSON.stringify({type:'session',id:'fixture',cwd:join(home,'project'),timestamp:now.toISOString()})+'\n';
  for(let i=0;i<2002;i++)await writeFile(join(bucket,`${i}.jsonl`),header);
  const result=await discoverWorkDirectories({runtimes:['codex','omp']}, {},host);expect(result.sources).toMatchObject([{scanned:10000,truncated:true},{scanned:2000,truncated:true}]);expect(result.notices.join(' ')).toContain('source_limit');
+});
+
+it('reads Claude Code session metadata (cwd and timestamps only), skipping subagent and stale sessions',async()=>{
+ const {home,host}=await fixture(),project=join(home,'shop-web');await mkdir(project);
+ const root=join(home,'.claude/projects/-shop-web');await mkdir(root,{recursive:true});
+ const line=(value:object)=>JSON.stringify(value)+'\n',at=(offset:number)=>new Date(now.getTime()-offset).toISOString();
+ const body={type:'user',message:{role:'user',content:'PRIVATE MESSAGE BODY'}};
+ await writeFile(join(root,'a.jsonl'),line({type:'summary',summary:'PRIVATE SUMMARY'})+line({...body,cwd:project,sessionId:'a',timestamp:at(86400000*3)})+'x'.repeat(70000)+'\n'+line({...body,cwd:project,sessionId:'a',timestamp:at(1000)}));
+ await writeFile(join(root,'b.jsonl'),line({...body,cwd:project,sessionId:'b',timestamp:at(5000)}));
+ await writeFile(join(root,'side.jsonl'),line({...body,cwd:project,sessionId:'s',isSidechain:true,timestamp:at(5000)}));
+ await writeFile(join(root,'old.jsonl'),line({...body,cwd:project,sessionId:'o',timestamp:at(86400000*200)}));
+ const result=await discoverWorkDirectories({runtimes:['claude']},{},host);
+ expect(result.sources[0]).toMatchObject({runtime:'claude',status:'ok',reason:'claude_session_metadata',scanned:4,skipped:2});
+ expect(result.candidates).toHaveLength(1);
+ expect(result.candidates[0]).toMatchObject({directory:project,provenance:['claude_session_metadata'],runtimes:[{runtime:'claude',sessionCount:2,tokenCount:null,lastActivity:at(1000),activitySource:'session_timestamps'}]});
+ expect(JSON.stringify(result)).not.toMatch(/PRIVATE/);
 });

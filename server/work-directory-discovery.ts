@@ -11,10 +11,10 @@ import {DomainError} from '../shared/workspace-contracts';
 
 export type WorkDiscoveryInput = {runtimes?:Cli[];includePaths?:string[];excludePaths?:string[];limit?:number};
 // Host-only injection. These fields must never be accepted from a model/tool request.
-export type WorkDiscoveryHost = {userHome?:string;codexHome?:string;ompAgentDir?:string;now?:()=>Date};
+export type WorkDiscoveryHost = {userHome?:string;codexHome?:string;ompAgentDir?:string;claudeConfigDir?:string;now?:()=>Date};
 export type WorkDiscoverySource = {runtime:Cli;status:'ok'|'missing'|'unsupported'|'unavailable';reason:string;scanned:number;skipped:number;truncated:boolean};
-export type WorkDiscoveryMetric = {runtime:Cli;sessionCount:number;tokenCount:number|null;pinned:boolean|null;lastActivity:string;activitySource:'thread_updated_at'|'session_header'};
-export type WorkDiscoveryCandidate = {directory:string;repositoryRoot:string|null;workspacePaths:string[];exists:boolean;lastActivity:string|null;runtimes:WorkDiscoveryMetric[];provenance:('codex_sqlite'|'omp_session_header'|'manual')[]};
+export type WorkDiscoveryMetric = {runtime:Cli;sessionCount:number;tokenCount:number|null;pinned:boolean|null;lastActivity:string;activitySource:'thread_updated_at'|'session_header'|'session_timestamps'};
+export type WorkDiscoveryCandidate = {directory:string;repositoryRoot:string|null;workspacePaths:string[];exists:boolean;lastActivity:string|null;runtimes:WorkDiscoveryMetric[];provenance:('codex_sqlite'|'omp_session_header'|'claude_session_metadata'|'manual')[]};
 export type WorkDiscoveryResult = {
  selection:{basis:'user_selected'|'registered_runtimes';runtimes:Cli[]};generatedAt:string;windowStart:string;
  sources:WorkDiscoverySource[];candidates:WorkDiscoveryCandidate[];notices:string[];
@@ -154,6 +154,55 @@ async function omp(root:string,source:WorkDiscoverySource,start:number,end:numbe
  return observations;
 }
 
+/**
+ * Claude Code keeps one JSONL file per session under projects/<encoded cwd>/. Read only bounded
+ * prefixes and suffixes and keep only the cwd, session id and timestamps of each line; message
+ * bodies are parsed past but never retained or returned. Sidechain (subagent) sessions are skipped.
+ */
+async function claude(root:string,source:WorkDiscoverySource,start:number,end:number):Promise<Observation[]> {
+ const observations:Observation[]=[],files:string[]=[];let enumerated=0,supported=0,readable=0;
+ const fields=(line:string)=>{try{const value=JSON.parse(line);return value&&typeof value==='object'&&!Array.isArray(value)?{cwd:value.cwd,sessionId:value.sessionId,timestamp:value.timestamp,sidechain:value.isSidechain===true}:null;}catch{return null;}};
+ try {
+  const projects=join(root,'projects'),buckets=await entries(projects,maxFiles);source.truncated=buckets.truncated;
+  for(const name of buckets.names) {
+   const bucket=join(projects,name);
+   if(!(await lstat(bucket)).isDirectory()){source.skipped++;continue;}
+   for await(const item of await opendir(bucket)) {
+    if(++enumerated>10000||files.length>=maxFiles){source.truncated=true;break;}
+    if(!item.isFile()||!item.name.endsWith('.jsonl')){if(item.isFile())source.skipped++;continue;}
+    files.push(join(bucket,item.name));
+   }
+   if(source.truncated&&(files.length>=maxFiles||enumerated>10000))break;
+  }
+  for(const path of files.sort()) {
+   source.scanned++;
+   try {
+    const handle=await open(path,constants.O_RDONLY|constants.O_NOFOLLOW);let head:string,tail:string;
+    try {
+     const size=(await handle.stat()).size,buffer=Buffer.alloc(maxPrefix);
+     const first=await handle.read(buffer,0,maxPrefix,0);head=buffer.subarray(0,first.bytesRead).toString('utf8');
+     if(size>first.bytesRead)head=head.slice(0,head.lastIndexOf('\n')+1);
+     const offset=Math.max(0,size-maxPrefix),last=await handle.read(buffer,0,Math.min(maxPrefix,size),offset);
+     tail=buffer.subarray(0,last.bytesRead).toString('utf8');if(offset>0)tail=tail.slice(tail.indexOf('\n')+1);
+    }finally{await handle.close();}
+    readable++;
+    const heads=head.split('\n').map(fields).filter(Boolean) as NonNullable<ReturnType<typeof fields>>[];
+    const tails=tail.split('\n').map(fields).filter(Boolean).reverse() as NonNullable<ReturnType<typeof fields>>[];
+    const header=heads.find(item=>typeof item.cwd==='string');
+    if(!header||!validPath(header.cwd)){source.skipped++;continue;}
+    supported++;
+    if(heads.some(item=>item.sidechain)){source.skipped++;continue;}
+    const lastActivity=[...tails,...heads.slice().reverse()].map(item=>timestamp(item.timestamp)).find(Boolean)??null;
+    if(!lastActivity||Date.parse(lastActivity)<start||Date.parse(lastActivity)>end){source.skipped++;continue;}
+    observations.push({path:header.cwd,runtime:'claude',lastActivity,tokenCount:null,pinned:null,provenance:'claude_session_metadata'});
+   }catch{source.skipped++;}
+  }
+  source.reason='claude_session_metadata';
+  if(!supported&&source.scanned){source.status=readable?'unsupported':'unavailable';source.reason=readable?'claude_session_layout_unsupported':'native_metadata_unreadable';}
+ }catch(error){unavailable(source,error);}
+ return observations;
+}
+
 // Resolve existing ancestors too: an absent child under a symlink must still obey exclusions.
 async function canonical(path:string):Promise<string> {
  const suffix:string[]=[];let current=normalize(path);
@@ -179,22 +228,22 @@ function internal(path:string,userHome:string,managedRoots:string[],temporary:st
 export async function discoverWorkDirectories(config:Pick<Config,'runtimes'>,input:WorkDiscoveryInput={},host:WorkDiscoveryHost={}):Promise<WorkDiscoveryResult> {
  const runtimes=validate(config,input),now=host.now?.()??new Date(),start=now.getTime()-90*86400000;
  const userHome=await canonical(host.userHome??homedir());
- const roots={codex:host.codexHome??(host.userHome===undefined?process.env.CODEX_HOME:undefined)??join(userHome,'.codex'),omp:host.ompAgentDir??(host.userHome===undefined?process.env.PI_CODING_AGENT_DIR:undefined)??join(userHome,'.omp/agent')};
+ const roots={claude:host.claudeConfigDir??(host.userHome===undefined?process.env.CLAUDE_CONFIG_DIR:undefined)??join(userHome,'.claude'),codex:host.codexHome??(host.userHome===undefined?process.env.CODEX_HOME:undefined)??join(userHome,'.codex'),omp:host.ompAgentDir??(host.userHome===undefined?process.env.PI_CODING_AGENT_DIR:undefined)??join(userHome,'.omp/agent')};
  const notices=['metadata_only: discovered paths grant no filesystem access or permission; activity does not establish responsibility.',
   'metrics: sessionCount counts observed sessions active in the last 90 days, not messages or calls; token counts are cumulative for those sessions, not window-specific cost; unknown metrics are null.',
   'source_counts: scanned counts matching database rows or session files read according to source layout. skipped includes rejected entries and excluded observations; these counters are not a complete session inventory.',
-  'activity: timestamps use native thread or session-header metadata, never file mtime or verified last human activity.',
+  'activity: timestamps use native thread, session-header or session-line metadata, never file mtime or verified last human activity.',
   'snapshot: database and WAL copies are limited to 128 MiB combined; a changing snapshot is retried once, then reported unavailable. Any rollback journal, including a persistent inactive journal, makes the source unavailable.',
   'layouts: each selected adapter reads one native metadata root; custom profiles require a trusted explicit native root. repositoryRoot=null means Git identity was not established.',
   'scope: only selected native metadata layouts are inspected; no repository contents, transcripts, credentials or native configuration are returned.'];
  if(!runtimes.length)notices.push('No native runtimes were selected or registered; only manually supplied paths are considered.');
  const sources=runtimes.map(sourceFor),observations:Observation[]=[];
  for(const source of sources) {
-  if(source.runtime!=='codex'&&source.runtime!=='omp'){source.status='unsupported';source.reason='adapter_not_implemented';continue;}
+  if(source.runtime!=='codex'&&source.runtime!=='omp'&&source.runtime!=='claude'){source.status='unsupported';source.reason='adapter_not_implemented';continue;}
   if(source.runtime==='omp'&&host.userHome===undefined&&host.ompAgentDir===undefined&&process.env.OMP_PROFILE&&!process.env.PI_CODING_AGENT_DIR){source.status='unsupported';source.reason='omp_profile_layout_unsupported';continue;}
   const root=roots[source.runtime];
   if(!validPath(root)){source.status='unsupported';source.reason='native_root_must_be_absolute';continue;}
-  observations.push(...await(source.runtime==='codex'?codex(root,source,start,now.getTime()):omp(root,source,start,now.getTime())));
+  observations.push(...await(source.runtime==='codex'?codex(root,source,start,now.getTime()):source.runtime==='claude'?claude(root,source,start,now.getTime()):omp(root,source,start,now.getTime())));
  }
  const managed=[join(userHome,'.mandala'),join(userHome,'.open-mana')];
  if(host.userHome===undefined){const home=process.env.MANDALA_HOME??process.env.OPEN_MANA_HOME;if(home&&validPath(home))managed.push(home);}
@@ -229,7 +278,7 @@ export async function discoverWorkDirectories(config:Pick<Config,'runtimes'>,inp
    if(observation.lastActivity&&(!candidate.lastActivity||observation.lastActivity>candidate.lastActivity))candidate.lastActivity=observation.lastActivity;
    if(!observation.runtime||!observation.lastActivity)continue;
    let metric=candidate.runtimes.find(m=>m.runtime===observation.runtime);
-   if(!metric){metric={runtime:observation.runtime,sessionCount:0,tokenCount:0,pinned:false,lastActivity:observation.lastActivity,activitySource:observation.runtime==='codex'?'thread_updated_at':'session_header'};candidate.runtimes.push(metric);}
+   if(!metric){metric={runtime:observation.runtime,sessionCount:0,tokenCount:0,pinned:false,lastActivity:observation.lastActivity,activitySource:observation.runtime==='codex'?'thread_updated_at':observation.runtime==='claude'?'session_timestamps':'session_header'};candidate.runtimes.push(metric);}
    metric.sessionCount++;metric.tokenCount=metric.tokenCount===null||observation.tokenCount===null?null:metric.tokenCount+observation.tokenCount;
    if(metric.tokenCount!==null&&!Number.isSafeInteger(metric.tokenCount))metric.tokenCount=null;
    metric.pinned=metric.pinned===true||observation.pinned===true?true:metric.pinned===null||observation.pinned===null?null:false;
@@ -239,6 +288,6 @@ export async function discoverWorkDirectories(config:Pick<Config,'runtimes'>,inp
  for(const candidate of grouped.values()){candidate.workspacePaths.sort();candidate.provenance.sort();candidate.runtimes.sort((a,b)=>a.runtime.localeCompare(b.runtime));}
  const candidates=[...grouped.values()].sort((a,b)=>(b.lastActivity??'').localeCompare(a.lastActivity??'')||a.directory.localeCompare(b.directory)),limit=input.limit??50;
  if(candidates.length>limit)notices.push(`candidate_limit: showing ${limit} of ${candidates.length} resolved candidates.`);
- if(sources.some(s=>s.truncated))notices.push('source_limit: native metadata was truncated; counts are a partial inventory. Codex <=10000 rows, OMP <=2000 files and <=64KiB header prefix per file.');
+ if(sources.some(s=>s.truncated))notices.push('source_limit: native metadata was truncated; counts are a partial inventory. Codex <=10000 rows; OMP and Claude Code <=2000 files and <=64KiB read from each end of a file.');
  return {selection:{basis:input.runtimes===undefined?'registered_runtimes':'user_selected',runtimes},generatedAt:now.toISOString(),windowStart:new Date(start).toISOString(),sources,candidates:candidates.slice(0,limit),notices};
 }

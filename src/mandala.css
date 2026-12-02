@@ -9,6 +9,12 @@
 .mandala-welcome-message > .brand-mark { width: 26px; height: 26px; flex-shrink: 0; margin-top: 4px; color: var(--text); }
 .mandala-welcome-bubble { max-width: min(92%, 52ch); padding: 12px 16px; border-radius: var(--chat-bubble-radius, 16px); background: var(--chat-reply-background, var(--raised)); font-size: var(--type-body); line-height: 1.6; overflow-wrap: anywhere; }
 .mandala-welcome-bubble p { margin: 0; }
+.mandala-welcome-lead { all: unset; box-sizing: border-box; display: grid; gap: 4px; margin-left: 36px; max-width: min(calc(100% - 36px), 52ch); padding: 10px 14px; border: 1px solid var(--accent); border-radius: 10px; background: var(--accent-bg); color: var(--text); cursor: pointer; }
+.mandala-welcome-lead strong { font-size: var(--type-ui); font-weight: 600; }
+.mandala-welcome-lead span { font-size: var(--type-meta); color: var(--muted); line-height: 1.5; }
+.mandala-welcome-lead:not(:disabled):hover { background: var(--raised); }
+.mandala-welcome-lead:disabled { opacity: .6; cursor: default; }
+.mandala-welcome-lead:focus-visible { outline: 2px solid var(--focus); outline-offset: 2px; }
 .mandala-welcome-starters { display: flex; flex-wrap: wrap; gap: 8px; padding-left: 36px; }
 .mandala-welcome-starter { all: unset; box-sizing: border-box; display: inline-flex; align-items: center; min-height: 30px; padding: 0 12px; border: 1px solid var(--border); border-radius: 999px; background: var(--surface); color: var(--text); font-size: var(--type-ui); cursor: pointer; }
 .mandala-welcome-starter:not(:disabled):hover { background: var(--raised); }

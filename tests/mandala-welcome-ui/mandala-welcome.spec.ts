@@ -7,7 +7,8 @@ for(const language of ['zh-CN','en'] as const) for(const width of [1440,1024,768
     await page.goto('/mandala');
     const guide=page.locator('.mandala-welcome');
     await expect(guide).toBeVisible();
-    await expect(guide.getByRole('button')).toHaveCount(3);
+    await expect(guide.getByRole('button')).toHaveCount(4);
+    await expect(guide.locator('.mandala-welcome-lead')).toBeVisible();
     await expect(guide.getByRole('button').first()).toBeEnabled();
     for(const button of await guide.getByRole('button').all()) {
       const bounds=await button.boundingBox();
@@ -24,7 +25,9 @@ test('Mandala greets first; starters fill or send, the draft survives reload, an
   await page.goto('/mandala');
   const guide=page.locator('.mandala-welcome'),composer=page.getByRole('textbox',{name:'消息',exact:true});
   await expect(guide.getByText(/你好，我是 Mandala/)).toBeVisible();
-  await expect(guide.getByText(/先交给我一件具体的事试试/)).toBeVisible();
+  await expect(guide.getByText(/你已经接入了 Codex/)).toBeVisible();
+  await expect(guide.getByRole('button',{name:/帮我组建团队/})).toBeVisible();
+  await expect(guide.getByRole('button',{name:'我先说说我的工作',exact:true})).toBeVisible();
   await expect(composer).toHaveAttribute('placeholder',/例如：/);
   const system=await(await request.get('/api/mandala')).json();
   const before=await(await request.get('/api/conversations/'+system.conversation.id+'/history')).json();

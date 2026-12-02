@@ -101,7 +101,7 @@ import SettingsPage, { settingsPageIds, settingsSection, settingsUrl, type Setti
 import ProjectWorkbench from "./ProjectWorkbench";
 import GettingStarted from "./GettingStarted";
 import MandalaWelcome from "./MandalaWelcome";
-import { completeSetup, loginCommand, welcomeRequested, type SetupChoices } from "./onboarding";
+import { completeSetup, historyRuntimes, loginCommand, registeredRuntimes, welcomeRequested, type SetupChoices } from "./onboarding";
 import TaskNotifications from "./TaskNotifications";
 import UsagePanel from "./UsagePanel";
 import {WorkspacePage,PageHeader} from "./ui/WorkspacePage";
@@ -1786,7 +1786,7 @@ export default function App({ account, userInitial, draftIdentity = "fixture" }:
             lastScrollTop.current = element.scrollTop;
           }}
         >
-          {mandalaMain&&historyReady&&!events.some(event=>event.kind==='user'||event.kind==='text')&&<MandalaWelcome name={agent?.name??'Mandala'} teamEmpty={!config.agents.some(item=>!item.systemRole&&!item.temporary&&!item.archivedAt)} disabled={!composerDraft.loaded||pending||navigationLocked||busy} hasDraft={existingComposerDraft} onPrepare={prompt=>{if(!composerDraft.loaded||existingComposerDraft||pending||navigationLocked||busy)return;setText(prompt);requestAnimationFrame(()=>{const input=composerInput.current;if(!input)return;input.focus();input.setSelectionRange(prompt.length,prompt.length);});}} onSend={prompt=>{if(!composerDraft.loaded||existingComposerDraft||pending||navigationLocked||busy)return;starterSend.current=prompt;setText(prompt);}}/>}
+          {mandalaMain&&historyReady&&!events.some(event=>event.kind==='user'||event.kind==='text')&&<MandalaWelcome name={agent?.name??'Mandala'} teamEmpty={!config.agents.some(item=>!item.systemRole&&!item.temporary&&!item.archivedAt)} tools={registeredRuntimes(config).filter(cli=>historyRuntimes.includes(cli)).sort((a,b)=>historyRuntimes.indexOf(a)-historyRuntimes.indexOf(b)).map(runtimeLabel)} disabled={!composerDraft.loaded||pending||navigationLocked||busy} hasDraft={existingComposerDraft} onPrepare={prompt=>{if(!composerDraft.loaded||existingComposerDraft||pending||navigationLocked||busy)return;setText(prompt);requestAnimationFrame(()=>{const input=composerInput.current;if(!input)return;input.focus();input.setSelectionRange(prompt.length,prompt.length);});}} onSend={prompt=>{if(!composerDraft.loaded||existingComposerDraft||pending||navigationLocked||busy)return;starterSend.current=prompt;setText(prompt);}}/>}
           {firstUseGuide && <GettingStarted config={config} onOpenPath={openWorkspacePath} onStart={finishOnboarding}/>}
           {!selected && !firstUseGuide && <section className="chat-setup" aria-label={t("新对话准备")}>
             {(chats.length > 0 || config.agents.length > 0) && <div className="chat-introduction"><BrandMark /><h1>{t("从一个想法开始")}</h1><p>{t("让每次对话，积累为下一步的上下文。")}</p></div>}

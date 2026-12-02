@@ -35,7 +35,7 @@ Use mandala discover-work with optional JSON fields runtimes, includePaths, excl
 
 ## 2. Make evidence reviewable
 
-Lead with the candidate paths, proposed business scope and material unknowns. Keep the reply in the user's language. Do not narrate adapter names, scan windows, scanned/skipped counters or missing unselected runtimes in ordinary setup replies. Keep source details in tool results and provide them when the human asks for diagnostics. Disclose relevant failures, truncation and partial coverage concisely without turning implementation details into user preferences.
+After a history discovery, open with one short line on which registered tools the user works in most (compare total sessionCount per runtime across candidates, most first; say observed sessions, not messages) and the few directories where that work happens. Then lead with the candidate paths, proposed business scope and material unknowns, ending with one question. Keep the reply in the user's language. Do not narrate adapter names, scan windows, scanned/skipped counters or missing unselected runtimes in ordinary setup replies. Keep source details in tool results and provide them when the human asks for diagnostics. Disclose relevant failures, truncation and partial coverage concisely without turning implementation details into user preferences.
 
 Invite the user to add, remove or exclude candidate paths before finalizing scope; rediscover only as needed for the current request. If the user asks for activity evidence, label sessionCount as observed native sessions, not message or model-call counts. Tokens are cumulative for observed sessions, not window cost. Timestamps are metadata, not verified last human activity. Keep unknown values unknown. No activity count, recent update or skill description establishes ownership, longevity or permission. Repository names and metadata alone cannot establish business responsibility.
 
@@ -61,7 +61,7 @@ Build the draft as a configuration checklist with the following rows for every o
 | Project | Primary path and all relevant confirmed execution paths; Agent membership | cwd, workspaces, agentIds |
 | Project | Closest supported business icon, with a short reason | icon from directory.management.projectIcons; project is the fallback |
 | Agent | Independent module, reusable knowledge, inputs/outputs, collaboration and completion criteria | name, instructions |
-| Agent | Target runtime and model choice or explicit inherited default | defaultCli, models; directory uses cli for the saved runtime |
+| Agent | Target runtime and model choice or explicit inherited default; after a history discovery, default to the registered runtime with the most observed sessions in that module's directories and say so | defaultCli, models; directory uses cli for the saved runtime |
 | Agent / Project | Each selected Skill/MCP, source, assignment scope, persistence action and dependency status | skillIds/connectionIds or external skills; native inheritance is explicitly separate |
 | Optional settings | Deliberately inherited, not applicable, or deferred with reason | Existing color/avatar, concurrency, permissions, memory, knowledge/Wiki and schedules |
 

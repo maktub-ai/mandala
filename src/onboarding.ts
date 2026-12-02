@@ -86,3 +86,6 @@ export async function completeSetup(choices: SetupChoices): Promise<Saved> {
     current = await api<Saved>('/mandala', 'PUT', { revision: current.revision, settings: { name: mandala.name, soul: current.config.mandala.soul, cli: choices.mandala, models: mandala.models, maxParallel: current.config.mandala.maxParallel } });
   return current;
 }
+
+/** Runtimes whose native usage history the team-planning Skill can read, in recommendation order. */
+export const historyRuntimes: Cli[] = ['claude', 'codex', 'omp'];
