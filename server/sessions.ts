@@ -744,7 +744,7 @@ export function createSessionManager(
     if(linked&&(linked.state==='cancelled'||handoffs.retiring('execution',linked.id as string)))throw new DomainError('forbidden',403,'The dispatch was withdrawn');
     authorizeInquiryHistory(source.agentId,targetId,linked,source);
   };
-  const originalChatUnavailable=()=>new DomainError('forbidden',403,'Original conversation unavailable. Ask the user for its exact title or to add it as a conversation reference.');
+  const originalChatUnavailable=()=>new DomainError('forbidden',403,'Original conversation unavailable: the current request does not describe this conversation. Search conversations list with the distinctive words from the request; ask the user only if several conversations fit equally.');
   const isOrdinaryChat=(target:Conversation)=>Boolean(target.agentId&&!target.purpose&&!target.archivedAt&&
     !messages.isDedicated(target.id)&&!manager.isDedicatedConversation(target.id)&&!store.database.prepare(
       'SELECT 1 FROM task_executions WHERE conversation_id=? AND superseded_by_execution_id IS NOT NULL LIMIT 1'
@@ -771,6 +771,35 @@ export function createSessionManager(
     }
     return false;
   };
+  // Words that say what to do rather than which chat; they never identify an original.
+  const describeStop=new Set(['追问','继续','接着','再问','问问','问一','一下','看看','看一','测试','试一','情况','进展','现在','之前','这个','那个','一个',
+    '原对','对话','原会','会话','历史','读一','读读','帮我','我们','你们','怎么','什么','是否','已经','还有','功能','一些','有没','没有','的话','然后',
+    'follow','up','ask','again','read','history','original','chat','conversation','please','check','test','the','and','for','with','about','status']);
+  const describeTerms=(text:string)=>{
+    const terms=new Set<string>();
+    for(const run of text.match(/\p{Script=Han}+/gu)??[])for(let i=0;i+1<run.length;i++)terms.add(run.slice(i,i+2));
+    for(const word of text.match(/[\p{L}\p{N}]{3,}/gu)??[])if(!/\p{Script=Han}/u.test(word))terms.add(word);
+    for(const term of describeStop)terms.delete(term);
+    return terms;
+  };
+  /**
+   * The chats the user's words point at: each chat scores the rarity-weighted overlap between the
+   * words and its title or Task goals, and the best scorers are the described originals. Empty when
+   * the words share nothing distinctive with any chat.
+   */
+  const describedOriginals=(text:string,candidates:Conversation[],origins:{goal:string;targetId:string}[])=>{
+    const asked=describeTerms(text);
+    if(!asked.size)return new Set<string>();
+    const names=new Map(candidates.map(c=>[c.id,describeTerms(originalChatKey([c.title??'',...origins.filter(o=>o.targetId===c.id).map(o=>o.goal)].join(' ')))]));
+    const df=new Map<string,number>();
+    for(const terms of names.values())for(const term of terms)df.set(term,(df.get(term)??0)+1);
+    let best=0;const scores=new Map<string,number>();
+    for(const [id,terms] of names){
+      let score=0;for(const term of terms)if(asked.has(term))score+=Math.log((names.size+1)/df.get(term)!);
+      if(score>0){scores.set(id,score);best=Math.max(best,score);}
+    }
+    return new Set([...scores].filter(([,score])=>score>=best-1e-9).map(([id])=>id));
+  };
   function requestedOriginalChat(source:Conversation,target:Conversation,eventId?:number):OriginalChatGrant|undefined{
     const input=originalChatInput(source,eventId);
     if(!input||eventId===undefined||!isOrdinaryChat(target))return;
@@ -779,8 +808,9 @@ export function createSessionManager(
     if(selectedChats.length)return selectedChats.some(item=>item.objectId===target.id)?{eventId}:undefined;
     if(namesChat(text,target.id))return {eventId};
     const selectedTasks=referenced.filter(item=>item.kind==='task');
+    // No magic words: the user's own description decides. Explicit follow-up wording only matters
+    // when the turn describes nothing, to keep addressing the original already in use.
     const followUp=/追问|继续问|接着问|再问|follow[ -]?up|ask again/.test(text);
-    if(!followUp&&!/读|原对话|原会话|历史|之前的对话|旧对话|read|history|original chat|original conversation/.test(text)&&!selectedTasks.length)return;
     const candidates=store.listConversations().filter(c=>c.agentId!==source.agentId&&isOrdinaryChat(c));
     const origins=candidates.flatMap(c=>tasksFromChat(c).map(task=>({...task,targetId:c.id})));
     const exactTasks=origins.filter(task=>selectedTasks.length?selectedTasks.some(item=>item.objectId===task.id):namesChat(text,task.id));
@@ -791,20 +821,40 @@ export function createSessionManager(
     const namedTargets=new Set([...named.map(c=>c.id),...namedTasks.map(task=>task.targetId)]);
     if(namedTargets.size)return namedTargets.size===1&&namedTargets.has(target.id)
       ?{eventId,...(namedTasks[0]?{taskId:namedTasks[0].id}:{})}:undefined;
+    // The user describes the original in their own words ("看一下雪球的接入情况"): the target qualifies
+    // when it is among the chats whose titles (or Task goals) best match those words.
+    const described=describedOriginals(text,candidates,origins);
+    if(described.has(target.id))return {eventId};
     if(!followUp)return;
-    // A bare follow-up can reuse one exact original addressed on the immediately preceding human turn.
-    const previous=store.database.prepare(`SELECT id FROM events WHERE conversationId=? AND id<? AND kind='user' AND superseded=0
-      AND ${humanInputPredicate} ORDER BY id DESC LIMIT 1`).get(source.id,eventId);
-    if(!previous||Number(previous.id)<=mandalaContextBoundary(store,source.id))return;
-    const reads=store.database.prepare(`SELECT DISTINCT json_extract(data,'$.collaborationScopes[0]') AS scope FROM events
-      WHERE conversationId=? AND kind='metadata' AND superseded=0 AND json_extract(data,'$.originalChatRead')=?`).all(source.id,previous.id);
-    const scopes=reads.map(row=>JSON.parse(row.scope as string) as CollaborationScope);
-    const sent=messages.outgoingRoutes(source.id,mandalaContextBoundary(store,source.id),{eventIds:[Number(previous.id)]})
-      .filter(row=>!handoffs.retiring('message',row.messageId as string)&&!store.database.prepare('SELECT 1 FROM agent_message_withdrawals WHERE message_id=?').get(row.messageId as string));
-    const targets=new Set([...scopes,...sent].map(row=>row.targetConversationId));
-    if(targets.size!==1||!targets.has(target.id))return;
-    return scopes[0]?.originalChat??(sent.length?originalChatGrant(source.id,sent.at(-1)!.messageId as string):undefined);
+    // A bare follow-up keeps addressing the one original this conversation is already working with:
+    // the one the immediately preceding human turn addressed, or else the only one addressed since the boundary.
+    const boundary=mandalaContextBoundary(store,source.id);
+    const turns=store.database.prepare(`SELECT id FROM events WHERE conversationId=? AND id>? AND id<? AND kind='user' AND superseded=0
+      AND ${humanInputPredicate} ORDER BY id DESC`).all(source.id,boundary,eventId).map(row=>Number(row.id));
+    for(const scope of [turns.slice(0,1),turns]){
+      if(!scope.length)continue;
+      const addressed=originalsAddressed(source.id,scope,boundary);
+      if(addressed.size>1)return;
+      if(addressed.size===1)return addressed.get(target.id);
+    }
+    return;
   }
+  /** Originals that earlier human turns in this conversation read or sent to, with the grant that allowed it. */
+  const originalsAddressed=(sourceId:string,eventIds:number[],boundary:number)=>{
+    const reads=store.database.prepare(`SELECT json_extract(data,'$.collaborationScopes[0]') AS scope FROM events
+      WHERE conversationId=? AND kind='metadata' AND superseded=0 AND json_extract(data,'$.originalChatRead') IN (SELECT value FROM json_each(?))
+      ORDER BY id DESC`).all(sourceId,JSON.stringify(eventIds)).map(row=>JSON.parse(row.scope as string) as CollaborationScope);
+    const sent=messages.outgoingRoutes(sourceId,boundary,{eventIds})
+      .filter(row=>!handoffs.retiring('message',row.messageId as string)&&!store.database.prepare('SELECT 1 FROM agent_message_withdrawals WHERE message_id=?').get(row.messageId as string))
+      .reverse();
+    const addressed=new Map<string,OriginalChatGrant|undefined>();
+    for(const scope of reads)if(!addressed.has(scope.targetConversationId)||!addressed.get(scope.targetConversationId))addressed.set(scope.targetConversationId,scope.originalChat);
+    for(const row of sent){
+      const id=row.targetConversationId as string;
+      if(!addressed.get(id))addressed.set(id,originalChatGrant(sourceId,row.messageId as string));
+    }
+    return addressed;
+  };
   const hasPriorPrimaryRoute=(sourceId:string,targetId:string)=>{
     const prior=messages.outgoingRoutes(sourceId,mandalaContextBoundary(store,sourceId),{conversationId:targetId})
       .find(row=>!handoffs.retiring('message',row.messageId as string));

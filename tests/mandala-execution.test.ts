@@ -1470,3 +1470,30 @@ it('rebuilds native history containing a legacy submitted reply batch with no co
  expect(latest(chat.id).native).not.toBe(summary.native);
  expect(latest(chat.id).input).not.toContain('PRIVATE_WINDOW_LOCATION');
 });
+
+it.each(['再测试一下 follow up 功能，看一下雪球的接入情况','雪球那边的账单接进来了吗？'])('follows up in the chat the user describes in plain words, without a selection or magic words: %s',async text=>{
+ const {manager,chat,store,entries}=await setup();
+ const xueqiu=await manager.create('','worker'),other=await manager.create('','worker'),loose=await manager.create('','worker');
+ store.renameConversation(xueqiu.id,'雪球易创 Azure 日账单接入核对','user');
+ store.renameConversation(other.id,'功能测试清单','user');
+ store.renameConversation(loose.id,'Staging rebuild','user');
+ store.appendEvent(xueqiu.id,'user',{text:'Check the Xueqiu Azure daily bill import'});
+ await manager.send(chat.id,text);
+ const token=entries.at(-1)!.token;
+ const found=await manager.callBoundTool(token,'conversation_list',{query:'雪球',agentId:'worker'},'find') as {id:string}[];
+ expect(found.map(row=>row.id)).toEqual([xueqiu.id]);
+ const args={targetAgentId:'worker',targetProjectId:null,text:'Has the import produced bills yet?',policy:'notify'};
+ for(const c of [other,loose])
+  await expect(manager.callBoundTool(token,'message_ask',{...args,targetConversationId:c.id},'wrong-'+c.id)).rejects.toMatchObject({status:403});
+ expect(await manager.callBoundTool(token,'message_ask',{...args,targetConversationId:xueqiu.id},'described')).toMatchObject({targetConversationId:xueqiu.id});
+});
+
+it('an unrelated message does not open any original chat',async()=>{
+ const {manager,chat,store,entries}=await setup();
+ const xueqiu=await manager.create('','worker');
+ store.renameConversation(xueqiu.id,'雪球易创 Azure 日账单接入核对','user');
+ await manager.send(chat.id,'今天天气不错，帮我写一首诗。');
+ const token=entries.at(-1)!.token;
+ await expect(manager.callBoundTool(token,'message_ask',{targetAgentId:'worker',targetProjectId:null,text:'Status?',policy:'notify',targetConversationId:xueqiu.id},'unrelated')).rejects.toMatchObject({status:403});
+ await expect(manager.callBoundTool(token,'conversation_history',{conversationId:xueqiu.id},'unrelated-read')).rejects.toMatchObject({status:403});
+});
