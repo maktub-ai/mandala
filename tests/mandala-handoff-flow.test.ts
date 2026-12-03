@@ -64,7 +64,7 @@ async function submitMaterials(fixture:Awaited<ReturnType<typeof setup>>,files:{
  return {refs,grant};
 }
 
-it('sends only the selected immutable workbook to the actual specialist and limits its download to the live grant',async()=>{
+it('hands the selected workbook to the chosen specialist without a manual share and limits its download to that version',async()=>{
  const f=await setup(),{manager,main,entries,finish}=f,bytes=Buffer.from([80,75,3,4,0,253,255]);
  const cfg=await readConfig(f.home);
  await writeConfig(f.home,{...cfg.config,agents:cfg.config.agents.map(agent=>agent.id==='a'?{...agent,routingRemit:'Pricing and invoice reconciliation',runtime:{codex:{fullAccess:false}}}:agent)},cfg.revision);
@@ -73,9 +73,6 @@ it('sends only the selected immutable workbook to the actual specialist and limi
  const token=entries[0].token;
  expect(entries[0].instructions).toContain('"currentRequestAttachment":true');
  expect(entries[0].instructions).toContain('"sharing":{"mode":"owner"}');
- await expect(manager.callBoundTool(token,'message_ask',args,'reconcile')).rejects.toMatchObject({code:'inquiry_file_unavailable'});
- expect(f.store.listConversations()).toHaveLength(1);
- grant(workbook,['a']);
  const sent=await manager.callBoundTool(token,'message_ask',args,'reconcile') as AgentMessage;
  expect(await manager.callBoundTool(token,'message_ask',args,'reconcile')).toMatchObject({id:sent.id});
  await expect(manager.callBoundTool(token,'message_ask',{...args,sourceFiles:undefined},'reconcile')).rejects.toMatchObject({code:'idempotency_conflict'});
@@ -112,6 +109,7 @@ it('sends only the selected immutable workbook to the actual specialist and limi
  const resumed=entries.find(entry=>entry.text.includes('Verify the rounding rule'))!;
  expect(resumed.instructions).toContain('Pricing and invoice reconciliation');
  expect(await manager.callBoundTool(resumed.token,'artifact_read',download,'read-resumed')).toMatchObject({chunk:bytes.toString('base64')});
+ // A sharing policy the user sets afterwards supersedes Mandala's handoff.
  grant(workbook,[]);
  await expect(manager.callBoundTool(resumed.token,'artifact_read',download,'after-revoke')).rejects.toMatchObject({status:403});
  finish(resumed);finish(liveMain);
@@ -134,7 +132,7 @@ it('sends only the selected immutable workbook to the actual specialist and limi
  }
 });
 
-it('uses the original human event and checks the replacement recipient before reassigning a file inquiry',async()=>{
+it('keeps earlier uploads in the current context selectable and checks the replacement recipient before reassigning a file inquiry',async()=>{
  const f=await setup(),{manager,main,entries,finish}=f;
  const {refs:[original],grant}=await submitMaterials(f,[{name:'original.csv',bytes:Buffer.from('total\n7')}]);
  grant(original,['a']);
@@ -145,7 +143,8 @@ it('uses the original human event and checks the replacement recipient before re
  finish(a);finish(entries[0]);
  const {refs:[later]}=await submitMaterials(f,[{name:'later-private.csv',bytes:Buffer.from('other\n17')}]);
  const mainTurn=entries.filter(entry=>entry.thread===entries[0].thread).at(-1)!;
- await expect(manager.callBoundTool(mainTurn.token,'message_ask',args,'stale-file')).rejects.toMatchObject({code:'inquiry_file_unavailable'});
+ // The user may send a file first and name who should look at it in a later message.
+ expect(await manager.callBoundTool(mainTurn.token,'message_ask',args,'earlier-file')).toMatchObject({targetAgentId:'a'});
  const correction={messageId:sent.id,targetAgentId:'b',projectId:null,correction:'Include rounding'};
  await expect(manager.callBoundTool(mainTurn.token,'mandala_reassign',correction,'redirect')).rejects.toMatchObject({code:'inquiry_file_unavailable'});
  grant(original,['a','b']);
@@ -445,4 +444,29 @@ it.each(['message','execution'] as const)('rechecks the original Project before 
   await expect.poll(()=>store.listEvents(receipt.to!.conversationId!,0).some(event=>event.kind==='error')||!!held?.text).toBe(true);
   expect(held?.text).toBe('');
  }finally{hold=false;release();}
+});
+
+it('respects a sharing restriction the user set on an upload',async()=>{
+ const f=await setup(),{manager,entries,store,home}=f;
+ const {refs:[file]}=await submitMaterials(f,[{name:'restricted.csv',bytes:Buffer.from('salary\n1')}]);
+ const assets=createAssets(store,createAssetFiles(home)),owner={userId:store.ownerUserId};
+ assets.setAccess(owner,file.assetId,{mode:'owner'},assets.getAuthorizedAsset(owner,file.assetId).revision);
+ await expect(manager.callBoundTool(entries[0].token,'message_ask',{targetAgentId:'a',targetProjectId:null,text:'Check totals',sourceFiles:[file],policy:'notify'},'restricted')).rejects.toMatchObject({code:'inquiry_file_unavailable'});
+});
+
+it('hands a delegated Task executor the files Mandala selects and nothing else',async()=>{
+ const f=await setup(),{manager,entries}=f,bytes=Buffer.from([80,75,3,4,1,2,3]);
+ const {refs:[report,other]}=await submitMaterials(f,[{name:'report.xlsx',bytes},{name:'other.txt',bytes:Buffer.from('OTHER')}]);
+ const criteria=[{id:'ok',text:'Return the totals',checkRef:null}];
+ const goal=await manager.callBoundTool(entries[0].token,'mandala_create',{goal:'Summarize the report',criteria,projectId:null},'create') as {id:string};
+ await expect(manager.callBoundTool(entries[0].token,'mandala_delegate',{taskId:goal.id,targetAgentId:'a',projectId:null,request:'Summarize report.xlsx',criteria,sourceFiles:[{assetId:report.assetId,versionId:other.versionId}]},'bad')).rejects.toMatchObject({code:'inquiry_file_unavailable'});
+ await manager.callBoundTool(entries[0].token,'mandala_delegate',{taskId:goal.id,targetAgentId:'a',projectId:null,request:'Summarize report.xlsx',criteria,sourceFiles:[report]},'start');
+ await expect.poll(()=>entries.find(entry=>entry.thread!==entries[0].thread&&entry.text.includes('Summarize report.xlsx'))).toBeTruthy();
+ const worker=entries.find(entry=>entry.thread!==entries[0].thread&&entry.text.includes('Summarize report.xlsx'))!;
+ const brief=worker.instructions+'\n'+worker.text;
+ expect(brief).toContain(report.versionId);
+ expect(brief).toContain('report.xlsx');
+ for(const forbidden of [other.versionId,'other.txt','/attachments/'])expect(brief).not.toContain(forbidden);
+ expect(await manager.callBoundTool(worker.token,'artifact_read',{...report,fileId:'0',byteOffset:0},'read')).toMatchObject({chunk:bytes.toString('base64')});
+ await expect(manager.callBoundTool(worker.token,'artifact_read',{...other,fileId:'0'},'other')).rejects.toMatchObject({status:403});
 });

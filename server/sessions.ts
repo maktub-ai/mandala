@@ -145,7 +145,7 @@ export interface SessionManager {
   knowledgeBase: KnowledgeBase;
   codeGraph: CodeGraphService;
   listReferenceSummary(id:string,outputsOnly?:boolean):Promise<ConversationReferenceSummary>;
-  startDurableTask(taskId:string,expectedRevision:number,commandKey:string,conversationId?:string|null,coordination?:{continuation:Continuation;assertActive:()=>void;agentId?:string;projectId?:string|null;request?:string;criteria?:import('../shared/tasks').Criterion[];supersedesExecutionId?:string}):Promise<Run>;
+  startDurableTask(taskId:string,expectedRevision:number,commandKey:string,conversationId?:string|null,coordination?:{continuation:Continuation;assertActive:()=>void;agentId?:string;projectId?:string|null;request?:string;criteria?:import('../shared/tasks').Criterion[];supersedesExecutionId?:string;sourceFiles?:VersionRef[];sourceAgentId?:string}):Promise<Run>;
   releaseCollaboration(kind:'message'|'execution',id:string):Promise<'released'|'waiting'>;
   transferExecution(executionId:string,targetAgentId:string,projectId:string|null,request:string,commandKey:string,assertActive?:()=>void):Promise<{executionId:string;conversationId:string}>;
   stopDurableTask(taskId:string,expectedRevision?:number,cancel?:boolean):Promise<{taskId:string;status:'stopped'|'cancelled'|'already_finished';runId:string|null}>;
@@ -295,6 +295,22 @@ export function createSessionManager(
     Boolean(store.database.prepare('SELECT owner_id FROM task_directory_claims WHERE conversation_id=? AND submitted=0 AND owner_id<>?').get(id,inputId));
   const directoryRoots = new Map<string,{roots:string[];conversationOutputRoot?:string}>();
   const files = createAssetFiles(home);
+  // Files Mandala handed to a delegated Task executor. Inquiry handoffs are recorded in agent_inquiry_files.
+  store.database.exec("CREATE TABLE IF NOT EXISTS mandala_file_handoffs(task_id TEXT NOT NULL,agent_id TEXT NOT NULL,owner_agent_id TEXT NOT NULL,asset_id TEXT NOT NULL,version_id TEXT NOT NULL,PRIMARY KEY(task_id,agent_id,version_id))");
+  /**
+   * The user sends files to Mandala, which stores them privately. When Mandala selects one for a
+   * delegated Agent, that selection shares the exact version with that Agent only. An access policy
+   * the user edited afterwards (accessRevision>1) takes precedence; see assets.ts delivered reads.
+   */
+  const mandalaHandedOver=(agentId:string,ownerAgentId:string,ref:VersionRef)=>Boolean(store.database.prepare(`
+    SELECT 1 FROM mandala_file_handoffs WHERE agent_id=? AND owner_agent_id=? AND asset_id=? AND version_id=?
+    UNION ALL
+    SELECT 1 FROM agent_inquiry_files f JOIN agent_messages m ON m.id=f.message_id
+      JOIN conversations source ON source.id=m.source_conversation_id JOIN conversations target ON target.id=m.target_conversation_id,
+      json_each(f.refs) r
+    WHERE json_extract(target.data,'$.agentId')=? AND json_extract(source.data,'$.agentId')=? AND json_extract(source.data,'$.purpose')='mandala-main'
+      AND json_extract(r.value,'$.assetId')=? AND json_extract(r.value,'$.versionId')=? LIMIT 1`)
+    .get(agentId,ownerAgentId,ref.assetId,ref.versionId,agentId,ownerAgentId,ref.assetId,ref.versionId));
   store.database.exec("CREATE TABLE IF NOT EXISTS file_execution_scopes(invocation_id TEXT PRIMARY KEY,user_id TEXT NOT NULL,agent_id TEXT NOT NULL,project_id TEXT,conversation_id TEXT NOT NULL)");
   const assets: ReturnType<typeof createAssets> = createAssets(store, files, p => {
     if (!p.runId || !p.agentId) return undefined;
@@ -303,6 +319,7 @@ export function createSessionManager(
     const scope=store.database.prepare('SELECT project_id FROM file_execution_scopes WHERE invocation_id=? AND user_id=? AND agent_id=?').get(p.runId,p.userId,p.agentId);
     return scope?.project_id as string | undefined;
   },(p,asset,version):boolean=>{
+    if(p.agentId&&asset.owner.agentId&&mandalaHandedOver(p.agentId,asset.owner.agentId,{assetId:asset.id,versionId:version.id}))return true;
     if(!p.agentId||!asset.owner.agentId||!version.provenance.runId)return false;
     const row=store.database.prepare(`
       SELECT receipt.task_id,receipt.destination_conversation_id AS destination
@@ -672,25 +689,36 @@ export function createSessionManager(
   }
   type InquiryReader=Pick<Conversation,'agentId'|'projectId'>;
   function authorizeInquiryFiles(files:InquiryFiles,targetAgentId:string,targetProjectId:string,...readers:InquiryReader[]){
-    const unavailable=()=>new DomainError('inquiry_file_unavailable',403,'Selected attachments must belong to the original request and be readable by both Agents. Send the independently answerable inquiry without sourceFiles or ask the user to share the needed file in Files.');
+    const unavailable=()=>new DomainError('inquiry_file_unavailable',403,'Selected files must be attachments the user sent in this Mandala chat since its context was last rebuilt, and the user must not have restricted their sharing. Send the inquiry without those sourceFiles and reconcile the file here.');
     const source=chat(files.sourceId);
     if(source.purpose!=='mandala-main'||files.eventId<=mandalaContextBoundary(store,source.id))throw unavailable();
-    const origin=store.database.prepare(`SELECT json_extract(data,'$.attachmentFiles') AS refs FROM events
-      WHERE conversationId=? AND id=? AND kind='user' AND superseded=0`).get(source.id,files.eventId);
-    const submitted:VersionRef[]=origin?.refs?JSON.parse(origin.refs as string):[];
+    const submitted=contextAttachmentFiles(source.id,files.eventId);
     const config=JSON.parse(readFileSync(join(home,'config.json'),'utf8')) as Config;
     assertPrimaryInquiryScope(config,source,targetAgentId,targetProjectId,false);
-    const parties=new Map<string,InquiryReader>();
+    const parties=new Map<string,InquiryReader>(),recipient=JSON.stringify([targetAgentId,targetProjectId]);
     for(const actor of [source,{agentId:targetAgentId,projectId:targetProjectId},...readers]){
       if(!actor.agentId||actor.projectId&&!isSystemAgent(config,actor.agentId)&&!config.projects.some(p=>p.id===actor.projectId&&!p.archivedAt&&p.agentIds.includes(actor.agentId)))throw unavailable();
       parties.set(JSON.stringify([actor.agentId,actor.projectId]),actor);
     }
     for(const ref of files.refs){
       if(!submitted.some(item=>item.assetId===ref.assetId&&item.versionId===ref.versionId))throw unavailable();
+      // Mandala choosing the recipient is the sharing decision for its own default-private upload.
+      const handover=mandalaHandoverFile(source.agentId,ref);
       try{
-        for(const actor of parties.values())assets.getVersionForInquiry(root.userId,actor.agentId,actor.projectId,ref);
+        for(const [key,actor] of parties)if(!(handover&&key===recipient))assets.getVersionForInquiry(root.userId,actor.agentId,actor.projectId,ref);
       }catch(error){if(error instanceof DomainError&&error.status===403)throw unavailable();throw error;}
     }
+  }
+  /** Attachments the user sent in this chat's current context, up to and including the given request. */
+  function contextAttachmentFiles(sourceId:string,throughEventId:number):VersionRef[]{
+    return store.database.prepare(`SELECT json_extract(data,'$.attachmentFiles') AS refs FROM events
+      WHERE conversationId=? AND kind='user' AND superseded=0 AND id>? AND id<=? AND json_type(data,'$.attachmentFiles')='array'`)
+      .all(sourceId,mandalaContextBoundary(store,sourceId),throughEventId).flatMap(row=>JSON.parse(row.refs as string) as VersionRef[]);
+  }
+  /** Mandala's own upload whose sharing the user never edited. */
+  function mandalaHandoverFile(sourceAgentId:string,ref:VersionRef){
+    const asset=assets.getAuthorizedAsset(root,ref.assetId);
+    return asset.kind==='file'&&asset.owner.agentId===sourceAgentId&&!asset.owner.projectId&&asset.accessPolicy.mode==='owner'&&asset.accessRevision===1&&asset.lifecycle==='active';
   }
   function authorizeInquiryEvidence(id:string,after:number,...readers:InquiryReader[]){
     const materials=messages.fileHistory(id,after,true);
@@ -1097,6 +1125,8 @@ export function createSessionManager(
         if(acceptedUserEvent)store.database.prepare("UPDATE events SET data=json_set(data,'$.attachments',json(?),'$.nativeText',?,'$.attachmentFiles',json(?)) WHERE id=? AND conversationId=?").run(JSON.stringify(loaded),attachmentText(originalText,loaded),JSON.stringify(refs),acceptedUserEvent.id,id);
         appendEvent(id,'metadata',{attachmentFiles:refs,actualUse:'acknowledged',sourceVersions:refs});
       }
+      // Earlier uploads in the current Mandala context remain selectable for a handoff.
+      if(before.purpose==='mandala-main'&&acceptedUserEvent)submittedAttachments=[...new Map([...contextAttachmentFiles(id,acceptedUserEvent.id),...submittedAttachments].map(ref=>[ref.versionId,ref])).values()];
       text=attachmentText(text,attachments);
       const config = await loadConfig();
       assertExecutionAvailable(config,before);
@@ -1271,12 +1301,13 @@ export function createSessionManager(
       const outputRoot = outputDirectory;
       const inquiryHistory=messages.fileHistory(id,mandalaContextBoundary(store,id));
       const fileRequests=requestFiles?[...inquiryHistory,requestFiles]:inquiryHistory;
+      const handedFiles:VersionRef[]=task?store.database.prepare('SELECT asset_id AS assetId,version_id AS versionId FROM mandala_file_handoffs WHERE task_id=? AND agent_id=?').all(task.taskId,agent.id) as VersionRef[]:[];
       if (outputRoot) {
         if(!ownsPreparation())return;
         const boundRunId = invocationId, boundAgentId=agent.id, boundProjectId=project.id;
         if(!task)store.database.prepare('INSERT INTO file_execution_scopes VALUES (?,?,?,?,?)').run(invocationId,root.userId,boundAgentId,boundProjectId||null,id);
         const token=current.toolToken!;
-        current.artifacts = createRunArtifacts({store,files,assets,principal:{...root,agentId:boundAgentId,runId:boundRunId},outputRoot,sourceVersions:[...(current.sourceVersions??[]),...receiptSources,...(requestFiles?.refs??[])],downloadableInputs:fileRequests.flatMap(item=>item.refs),maintenanceUpdate:args=>fileMaintenance.updateGate({...root,agentId:boundAgentId,runId:boundRunId},boundProjectId||null,args),async assertActive() {
+        current.artifacts = createRunArtifacts({store,files,assets,principal:{...root,agentId:boundAgentId,runId:boundRunId},outputRoot,sourceVersions:[...(current.sourceVersions??[]),...receiptSources,...(requestFiles?.refs??[])],downloadableInputs:[...fileRequests.flatMap(item=>item.refs),...handedFiles],maintenanceUpdate:args=>fileMaintenance.updateGate({...root,agentId:boundAgentId,runId:boundRunId},boundProjectId||null,args),async assertActive() {
           const config=await loadConfig();
           if (live.get(id) !== current || current.runId!==boundRunId || !current.invocation || current.stopRequested || current.controller.signal.aborted || tools.get(token)?.invocationId!==boundRunId || chat(id).agentId!==boundAgentId || chat(id).projectId!==before.projectId || !config.agents.some(a=>a.id===boundAgentId) || boundProjectId&&!isSystemAgent(config,boundAgentId)&&!config.projects.find(p=>p.id===boundProjectId)?.agentIds.includes(boundAgentId) || task&&(current.durableRun?.id !== boundRunId || !["running","approval"].includes(store.database.prepare("SELECT state FROM task_runs WHERE id=?").get(boundRunId)?.state as string))) throw new DomainError("forbidden",403,"File execution is not active");
           const boundary=mandalaContextBoundary(store,id);
@@ -1336,7 +1367,7 @@ export function createSessionManager(
         agent!.instructions,
         project.background ? "## Project context\n" + project.background : "",
         cliInstructions,
-        fileRequests.length&&current.businessCli?.inputDirectory?'For assets read --output, create a new file in this invocation’s private input directory. Mandala removes it when the invocation ends. Directory (reference data)\n'+JSON.stringify(current.businessCli.inputDirectory):'',
+        (fileRequests.length||handedFiles.length)&&current.businessCli?.inputDirectory?'For assets read --output, create a new file in this invocation’s private input directory. Mandala removes it when the invocation ends. Directory (reference data)\n'+JSON.stringify(current.businessCli.inputDirectory):'',
         availableSkills.length?'Available Skills for this turn; read relevant full instructions and resource files before applying:\n'+JSON.stringify(availableSkills):'',
         nativeOutputRoot ? `Publish deliverable files using the Mandala CLI assets publish command. The only declared output root is ${nativeOutputRoot}; use relative file paths. This root is declared to the native CLI; successful physical publication is still required. Do not report delivery until publication succeeds. In your reply, link each published file using the exact Markdown download URL returned by the tool, not an absolute host path.` : "",
         responseStyleInstructions(effectiveResponseStyle(config, agent)),
@@ -2610,7 +2641,13 @@ export function createSessionManager(
       if(!enabledRuntimes(config).includes(agent.defaultCli))throw new DomainError('runtime_disabled',422,'runtime_disabled');
       if(conversationId){const target=chat(conversationId);if(target.purpose==='mandala-main')throw new DomainError('primary_conversation',422,'Primary chat cannot execute tasks');if(target.agentId!==agent.id||target.projectId!==project.id)throw new DomainError('invalid_conversation_scope',422,'Conversation must match the Agent and project');}
       const memory=await recallMemory(home,{projectId:project.id,agentId:agent.id,query:request,documentIds:[...(project.knowledgeIds??[]),...(agent.knowledgeIds??[])]},store);
-      prepared.set(taskId,{agentId:agent.id,projectId:executionProject,hostId:'local',input:[request,memory.instructions].filter(Boolean).join('\n\n'),sourceVersions:[...new Map([...(previousContext?.sourceVersions??[]),...boundFileVersions(project.id,agent.id),...memory.entries.flatMap(e=>e.assetId&&e.versionId?[{assetId:e.assetId,versionId:e.versionId}]:[])].map(ref=>[ref.versionId,ref])).values()],requiredOutputAssetIds:previousContext?.requiredOutputAssetIds??[],effectiveCapabilities:[],nativeVisibility:'partial',...(coordinationRun?{continuation:coordinationRun.continuation}:{})});
+      const handedFiles=coordinationRun?.sourceFiles??[];
+      if(handedFiles.length){
+        if(!coordinationRun?.sourceAgentId)throw new DomainError('inquiry_file_unavailable',403,'File handoff requires Mandala');
+        const grant=store.database.prepare('INSERT OR IGNORE INTO mandala_file_handoffs VALUES (?,?,?,?,?)');
+        for(const ref of handedFiles)grant.run(taskId,agent.id,coordinationRun.sourceAgentId,ref.assetId,ref.versionId);
+      }
+      prepared.set(taskId,{agentId:agent.id,projectId:executionProject,hostId:'local',input:[request,memory.instructions].filter(Boolean).join('\n\n'),sourceVersions:[...new Map([...(previousContext?.sourceVersions??[]),...handedFiles,...boundFileVersions(project.id,agent.id),...memory.entries.flatMap(e=>e.assetId&&e.versionId?[{assetId:e.assetId,versionId:e.versionId}]:[])].map(ref=>[ref.versionId,ref])).values()],requiredOutputAssetIds:previousContext?.requiredOutputAssetIds??[],effectiveCapabilities:[],nativeVisibility:'partial',...(coordinationRun?{continuation:coordinationRun.continuation}:{})});
       coordinationRun?.assertActive();
       if(coordinationRun?.supersedesExecutionId){const accepted=tasks.findStart(root,taskId,commandKey);if(accepted)return accepted;}
       routes.set(taskId,()=>conversationId?({executionConversationId:conversationId,mode:'existing',destinationConversationId:task.originConversationId??conversationId}):({executionConversationId:store.createConversation({...(agent.systemRole==="mandala"?{purpose:"mandala-background" as const,...(!project.id?{cwd:agent.managedWorkspace}:{})}:{}),projectId:project.id,agentId:agent.id,...agentRunDefaults(agent),executionLocation:workspaceExecutionLocation(config,workspace),workspaceId:workspace?.id??null,...(workspace?{cwd:workspace.cwd,workspaceName:workspace.name}:{})}).id,mode:'dedicated',destinationConversationId:coordinationRun?.continuation.conversationId??(sameScope?old?.routing?.destinationConversationId??null:null)}));
@@ -3207,7 +3244,7 @@ export function createSessionManager(
         const assertActive=()=>{if(tools.get(token)!==bound||live.get(bound.conversationId)!==runtime||runtime.runId!==bound.invocationId||!runtime.invocation||runtime.stopRequested||runtime.controller.signal.aborted)throw new DomainError('forbidden',403,'Expired tool binding');};
         const handoff=name==='mandala_reassign'||name==='mandala_withdraw';
         bindProjectMembership(await coordination.verify(source,handoff));assertActive();
-        const fields:Record<string,string[]>={mandala_directory:['query','projectId'],mandala_discover_capabilities:['runtimes','directories','query','limit'],mandala_discover_work:['runtimes','includePaths','excludePaths','limit'],mandala_planning_guide:[],mandala_goals:[],mandala_receipts:['taskId'],mandala_create:['goal','criteria','projectId'],mandala_takeover:['taskId','expectedRevision','criteria'],mandala_request:['taskId','expectedRevision','text','blocked'],mandala_configure:['change','mode'],mandala_temporary:['templateAgentId','name','projectId'],mandala_delegate:['taskId','targetAgentId','projectId','request','criteria'],mandala_reassign:['messageId','executionId','targetAgentId','projectId','correction'],mandala_withdraw:['messageId','executionId']};
+        const fields:Record<string,string[]>={mandala_directory:['query','projectId'],mandala_discover_capabilities:['runtimes','directories','query','limit'],mandala_discover_work:['runtimes','includePaths','excludePaths','limit'],mandala_planning_guide:[],mandala_goals:[],mandala_receipts:['taskId'],mandala_create:['goal','criteria','projectId'],mandala_takeover:['taskId','expectedRevision','criteria'],mandala_request:['taskId','expectedRevision','text','blocked'],mandala_configure:['change','mode'],mandala_temporary:['templateAgentId','name','projectId'],mandala_delegate:['taskId','targetAgentId','projectId','request','criteria','sourceFiles'],mandala_reassign:['messageId','executionId','targetAgentId','projectId','correction'],mandala_withdraw:['messageId','executionId']};
         if(!fields[name]||!args||Array.isArray(args)||Object.keys(args).some(k=>!fields[name].includes(k)))throw new DomainError('invalid_tool_arguments',422,'Unknown coordination argument');
         if(Object.hasOwn(args,'criteria'))args={...args,criteria:boundTaskCriteria(args.criteria)};
         if(handoff){
@@ -3240,11 +3277,17 @@ export function createSessionManager(
           const config=await loadConfig(),context=conversationContext(config,{projectId:args.projectId as string??'',agentId:args.targetAgentId},'');assertActive();
           if(context.agent.systemRole&&!isSystemAgent(config,context.agent.id))throw new DomainError('invalid_executor',422,'Select an execution Agent');
           assertExecutionAvailable(config,{projectId:args.projectId as string??'',agentId:args.targetAgentId});
+          if(args.sourceFiles!==undefined&&(!validInquiryFiles(args.sourceFiles)||!(args.sourceFiles as VersionRef[]).length))throw new DomainError('invalid_delegation',422,'sourceFiles must list {assetId,versionId} attachments');
+          const sourceFiles=args.sourceFiles as VersionRef[]|undefined;
+          if(sourceFiles){
+            if(source.humanEventId===undefined)throw new DomainError('inquiry_file_unavailable',403,'Files can be handed over only while answering a user request');
+            authorizeInquiryFiles({sourceId:source.conversationId,eventId:source.humanEventId,refs:sourceFiles},args.targetAgentId,args.projectId as string??'');
+          }
           const startKey='mandala-start:'+source.conversationId+':'+commandKey,prior=tasks.findStart(root,task.id,startKey);
           if(prior){const execution=tasks.listExecutions(root,task.id).find(item=>item.id===prior.executionId)!;if(execution.agentId!==args.targetAgentId||execution.projectId!==args.projectId||execution.request!==args.request||JSON.stringify(execution.criteria)!==JSON.stringify(args.criteria))throw new DomainError('idempotency_conflict',409,'idempotency_conflict');return prior;}
           if(['completed','cancelled'].includes(tasks.getTask(root,task.id).state))throw new DomainError('goal_not_active',409,'Goal is no longer active');
           goalByInvocation.set(source.invocationId,task.id);
-          return manager.startDurableTask(task.id,task.revision,startKey,undefined,{agentId:args.targetAgentId,projectId:args.projectId as string|null,request:args.request,criteria:args.criteria as import('../shared/tasks').Criterion[],continuation:{taskId:task.id,conversationId:coordination.ownership(task.id)!.conversationId,epoch:task.continuationEpoch,policy:'notify'},assertActive});
+          return manager.startDurableTask(task.id,task.revision,startKey,undefined,{agentId:args.targetAgentId,projectId:args.projectId as string|null,request:args.request,criteria:args.criteria as import('../shared/tasks').Criterion[],continuation:{taskId:task.id,conversationId:coordination.ownership(task.id)!.conversationId,epoch:task.continuationEpoch,policy:'notify'},assertActive,...(sourceFiles?{sourceFiles,sourceAgentId:source.agentId}:{})});
         }
       }
       if(name==='progress_report'){
