@@ -11,7 +11,7 @@ import {hasOperationOutcome,projectOperationOutcome} from './operation-results';
 import {isDeepStrictEqual} from 'node:util';
 import type {OperationResult} from '../shared/operation-results';
 import {conversationProjectResolver} from './project-attribution';
-import {discoverWorkDirectories,type WorkDiscoveryInput} from './work-directory-discovery';
+import {discoverWorkDirectories,type WorkDiscoveryHost,type WorkDiscoveryInput} from './work-directory-discovery';
 import {discoverTeamCapabilities,type TeamCapabilityInput} from './team-capability-discovery';
 import {mandalaPlanningSkill} from './mandala-planning-skill';
 import {createMandalaContinuity,isContextRejection,hasMandalaTerminal} from './mandala-continuity';
@@ -120,6 +120,14 @@ type ActiveInvocation = {
   nativeTurnId: string | null; generation: number;
   handoffStop?:{kind:'input'|'run';ownerId:string};interruptSent?:boolean;
 };
+
+/** The desktop app reads Claude Code's profile directory the way the user's login shell sets it. */
+async function desktopDiscoveryHost():Promise<WorkDiscoveryHost>{
+  if(process.env.CLAUDE_CONFIG_DIR)return {};
+  const dir=(await refreshDesktopRuntimePath('claude',{}))?.CLAUDE_CONFIG_DIR;
+  return dir&&isAbsolute(dir)?{claudeConfigDir:dir}:{};
+}
+
 export interface SessionManager {
   maintainMandalaContext():Promise<void>;
   writerRecoveryStatus(id: string): CodexWriterRecovery | null;
@@ -3210,7 +3218,7 @@ export function createSessionManager(
         if(name==='mandala_discover_work'||name==='mandala_discover_capabilities'){
           if(chat(bound.conversationId).purpose!=='mandala-main')throw new DomainError('forbidden',403,'Work discovery requires the primary coordinator chat');
           const config=await coordination.verify(source,true);assertActive();
-          const result=name==='mandala_discover_work'?await discoverWorkDirectories(config,args as WorkDiscoveryInput):await discoverTeamCapabilities(config,args as TeamCapabilityInput);assertActive();return result;
+          const result=name==='mandala_discover_work'?await discoverWorkDirectories(config,args as WorkDiscoveryInput,await desktopDiscoveryHost()):await discoverTeamCapabilities(config,args as TeamCapabilityInput);assertActive();return result;
         }
         if(name==='mandala_directory'){
           if(Object.keys(args).length){const current=await coordination.verify(source);assertActive();return mandalaRoutingDirectory(current,args);}

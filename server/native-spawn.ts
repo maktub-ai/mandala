@@ -2,7 +2,7 @@ import {runtimeCatalog} from '../shared/runtimes';
 import type {Cli,CliStatus} from '../shared/types';
 import { windowsSystemBinary } from '../cli/windows-system.mjs';
 import { productEnv } from '../cli/product-env.mjs';
-import { loginShellPath } from '../desktop/login-shell-path';
+import { loginShellEnvironment } from '../desktop/login-shell-path';
 import { accessSync, constants, lstatSync, statSync } from 'node:fs';
 import { homedir } from 'node:os';
 import { delimiter, isAbsolute, join, resolve, win32 } from 'node:path';
@@ -56,29 +56,47 @@ export function diagnoseRuntimePrerequisites(cli: Cli, env: NodeJS.ProcessEnv = 
   return {executable, ...(env.CLAUDE_CODE_EXECUTABLE && executable !== 'executable' ? {requiredDependency: 'claude-override-unavailable'} : {})};
 }
 
-let pendingLoginPath: Promise<string> | undefined;
-/** Recheck local desktop launchers without replacing explicit choices or the daemon's PATH. */
+/**
+ * Claude Code reads its profile directory, gateway and credentials from these variables. People
+ * often export them in a shell startup file, which a desktop app never runs.
+ */
+export const claudeShellVariables = ['CLAUDE_CONFIG_DIR', 'ANTHROPIC_API_KEY', 'ANTHROPIC_AUTH_TOKEN', 'ANTHROPIC_BASE_URL',
+  'ANTHROPIC_MODEL', 'ANTHROPIC_DEFAULT_OPUS_MODEL', 'ANTHROPIC_DEFAULT_SONNET_MODEL', 'ANTHROPIC_DEFAULT_HAIKU_MODEL',
+  'CLAUDE_CODE_OAUTH_TOKEN', 'CLAUDE_CODE_USE_BEDROCK', 'CLAUDE_CODE_USE_VERTEX', 'CLAUDE_CODE_USE_FOUNDRY',
+  'AWS_PROFILE', 'AWS_REGION', 'ANTHROPIC_VERTEX_PROJECT_ID', 'CLOUD_ML_REGION'];
+
+let pendingLogin: Promise<{ path: string; values: Record<string, string> }> | undefined;
+/**
+ * Recheck local desktop launchers without replacing explicit choices or the daemon's PATH. For
+ * Claude Code, also adopt the profile and credential variables the user's login shell sets.
+ */
 export async function refreshDesktopRuntimePath(cli: Cli, runtimeEnv?: Record<string, string>): Promise<Record<string, string> | undefined> {
-  if (process.platform !== 'darwin' || productEnv('DESKTOP') !== '1' || Object.hasOwn(runtimeEnv ?? {}, 'PATH')) return runtimeEnv;
+  if (process.platform !== 'darwin' || productEnv('DESKTOP') !== '1') return runtimeEnv;
   const env = { ...process.env, ...runtimeEnv };
+  const home = homedir();
+  if (!isAbsolute(home)) return runtimeEnv;
   // A long-running desktop worker may see a stale, but still executable,
   // Claude installation. Honor a pin; otherwise use today's login-shell order
   // for both catalog checks and new sessions.
-  if (cli === 'claude' ? env.CLAUDE_CODE_EXECUTABLE : diagnoseRuntimePrerequisites(cli, env).executable === 'executable') return runtimeEnv;
+  const refreshPath = !Object.hasOwn(runtimeEnv ?? {}, 'PATH') &&
+    !(cli === 'claude' ? env.CLAUDE_CODE_EXECUTABLE : diagnoseRuntimePrerequisites(cli, env).executable === 'executable');
+  if (!refreshPath && cli !== 'claude') return runtimeEnv;
 
-  const home = homedir();
-  if (!isAbsolute(home)) return runtimeEnv;
   const { PATH, SHELL, USER, LOGNAME, LANG, TERM, TMPDIR, ZDOTDIR } = process.env;
   // Concurrent checks share one probe; the next check can see newly installed
   // tools. Never send request-specific variables or daemon secrets to the shell.
-  const discovered = await (pendingLoginPath ??= loginShellPath({ HOME: home, PATH, SHELL, USER, LOGNAME, LANG, TERM, TMPDIR, ZDOTDIR }, home)
-    .finally(() => { pendingLoginPath = undefined; }));
-  const candidates = discovered.split(delimiter).filter(isAbsolute);
+  const login = await (pendingLogin ??= loginShellEnvironment({ HOME: home, PATH, SHELL, USER, LOGNAME, LANG, TERM, TMPDIR, ZDOTDIR }, home, claudeShellVariables)
+    .finally(() => { pendingLogin = undefined; }));
+  // Variables Mandala or the runtime configuration already set win over the shell's.
+  const adopted = cli === 'claude' ? Object.fromEntries(Object.entries(login.values).filter(([name, value]) => value && env[name] === undefined)) : {};
+  let next = Object.keys(adopted).length ? { ...runtimeEnv, ...adopted } : runtimeEnv;
+  if (!refreshPath) return next;
+  const candidates = login.path.split(delimiter).filter(isAbsolute);
   if (cli === 'opencode') candidates.push(join(home, '.opencode', 'bin'));
   const existing = (env.PATH ?? '').split(delimiter).filter(Boolean);
   const refreshed = [...new Set(cli === 'claude' ? [...candidates, ...existing] : [...existing, ...candidates])].join(delimiter);
-  return diagnoseRuntimePrerequisites(cli, { ...env, PATH: refreshed }).executable === 'executable'
-    ? { ...runtimeEnv, PATH: refreshed } : runtimeEnv;
+  if (diagnoseRuntimePrerequisites(cli, { ...env, ...adopted, PATH: refreshed }).executable === 'executable') next = { ...next, PATH: refreshed };
+  return next;
 }
 
 export function resolveNativeCli(command: string, env: NodeJS.ProcessEnv = process.env): string {

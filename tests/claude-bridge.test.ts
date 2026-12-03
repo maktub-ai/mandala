@@ -3,7 +3,7 @@ import { createHash } from 'node:crypto';
 import { mkdtemp, rm, symlink, writeFile } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import { delimiter, join } from 'node:path';
-import { resolveClaudeLauncher, verifyClaudeBridge } from '../server/claude-bridge';
+import { probeClaudeAccount, resolveClaudeLauncher, verifyClaudeBridge } from '../server/claude-bridge';
 
 const roots: string[] = [];
 async function scratch() {
@@ -53,4 +53,20 @@ it.skipIf(process.platform === 'win32')('finds Claude Code installed outside PAT
   expect(resolveClaudeLauncher({PATH: empty, HOME: home})).toEqual({state: 'executable', path: join(home, '.claude', 'local', 'claude')});
   // An explicit override is never silently replaced.
   expect(resolveClaudeLauncher({PATH: empty, HOME: home, CLAUDE_CODE_EXECUTABLE: join(empty, 'claude')})).toEqual({state: 'missing'});
+});
+
+it.skipIf(process.platform === 'win32')('a signed-out Claude profile is not reported as needing sign-in when another credential is configured', async () => {
+  const root = await scratch(), config = join(root, 'profile'), executable = join(root, 'claude');
+  await writeFile(executable, `#!${process.execPath}\nprocess.stdout.write(JSON.stringify({loggedIn:false,authMethod:'none',configDirectory:${JSON.stringify(config)}}));process.exit(1);`, {mode: 0o700});
+  const clean = Object.fromEntries(['ANTHROPIC_API_KEY','ANTHROPIC_AUTH_TOKEN','ANTHROPIC_BASE_URL','CLAUDE_CODE_OAUTH_TOKEN','CLAUDE_CODE_USE_BEDROCK','CLAUDE_CODE_USE_VERTEX','CLAUDE_CODE_USE_FOUNDRY'].map(name => [name, '']));
+  const probe = (env: Record<string, string> = {}) => probeClaudeAccount(executable, {cwd: root, env: {...clean, ...env}} as never);
+  expect(await probe()).toBe(false);
+  expect(await probe({ANTHROPIC_AUTH_TOKEN: 'set'})).toBeUndefined();
+  await (await import('node:fs/promises')).mkdir(config);
+  await writeFile(join(config, 'settings.json'), JSON.stringify({env: {ANTHROPIC_BASE_URL: 'https://gateway.example', ANTHROPIC_AUTH_TOKEN: 'set'}}));
+  expect(await probe()).toBeUndefined();
+  await writeFile(join(config, 'settings.json'), JSON.stringify({apiKeyHelper: '~/bin/key'}));
+  expect(await probe()).toBeUndefined();
+  await writeFile(join(config, 'settings.json'), JSON.stringify({theme: 'dark'}));
+  expect(await probe()).toBe(false);
 });

@@ -1,6 +1,7 @@
 import { execFile } from 'node:child_process';
 import { createHash } from 'node:crypto';
-import { lstat, readFile, realpath } from 'node:fs/promises';
+import { lstat, readFile, realpath, stat } from 'node:fs/promises';
+import { isAbsolute, join } from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { promisify } from 'node:util';
 import manifest from '../scripts/claude-bridge/manifest.json';
@@ -86,8 +87,32 @@ export async function probeClaudeAccount(executable: string, options: RuntimeOpt
   }
   if (stdout) {
     try {
-      const value: unknown = JSON.parse(stdout)?.loggedIn;
-      if (typeof value === 'boolean') return value;
+      const status = JSON.parse(stdout) as {loggedIn?: unknown; configDirectory?: unknown};
+      if (status?.loggedIn === true) return true;
+      if (status?.loggedIn !== false) return;
+      // `auth status` only knows Claude's own sign-in. Gateways, API keys, key helpers and cloud
+      // providers configured in the environment or settings work without it, so it cannot attest
+      // a signed-out profile then.
+      const environment = {...process.env, ...options.env};
+      if (alternativeCredentialEnv.some(name => environment[name]?.trim())) return;
+      const directory = typeof status.configDirectory === 'string' && isAbsolute(status.configDirectory) ? status.configDirectory : undefined;
+      if (directory && await settingsProvideCredentials(join(directory, 'settings.json'))) return;
+      return false;
     } catch { /* Unknown output cannot attest account state. */ }
   }
+}
+
+const alternativeCredentialEnv = ['ANTHROPIC_API_KEY', 'ANTHROPIC_AUTH_TOKEN', 'ANTHROPIC_BASE_URL', 'CLAUDE_CODE_OAUTH_TOKEN',
+  'CLAUDE_CODE_USE_BEDROCK', 'CLAUDE_CODE_USE_VERTEX', 'CLAUDE_CODE_USE_FOUNDRY'];
+
+/** Reads only which credential settings exist, never their values. */
+async function settingsProvideCredentials(file: string): Promise<boolean> {
+  try {
+    const info = await stat(file);
+    if (!info.isFile() || info.size > 1024 * 1024) return false;
+    const settings = JSON.parse(await readFile(file, 'utf8')) as {apiKeyHelper?: unknown; env?: Record<string, unknown>};
+    if (typeof settings?.apiKeyHelper === 'string' && settings.apiKeyHelper.trim()) return true;
+    const env = settings?.env && typeof settings.env === 'object' ? settings.env : {};
+    return alternativeCredentialEnv.some(name => typeof env[name] === 'string' && !!(env[name] as string).trim());
+  } catch { return false; }
 }

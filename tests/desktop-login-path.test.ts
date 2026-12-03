@@ -31,3 +31,15 @@ test.skipIf(process.platform === 'win32')('login PATH probe falls back when a sh
   rmSync(directory,{recursive:true,force:true});
  }
 },20000);
+
+test.skipIf(process.platform === 'win32')('reads only the named variables a login shell sets, leaving unset ones out', async () => {
+  const home = mkdtempSync(join(tmpdir(), 'mandala-login-env-'));
+  try {
+    writeFileSync(join(home, '.profile'), 'export CLAUDE_CONFIG_DIR="$HOME/.other-claude"\nexport ANTHROPIC_BASE_URL="https://gateway.example/v1?a=b"\nexport UNRELATED=1\n');
+    vi.resetModules();
+    const { loginShellEnvironment } = await import('../desktop/login-shell-path');
+    const result = await loginShellEnvironment({ HOME: home, PATH: '/usr/bin:/bin', SHELL: '/bin/sh' }, home, ['CLAUDE_CONFIG_DIR', 'ANTHROPIC_BASE_URL', 'ANTHROPIC_API_KEY', 'bad name']);
+    expect(result.values).toEqual({ CLAUDE_CONFIG_DIR: join(home, '.other-claude'), ANTHROPIC_BASE_URL: 'https://gateway.example/v1?a=b' });
+    expect(result.path).toContain('/usr/bin');
+  } finally { rmSync(home, { recursive: true, force: true }); }
+});

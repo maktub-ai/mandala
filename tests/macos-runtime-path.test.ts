@@ -22,6 +22,7 @@ async function fixture() {
 if (process.env.HOME !== ${JSON.stringify(home)} || process.cwd() !== fs.realpathSync(process.env.HOME) || process.env.FIXTURE_SECRET) process.exit(3);
 console.log('startup noise');
 console.log('MANDALA_PATH=' + fs.readFileSync(${JSON.stringify(shellPath)}, 'utf8'));
+if (fs.existsSync(${JSON.stringify(shellPath + '.env')})) process.stdout.write(fs.readFileSync(${JSON.stringify(shellPath + '.env')}, 'utf8'));
 `);
   await writeFile(shell, `#!/bin/sh\nprintf 'checked\\n' >> '${shellCalls}'\nexec '${process.execPath}' '${shell}.cjs'\n`, { mode: 0o700 });
   vi.stubEnv('HOME', home);
@@ -52,11 +53,21 @@ mac('keeps working launchers, explicit runtime paths and Claude overrides; does 
   expect(await refreshDesktopRuntimePath('opencode')).toBeUndefined();
   const explicit = { PATH: late };
   expect(await refreshDesktopRuntimePath('opencode', explicit)).toBe(explicit);
-  const claudeOverride = { CLAUDE_CODE_EXECUTABLE: join(late, 'missing-claude') };
-  expect(await refreshDesktopRuntimePath('claude', claudeOverride)).toBe(claudeOverride);
   vi.stubEnv('MANDALA_DESKTOP', '0');
   expect(await refreshDesktopRuntimePath('gemini')).toBeUndefined();
   expect(await calls()).toBe(0);
+  // A pinned Claude keeps its launcher; the shell is still read for Claude's profile variables.
+  vi.stubEnv('MANDALA_DESKTOP', '1');
+  const claudeOverride = { CLAUDE_CODE_EXECUTABLE: join(late, 'missing-claude') };
+  expect(await refreshDesktopRuntimePath('claude', claudeOverride)).toBe(claudeOverride);
+});
+
+mac('adopts Claude profile and gateway variables from the login shell without overriding explicit ones', async () => {
+  const { shellPath, home } = await fixture();
+  await writeFile(shellPath + '.env', `MANDALA_ENV_CLAUDE_CONFIG_DIR=${join(home, '.other-claude')}\nMANDALA_ENV_ANTHROPIC_BASE_URL=https://gateway.example\nMANDALA_ENV_UNLISTED=1\n`);
+  const claudeOverride = { CLAUDE_CODE_EXECUTABLE: '/pinned/claude', ANTHROPIC_BASE_URL: 'https://configured.example' };
+  expect(await refreshDesktopRuntimePath('claude', claudeOverride)).toEqual({ ...claudeOverride, CLAUDE_CONFIG_DIR: join(home, '.other-claude') });
+  expect(await refreshDesktopRuntimePath('gemini', { PATH: '/explicit' })).toEqual({ PATH: '/explicit' });
 });
 
 mac('rechecks OpenCode on the same daemon and uses its normal installer directory even when shell probing fails', async () => {
