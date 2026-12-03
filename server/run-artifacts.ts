@@ -8,9 +8,9 @@ import type { createAssetFiles } from './asset-files';
 import type { Asset, AssetVersion } from '../shared/assets';
 import { DomainError, type Principal, type VersionRef } from '../shared/workspace-contracts';
 
-type Options = {store:Store;files:ReturnType<typeof createAssetFiles>;assets:ReturnType<typeof createAssets>;principal:Principal;outputRoot:string;sourceVersions:VersionRef[];downloadableInputs?:VersionRef[];assertActive:()=>void|Promise<void>;maintenanceUpdate?:(args:Record<string,unknown>)=>ReturnType<FileMaintenance['updateGate']>};
+type Options = {store:Store;files:ReturnType<typeof createAssetFiles>;assets:ReturnType<typeof createAssets>;principal:Principal;outputRoot:string;sourceVersions:VersionRef[];downloadableInputs?:VersionRef[];readAuthorized?:boolean;assertActive:()=>void|Promise<void>;maintenanceUpdate?:(args:Record<string,unknown>)=>ReturnType<FileMaintenance['updateGate']>};
 const invalid=():never=>{throw new DomainError('invalid_artifact_tool',422,'Invalid artifact tool arguments');};
-export function createRunArtifacts({store,files,assets,principal:bound,outputRoot,sourceVersions,downloadableInputs=[],assertActive,maintenanceUpdate}:Options){
+export function createRunArtifacts({store,files,assets,principal:bound,outputRoot,sourceVersions,downloadableInputs=[],readAuthorized=false,assertActive,maintenanceUpdate}:Options){
  const principal={...bound},sources=sourceVersions.map(ref=>({...ref}));
  const publicationSources=new Map(sources.map(ref=>[ref.versionId,ref]));
  if(!principal.agentId||!principal.runId)throw new Error('Actual Agent Run required');
@@ -81,12 +81,15 @@ export function createRunArtifacts({store,files,assets,principal:bound,outputRoo
    if(Object.keys(args).some(k=>!['assetId','versionId','fileId','byteOffset'].includes(k))||typeof args.assetId!=='string'||typeof args.versionId!=='string'||typeof args.fileId!=='string')invalid();
    const ref={assetId:args.assetId as string,versionId:args.versionId as string};
    const version=assets.getAuthorizedVersion(principal,ref);
-   if(!sources.some(source=>source.assetId===ref.assetId&&source.versionId===ref.versionId)&&version.provenance.runId!==principal.runId)throw new DomainError('forbidden',403,'Read is limited to this Run input and output versions');
+   const pinned=sources.some(source=>source.assetId===ref.assetId&&source.versionId===ref.versionId)||version.provenance.runId===principal.runId;
+   // Mandala's primary chat may read any file its access check allows; what it reads becomes provenance for what it publishes.
+   if(!pinned&&!readAuthorized)throw new DomainError('forbidden',403,'Read is limited to this Run input and output versions');
+   if(!pinned)publicationSources.set(ref.versionId,{...ref});
    const file=assets.readAssetFile(principal,{assetId:args.assetId as string,versionId:args.versionId as string},args.fileId as string);
    if(args.byteOffset!==undefined){
     const offset=args.byteOffset;
     if(typeof offset!=='number'||!Number.isSafeInteger(offset)||offset<0||offset>=file.size)throw new DomainError('invalid_file_offset',422,'Invalid input offset');
-    if(!downloadableInputs.some(input=>input.assetId===ref.assetId&&input.versionId===ref.versionId))throw new DomainError('inquiry_file_unavailable',403,'Downloads require a file selected for this inquiry');
+    if(!readAuthorized&&!downloadableInputs.some(input=>input.assetId===ref.assetId&&input.versionId===ref.versionId))throw new DomainError('inquiry_file_unavailable',403,'Downloads require a file selected for this inquiry');
     const handle=await open(file.blobPath,constants.O_RDONLY|constants.O_NOFOLLOW|constants.O_NONBLOCK);
     try{
      const buffer=Buffer.alloc(Math.min(file.size-offset,512*1024));

@@ -319,6 +319,8 @@ export function createSessionManager(
     const scope=store.database.prepare('SELECT project_id FROM file_execution_scopes WHERE invocation_id=? AND user_id=? AND agent_id=?').get(p.runId,p.userId,p.agentId);
     return scope?.project_id as string | undefined;
   },(p,asset,version):boolean=>{
+    // Mandala oversees every Agent's work, so it reads files they created; sharing the user set still wins (assets.ts).
+    if(p.agentId&&store.database.prepare("SELECT 1 FROM conversations WHERE json_extract(data,'$.purpose')='mandala-main' AND json_extract(data,'$.agentId')=? LIMIT 1").get(p.agentId))return true;
     if(p.agentId&&asset.owner.agentId&&mandalaHandedOver(p.agentId,asset.owner.agentId,{assetId:asset.id,versionId:version.id}))return true;
     if(!p.agentId||!asset.owner.agentId||!version.provenance.runId)return false;
     const row=store.database.prepare(`
@@ -1307,7 +1309,7 @@ export function createSessionManager(
         const boundRunId = invocationId, boundAgentId=agent.id, boundProjectId=project.id;
         if(!task)store.database.prepare('INSERT INTO file_execution_scopes VALUES (?,?,?,?,?)').run(invocationId,root.userId,boundAgentId,boundProjectId||null,id);
         const token=current.toolToken!;
-        current.artifacts = createRunArtifacts({store,files,assets,principal:{...root,agentId:boundAgentId,runId:boundRunId},outputRoot,sourceVersions:[...(current.sourceVersions??[]),...receiptSources,...(requestFiles?.refs??[])],downloadableInputs:[...fileRequests.flatMap(item=>item.refs),...handedFiles],maintenanceUpdate:args=>fileMaintenance.updateGate({...root,agentId:boundAgentId,runId:boundRunId},boundProjectId||null,args),async assertActive() {
+        current.artifacts = createRunArtifacts({store,files,assets,principal:{...root,agentId:boundAgentId,runId:boundRunId},outputRoot,sourceVersions:[...(current.sourceVersions??[]),...receiptSources,...(requestFiles?.refs??[])],downloadableInputs:[...fileRequests.flatMap(item=>item.refs),...handedFiles],readAuthorized:Boolean(primaryAgent),maintenanceUpdate:args=>fileMaintenance.updateGate({...root,agentId:boundAgentId,runId:boundRunId},boundProjectId||null,args),async assertActive() {
           const config=await loadConfig();
           if (live.get(id) !== current || current.runId!==boundRunId || !current.invocation || current.stopRequested || current.controller.signal.aborted || tools.get(token)?.invocationId!==boundRunId || chat(id).agentId!==boundAgentId || chat(id).projectId!==before.projectId || !config.agents.some(a=>a.id===boundAgentId) || boundProjectId&&!isSystemAgent(config,boundAgentId)&&!config.projects.find(p=>p.id===boundProjectId)?.agentIds.includes(boundAgentId) || task&&(current.durableRun?.id !== boundRunId || !["running","approval"].includes(store.database.prepare("SELECT state FROM task_runs WHERE id=?").get(boundRunId)?.state as string))) throw new DomainError("forbidden",403,"File execution is not active");
           const boundary=mandalaContextBoundary(store,id);
