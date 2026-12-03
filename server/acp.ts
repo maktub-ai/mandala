@@ -194,7 +194,7 @@ export async function connectAcp(options: RuntimeOptions & {nativeModel?:ModelCh
  });
  };
  type SelectOption=Extract<SessionConfigOption,{type:'select'}>;
- const reasoningOption=()=>configuration.find((option):option is SelectOption=>options.runtimeCli==='dsh'&&option.id==='reasoning_effort'&&option.type==='select');
+ const reasoningOption=()=>configuration.find((option):option is SelectOption=>(options.runtimeCli==='dsh'||options.runtimeCli==='claude')&&option.id==='reasoning_effort'&&option.type==='select');
  const choiceValues=(option:SelectOption)=>option.options.flatMap(choice=>'options' in choice?choice.options:[choice]);
  const fromNativeEffort=(value:string)=>value==='off'?'none':value;
  const setModel=async(model?:string)=>{
@@ -216,13 +216,13 @@ export async function connectAcp(options: RuntimeOptions & {nativeModel?:ModelCh
  const ensureSession=async()=>{if(!sessionId){const result=await setup(attach(options.cwd,[]));sessionId=result.sessionId;subagents.bind(sessionId);configure(result);}};
  const prepareTurn=async(id:string,input:TurnOptions={})=>{
   if(closed||id!==sessionId||active)throw new Error('ACP session is unavailable or busy');
-  if(input.effort&&options.runtimeCli!=='dsh')throw new Error('ACP reasoning effort selection is not supported');
+  if(input.effort&&options.runtimeCli!=='dsh'&&options.runtimeCli!=='claude')throw new Error('ACP reasoning effort selection is not supported');
   if(input.images?.length&&!capabilities?.promptCapabilities?.image)throw new Error('ACP agent does not support images');
   await setModel(input.model);
   if(input.effort){
    const setting=reasoningOption();
    const value=setting&&choiceValues(setting).find(choice=>fromNativeEffort(choice.value)===input.effort)?.value;
-   if(!setting||!value)throw new Error('DSH reasoning effort is unavailable for the selected model');
+   if(!setting||!value)throw new Error(`${runtimeLabel(options.runtimeCli)} reasoning effort is unavailable for the selected model`);
    if(setting.currentValue!==value){
     await bounded(runtime.setConfigOption({handle:handle!,key:setting.id,value}));
     configure(await snapshot());
@@ -251,13 +251,18 @@ export async function connectAcp(options: RuntimeOptions & {nativeModel?:ModelCh
    const reasoning=reasoningOption();
    const supportedReasoningEfforts=reasoning&&choiceValues(reasoning).map(choice=>fromNativeEffort(choice.value)).filter((value):value is ReasoningEffort=>efforts.includes(value as ReasoningEffort));
    const currentEffort=reasoning ? fromNativeEffort(reasoning.currentValue) as ReasoningEffort : undefined;
-   return choiceValues(setting).map(option=>({
-    id:option.value,label:option.name,isDefault:option.value===setting.currentValue,
-    ...(option.value===setting.currentValue&&supportedReasoningEfforts?.length?{
-     supportedReasoningEfforts,
-     ...(currentEffort&&supportedReasoningEfforts.includes(currentEffort)?{defaultReasoningEffort:currentEffort}:{}),
-    }:{}),
-   }));
+   // Claude Code reports each model's levels with the model; other agents only for the active one.
+   const ownLevels=(option:{_meta?:{[key:string]:unknown}|null})=>{const levels=option._meta?.effortLevels;return Array.isArray(levels)?levels.filter((value):value is ReasoningEffort=>efforts.includes(value as ReasoningEffort)):undefined;};
+   return choiceValues(setting).map(option=>{
+    const current=option.value===setting.currentValue,levels=options.runtimeCli==='claude'?ownLevels(option):current?supportedReasoningEfforts:undefined;
+    return {
+     id:option.value,label:option.name,isDefault:current,
+     ...(levels?.length?{
+      supportedReasoningEfforts:levels,
+      ...(current&&currentEffort&&levels.includes(currentEffort)?{defaultReasoningEffort:currentEffort}:{}),
+     }:{}),
+    };
+   });
   },
   async startThread(input){
    if(closed||active)throw new Error('ACP session is unavailable or busy');

@@ -32,9 +32,10 @@ for await (const line of createInterface({ input: process.stdin })) {
       assert.equal(request.promptSuggestions, false);
     }
     const response = request.subtype === 'initialize'
-      ? { models: [{ value: 'default', displayName: 'Default' }, {value:'sonnet',displayName:'Sonnet'}],
+      ? { models: [{ value: 'default', displayName: 'Default' }, {value:'sonnet',displayName:'Sonnet',supportsEffort:true,supportedEffortLevels:['low','high']}],
           mcp_servers_applied: true, current_permission_mode: 'plan' }
       : request.subtype === 'set_model' ? { model: request.model }
+      : request.subtype === 'apply_flag_settings' ? (assert.deepEqual(request.settings, { effortLevel: 'high' }), {})
       : request.subtype === 'interrupt' ? {cancelled:[queued],still_queued:[]} : {};
     assert.notEqual(request.subtype, 'set_permission_mode', 'the native Plan mode must be kept');
     emit({type:'control_response',response:{subtype:'success',request_id:frame.request_id,response}});
@@ -91,7 +92,11 @@ it.skipIf(process.platform === 'win32')('uses native stdin, preserves Plan and s
     await first.client.initialize({ protocolVersion: PROTOCOL_VERSION });
     const { sessionId } = await first.client.newSession(options);
     expect((await first.client.setSessionConfigOption({ sessionId, configId: 'model', value: 'sonnet' }))
-      .configOptions).toMatchObject([{ id: 'model', currentValue: 'sonnet' }]);
+      .configOptions).toMatchObject([{ id: 'model', currentValue: 'sonnet' }, { id: 'reasoning_effort', currentValue: 'default',
+        options: [{ value: 'default' }, { value: 'low' }, { value: 'high' }] }]);
+    expect((await first.client.setSessionConfigOption({ sessionId, configId: 'reasoning_effort', value: 'high' }))
+      .configOptions).toMatchObject([{ id: 'model' }, { id: 'reasoning_effort', currentValue: 'high' }]);
+    await expect(first.client.setSessionConfigOption({ sessionId, configId: 'reasoning_effort', value: 'max' })).rejects.toThrow();
     expect(await first.client.prompt({ sessionId, prompt })).toMatchObject({ stopReason: 'end_turn' });
     first.child.stdin.end();
     await first.exit;

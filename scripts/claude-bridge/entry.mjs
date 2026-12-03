@@ -29,11 +29,19 @@ function nativeMcp(servers) {
   }));
 }
 
+const effortLevels = model => model?._meta?.effortLevels ?? [];
+// Effort follows the model: 'default' leaves it to Claude Code's own setting.
 function configOptions(session) {
-  return session.models.length ? [{
+  if (!session.models.length) return [];
+  const levels = effortLevels(session.models.find(model => model.value === session.model));
+  return [{
     id: 'model', name: 'Model', category: 'model', type: 'select',
     currentValue: session.model, options: session.models,
-  }] : [];
+  }, ...(levels.length ? [{
+    id: 'reasoning_effort', name: 'Effort', category: 'thought_level', type: 'select',
+    currentValue: levels.includes(session.effort) ? session.effort : 'default',
+    options: [{ value: 'default', name: 'Default' }, ...levels.map(level => ({ value: level, name: level }))],
+  }] : [])];
 }
 
 async function open(params, resume = false) {
@@ -49,7 +57,8 @@ async function open(params, resume = false) {
     const state = await session.initialize(nativeMcp(params.mcpServers));
     session.models = (Array.isArray(state.models) ? state.models : []).flatMap(model =>
       typeof model.value === 'string' && typeof model.displayName === 'string'
-        ? [{ name: model.displayName, value: model.value }] : []);
+        ? [{ name: model.displayName, value: model.value, ...(model.supportsEffort && Array.isArray(model.supportedEffortLevels)
+          ? { _meta: { effortLevels: model.supportedEffortLevels.filter(level => typeof level === 'string') } } : {}) }] : []);
     session.model = session.models[0]?.value;
     void session.exit.then(() => {
       if (current === session && !active && !closing) process.exit(1);
@@ -63,6 +72,7 @@ async function open(params, resume = false) {
 }
 
 async function setConfigOption({ sessionId, configId, value }) {
+  if (configId === 'reasoning_effort') return setEffort(sessionId, value);
   if (current?.id !== sessionId || active || configId !== 'model' || !current.models.some(model => model.value === value)) {
     throw requestError('Claude Code does not offer that model in this session.');
   }
@@ -70,6 +80,17 @@ async function setConfigOption({ sessionId, configId, value }) {
   const result = await session.control({ subtype: 'set_model', model: value === 'default' ? null : value });
   if (typeof result.model !== 'string' || !result.model) throw requestError('Claude Code did not confirm the selected model.');
   session.model = value;
+  return { configOptions: configOptions(session) };
+}
+
+async function setEffort(sessionId, value) {
+  const levels = effortLevels(current?.models.find(model => model.value === current.model));
+  if (current?.id !== sessionId || active || (value !== 'default' && !levels.includes(value))) {
+    throw requestError('Claude Code does not offer that effort for this model.');
+  }
+  const session = current;
+  await session.control({ subtype: 'apply_flag_settings', settings: { effortLevel: value === 'default' ? null : value } });
+  session.effort = value === 'default' ? undefined : value;
   return { configOptions: configOptions(session) };
 }
 

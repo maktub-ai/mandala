@@ -94,7 +94,8 @@ export const nativeGenerate: SystemGenerator = async (config, prompt, signal, us
     const nativeId = await client.startThread({ cwd, instructions, model: config.model, ephemeral: true, safeSystem: true });
     if (settled || signal.aborted) throw cancelled();
     stage = "turn";
-    const turnId=await client.startTurn(nativeId, prompt);
+    // An effort the user chose for system tasks wins over a task's built-in thinking default.
+    const turnId=await client.startTurn(nativeId, prompt, undefined, undefined, config.effort ? { effort: config.effort } : {});
     usage?.bind(nativeId,turnId);
     stage = "response";
     return await result;
@@ -181,7 +182,7 @@ export function createSystemTasks({ store, loadConfig, home, generate = nativeGe
           ["candidate", "active"].includes(entry.status))) return;
         if (closed || controller.signal.aborted) throw cancelled();
         const selected = config.system?.tasks?.[kind] ?? (config.system?.cli ? {...config.system, cli:config.system.cli} : { cli: chat.cli, model: chat.model ?? undefined });
-        const execution = { cli: selected.cli, ...(selected.model ? { model: selected.model } : {}), ...(config.runtimeDefaults ? { runtimeDefaults: config.runtimeDefaults } : {}) };
+        const execution = { cli: selected.cli, ...(selected.model ? { model: selected.model } : {}), ...(selected.effort ? { effort: selected.effort } : {}), ...(config.runtimeDefaults ? { runtimeDefaults: config.runtimeDefaults } : {}) };
         job.provenance = { cli: execution.cli, model: execution.model ?? null, sourceEventId: snapshot.endEventId };
         job.started = true;
         if (!enabledRuntimes(config).includes(execution.cli)) throw new SystemTaskFailure("runtime-disabled", "configuration");

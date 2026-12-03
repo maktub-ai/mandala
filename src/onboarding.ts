@@ -1,4 +1,5 @@
 import type { Cli, CliStatus, Config } from '../shared/types';
+import type { AgentEffort, ReasoningEffort } from '../shared/chat-input';
 import { enabledRuntimes, runtimeCatalog, runtimeIds } from '../shared/runtimes';
 import { api } from './api';
 
@@ -58,6 +59,8 @@ export type SetupChoices = {
   runtimes: Cli[]; mandala: Cli; system: Cli | null;
   /** Empty or absent keeps the tool's native default model. */
   mandalaModel?: string; systemModel?: string;
+  /** Absent keeps the tool's native default effort. */
+  mandalaEffort?: AgentEffort; systemEffort?: ReasoningEffort;
   memory: boolean; titles: boolean; language?: 'zh-CN' | 'en';
 };
 
@@ -75,9 +78,10 @@ export async function completeSetup(choices: SetupChoices): Promise<Saved> {
   let current = await api<Saved>('/config');
   const runtimes = [...new Set([...registeredRuntimes(current.config), ...choices.runtimes, choices.mandala, ...(choices.system ? [choices.system] : [])])];
   const previous = current.config.system ?? {}, memory = previous.memory ?? {};
-  const { cli: _cli, model: _model, ...rest } = previous;
+  const { cli: _cli, model: _model, effort: _effort, ...rest } = previous;
   const system = {
-    ...rest, ...(choices.system ? { cli: choices.system, ...(choices.systemModel ? { model: choices.systemModel } : previous.cli === choices.system && previous.model ? { model: previous.model } : {}) } : {}),
+    ...rest, ...(choices.system ? { cli: choices.system, ...(choices.systemModel ? { model: choices.systemModel } : previous.cli === choices.system && previous.model ? { model: previous.model } : {}),
+      ...(choices.systemEffort ? { effort: choices.systemEffort } : {}) } : {}),
     automaticTitles: choices.titles,
     memory: { ...memory, ...(choices.language ? { language: choices.language } : {}), request: { ...memory.request, generate: choices.memory, read: choices.memory } },
   };
@@ -85,8 +89,9 @@ export async function completeSetup(choices: SetupChoices): Promise<Saved> {
   current = await api<Saved>('/config');
   const mandala = current.config.agents.find(agent => agent.id === current.config.mandala?.agentId);
   const models = choices.mandalaModel ? { ...mandala?.models, [choices.mandala]: choices.mandalaModel } : mandala?.models;
-  if (current.config.mandala && mandala && (mandala.defaultCli !== choices.mandala || models !== mandala.models))
-    current = await api<Saved>('/mandala', 'PUT', { revision: current.revision, settings: { name: mandala.name, soul: current.config.mandala.soul, cli: choices.mandala, models, maxParallel: current.config.mandala.maxParallel } });
+  if (current.config.mandala && mandala && (mandala.defaultCli !== choices.mandala || models !== mandala.models || choices.mandalaEffort))
+    current = await api<Saved>('/mandala', 'PUT', { revision: current.revision, settings: { name: mandala.name, soul: current.config.mandala.soul, cli: choices.mandala, models,
+      ...(choices.mandalaEffort ? { defaultEffort: choices.mandalaEffort } : mandala.defaultEffort?.cli === choices.mandala ? { defaultEffort: mandala.defaultEffort } : {}), maxParallel: current.config.mandala.maxParallel } });
   return current;
 }
 

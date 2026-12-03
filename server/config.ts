@@ -5,6 +5,7 @@ import { withSkillEvidenceRead } from "./skill-evidence";
 import { openStore } from "./store";
 import { enabledRuntimes, runtimeIds, isCli, supportsSystemTasks } from "../shared/runtimes";
 import { validateEffort, type AgentEffort } from "../shared/chat-input";
+const validEffort = (value: unknown) => { try { validateEffort(value); return true; } catch { return false; } };
 import { normalizeCatalog } from "./catalog";
 import { resolveCodexPluginSkill } from "./codex-plugin-skills";
 import { linkedCapabilities } from "../shared/catalog";
@@ -138,6 +139,7 @@ export function validateConfig(value: unknown): asserts value is Config {
   if ([...c.projects, ...c.agents].some(item => (item.icon !== undefined && !projectIcons.includes(item.icon)) || (item.emoji !== undefined && !isIdentityEmoji(item.emoji)))) invalid();
   if (c.system !== undefined && (!c.system || typeof c.system !== "object" || Array.isArray(c.system) || (c.system.cli !== undefined && (!isCli(c.system.cli) || !supportsSystemTasks(c.system.cli))) ||
       (c.system.model !== undefined && (typeof c.system.model !== "string" || c.system.model.length > 200)) ||
+      (c.system.effort !== undefined && !validEffort(c.system.effort)) ||
       (c.system.automaticTaskProgress !== undefined && typeof c.system.automaticTaskProgress !== "boolean") ||
       (c.system.automaticTitles !== undefined && typeof c.system.automaticTitles !== "boolean") ||
       (c.system.skillLearning !== undefined && typeof c.system.skillLearning !== "boolean") ||
@@ -163,7 +165,8 @@ export function validateConfig(value: unknown): asserts value is Config {
         Object.keys(tasks).some((kind) => !["title", "memory", "taskProgress"].includes(kind))) invalid();
     for (const task of Object.values(tasks)) {
       if (!task || typeof task !== "object" || Array.isArray(task) ||
-          Object.keys(task).some((key) => !["cli", "model"].includes(key)) ||
+          Object.keys(task).some((key) => !["cli", "model", "effort"].includes(key)) ||
+          (task.effort !== undefined && !validEffort(task.effort)) ||
           !isCli(task.cli) || !supportsSystemTasks(task.cli) ||
           (task.model !== undefined && (typeof task.model !== "string" || task.model.length > 200))) invalid();
     }

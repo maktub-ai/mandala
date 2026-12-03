@@ -34,6 +34,7 @@ import NativeSkillsPanel from "./NativeSkillsPanel";
 import RuntimeConfiguration from "./RuntimeConfiguration";
 import RuntimeIcon from "./ui/RuntimeIcon";
 import RuntimeConnections from "./RuntimeConnections";
+import { EffortSelect } from './AgentEffortPicker';
 import ModelCatalogPicker from "./ModelCatalogPicker";
 import { enabledRuntimes, runtimeLabel, runtimeIds, supportsSystemTasks } from "../shared/runtimes";
 import { api } from "./api";
@@ -302,9 +303,11 @@ export default function SettingsPage({ navigation, mobileNav, onMobileNav, secti
           refreshKey={catalogRefresh} onRefresh={() => refreshCatalog(n => n + 1)} onNavigate={onRuntimeNavigate}/>)}
         {section === "system" && <div className="system-settings">
           <SettingsGroup title={localize("系统默认", "System defaults")} label={localize("系统默认", "System defaults")} description={!draft.system?.cli ? localize("尚未选择。会话相关任务沿用来源会话；无来源会话的生成需先选择执行端。", "Not selected. Chat tasks use their source runtime; generation without a source chat requires a runtime selection.") : undefined}>
-            <SettingRow label={t("系统任务执行端")}><Select icon="terminal" ariaLabel={t("系统任务执行端")} searchable={false} value={draft.system?.cli ?? ''} onChange={value => patchSystem({ cli: value as Cli, model: undefined })} options={[...(!draft.system?.cli ? [{ value: '', label: localize('选择执行端', 'Choose a CLI') }] : []), ...runtimes.map(value => ({ value, disabled: !supportsSystemTasks(value), label: runtimeLabel(value), icon: <RuntimeIcon cli={value}/> }))]}/></SettingRow>
+            <SettingRow label={t("系统任务执行端")}><Select icon="terminal" ariaLabel={t("系统任务执行端")} searchable={false} value={draft.system?.cli ?? ''} onChange={value => patchSystem({ cli: value as Cli, model: undefined, effort: undefined })} options={[...(!draft.system?.cli ? [{ value: '', label: localize('选择执行端', 'Choose a CLI') }] : []), ...runtimes.map(value => ({ value, disabled: !supportsSystemTasks(value), label: runtimeLabel(value), icon: <RuntimeIcon cli={value}/> }))]}/></SettingRow>
             <SettingRow label={t("系统任务模型")}><ModelCatalogPicker ariaLabel={t("系统任务模型")} catalog={draft.system?.cli ? catalogs[draft.system.cli] : {choices:[],loading:false,error:""}} value={draft.system?.model ?? ""}
-              disabled={!draft.system?.cli || !runtimes.includes(draft.system.cli)} onChange={value => patchSystem({ model: value || undefined })} onRefresh={() => refreshCatalog(n => n + 1)} /></SettingRow>
+              disabled={!draft.system?.cli || !runtimes.includes(draft.system.cli)} onChange={value => patchSystem({ model: value || undefined, effort: undefined })} onRefresh={() => refreshCatalog(n => n + 1)} /></SettingRow>
+            <SettingRow label={localize("系统任务思考强度", "System task reasoning effort")}><EffortSelect ariaLabel={localize("系统任务思考强度", "System task reasoning effort")} choices={draft.system?.cli ? catalogs[draft.system.cli].choices : []} loading={!!draft.system?.cli && catalogs[draft.system.cli].loading}
+              model={draft.system?.model} value={draft.system?.effort} disabled={!draft.system?.cli || !runtimes.includes(draft.system.cli)} onChange={effort => patchSystem({ effort })}/></SettingRow>
           </SettingsGroup>
           {(["title", "memory"] as const).map(kind => {
             const profile = draft.system?.tasks?.[kind];

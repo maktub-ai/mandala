@@ -27,7 +27,7 @@ export type SkillSource = { agentId?:string; projectId?:string; conversationId?:
 export type SkillDefinition = Skill & { id: string; versionRef?: import("./workspace-contracts").VersionRef; creatorAgentId?: string; humanMaintained?: boolean; externalSource?: string; source?: SkillSource; unavailable?: boolean };
 export type KnowledgeAccess = { mode: "owner" | "private" | "selected" | "all"; agentIds?: string[]; projectIds?: string[] };
 export type RuntimeConfig = Partial<Record<Cli, { args?: string[]; env?: Record<string, string>; approvalMode?: ApprovalMode; fullAccess?: boolean; gateway?: 'native' | 'unavailable' }>>;
-export type SystemTaskConfig = { cli: Cli; model?: string };
+export type SystemTaskConfig = { cli: Cli; model?: string; effort?: ReasoningEffort };
 export type SystemConfig = Partial<SystemTaskConfig> & {
   skillLearning?: boolean; automaticTitles?: boolean; memoryCapture?: boolean;
   /** Preserved for legacy configuration round-trips; no longer schedules evaluations. */

@@ -2,5 +2,5 @@
   "entry": "claude-agent-acp.mjs",
   "notices": "claude-agent-acp-notices.txt",
   "minimumNativeVersion": "2.1.326",
-  "sha256": "9e1b9ea3878828cab5a02f54851bd993446b52a45c23c9b772d75043d101a75f"
+  "sha256": "1cd7f26d8d39bdfdddd1ffc2c22da26012f58d1f44fff3af5a6d8e9fcff76e1b"
 }

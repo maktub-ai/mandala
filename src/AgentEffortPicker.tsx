@@ -45,3 +45,17 @@ export default function AgentEffortPicker({cli,model,value,onChange,disabled,pen
    : !pending&&!allowed.length?<p className="field-hint">{say('执行端未报告此模型的可选档位。','The runtime reports no effort options for this model.')}</p>:null}
  </div>;
 }
+
+/** Effort for a model picked from a catalog; '' keeps the runtime default. Unsupported levels are not offered. */
+export function EffortSelect({choices,model,value,onChange,ariaLabel,disabled,loading}: {
+ choices:ModelChoice[];model?:string;value?:ReasoningEffort;onChange:(value?:ReasoningEffort)=>void;ariaLabel:string;disabled?:boolean;loading?:boolean;
+}) {
+ const {text:say,t}=useLanguage();
+ const allowed=effortOptions(effortModel(choices,model));
+ return <div>
+  <Select ariaLabel={ariaLabel} searchable={false} value={value&&allowed.includes(value)?value:''} disabled={disabled||loading||!allowed.length}
+   options={[{value:'',label:say('跟随执行端默认','Use runtime default')},...allowed.map(effort=>({value:effort,label:t(effortLabels[effort])}))]}
+   onChange={next=>onChange(next?next as ReasoningEffort:undefined)}/>
+  {!loading&&!allowed.length&&<p className="field-hint">{say('执行端未报告此模型的可选档位。','The runtime reports no effort options for this model.')}</p>}
+ </div>;
+}

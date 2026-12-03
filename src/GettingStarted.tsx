@@ -14,6 +14,8 @@ import StatusLabel from './ui/StatusLabel';
 import Disclosure from './ui/Disclosure';
 import Select from './ui/Select';
 import ModelCatalogPicker, { type ModelCatalog } from './ModelCatalogPicker';
+import { EffortSelect } from './AgentEffortPicker';
+import { effortModel, type ReasoningEffort } from '../shared/chat-input';
 import './getting-started.css';
 
 type RuntimeInfo = { nodeVersion: string; nodeSupported: boolean; minimumNodeVersion: string };
@@ -60,6 +62,7 @@ export default function GettingStarted({ config, onOpenPath, onStart }: {
   const [mandalaCli, setMandalaCli] = useState<Cli | ''>(''), [systemCli, setSystemCli] = useState<Cli | ''>('');
   const roles = useRef(false);
   const [mandalaModel, setMandalaModel] = useState(''), [systemModel, setSystemModel] = useState('');
+  const [mandalaEffort, setMandalaEffort] = useState<ReasoningEffort>(), [systemEffort, setSystemEffort] = useState<ReasoningEffort>();
   const [memory, setMemory] = useState(config.system?.memory?.request?.generate !== false);
   const [titles, setTitles] = useState(config.system?.automaticTitles === true);
   const [busy, setBusy] = useState(false), [actionError, setActionError] = useState('');
@@ -109,17 +112,23 @@ export default function GettingStarted({ config, onOpenPath, onStart }: {
   // Background tasks follow Mandala when it can run them, otherwise the first capable connected tool.
   const effectiveSystem: Cli | null = systemCli || (mandalaCli && supportsSystemTasks(mandalaCli) ? mandalaCli : systemChoices[0] ?? null);
   // Models drive cost, so both roles pick one here; each catalog follows its tool.
-  const mandalaCatalog = useModelCatalog(step === 2 ? mandalaCli : '', mandala => '/models?' + new URLSearchParams({ cli: mandala, ...(config.mandala?.agentId ? { agentId: config.mandala.agentId } : {}) }));
-  const systemCatalog = useModelCatalog(step === 2 ? effectiveSystem ?? '' : '', cli => '/models?scope=system&cli=' + cli);
+  const mandalaCatalog = useModelCatalog(step !== 1 ? mandalaCli : '', mandala => '/models?' + new URLSearchParams({ cli: mandala, ...(config.mandala?.agentId ? { agentId: config.mandala.agentId } : {}) }));
+  const systemCatalog = useModelCatalog(step !== 1 ? effectiveSystem ?? '' : '', cli => '/models?scope=system&cli=' + cli);
   useEffect(() => setMandalaModel(''), [mandalaCli]);
   useEffect(() => setSystemModel(''), [effectiveSystem]);
+  useEffect(() => setMandalaEffort(undefined), [mandalaCli, mandalaModel]);
+  useEffect(() => setSystemEffort(undefined), [effectiveSystem, systemModel]);
+  // Mandala's effort is bound to a model; the native default model stands in when none is picked.
+  const mandalaEffortModel = effortModel(mandalaCatalog.catalog.choices, mandalaModel)?.id;
   const finish = async (choices: Partial<SetupChoices> = {}) => {
     const mandala = choices.mandala ?? mandalaCli;
     if (!mandala || busy) return;
     setBusy(true); setActionError('');
     const memoryLanguage = language === 'zh-CN' || language === 'en' ? language : undefined;
     try { await onStart({ runtimes: connected, mandala, system: effectiveSystem, memory, titles, language: memoryLanguage,
-      ...(mandalaModel && mandala === mandalaCli ? { mandalaModel } : {}), ...(systemModel && effectiveSystem ? { systemModel } : {}), ...choices }); }
+      ...(mandalaModel && mandala === mandalaCli ? { mandalaModel } : {}), ...(systemModel && effectiveSystem ? { systemModel } : {}),
+      ...(mandalaEffort && mandalaCli && mandala === mandalaCli && mandalaEffortModel ? { mandalaEffort: { cli: mandalaCli, model: mandalaEffortModel, effort: mandalaEffort } } : {}),
+      ...(systemEffort && effectiveSystem ? { systemEffort } : {}), ...choices }); }
     catch (reason) { setActionError((reason as Error).message); }
     finally { setBusy(false); }
   };
@@ -209,6 +218,7 @@ export default function GettingStarted({ config, onOpenPath, onStart }: {
         <Select ariaLabel={l('Mandala 使用的工具', 'Tool Mandala uses')} value={mandalaCli} onChange={value => { roles.current = true; setMandalaCli(value as Cli); }}
           options={connected.map(cli => ({ value: cli, label: runtimeLabel(cli) + (cli === recommendedFor(connected) ? l('（推荐）', ' (recommended)') : ''), icon: <RuntimeIcon cli={cli} size={18}/> }))}/>
         {mandalaCli && <ModelCatalogPicker ariaLabel={l('Mandala 使用的模型', 'Model Mandala uses')} catalog={mandalaCatalog.catalog} value={mandalaModel} onChange={setMandalaModel} onRefresh={mandalaCatalog.refresh}/>}
+        {mandalaCli && <EffortSelect ariaLabel={l('Mandala 的思考强度', 'Mandala reasoning effort')} choices={mandalaCatalog.catalog.choices} loading={mandalaCatalog.catalog.loading} model={mandalaModel} value={mandalaEffort} onChange={setMandalaEffort}/>}
       </div>
       <div className="getting-started-field">
         <strong>{l('后台系统任务', 'Background system tasks')}</strong>
@@ -219,7 +229,8 @@ export default function GettingStarted({ config, onOpenPath, onStart }: {
               ...systemChoices.filter(cli => cli !== mandalaCli || !supportsSystemTasks(mandalaCli)).map(cli => ({ value: cli, label: runtimeLabel(cli), icon: <RuntimeIcon cli={cli} size={18}/> }))]}/>
           : <p role="status">{l('接入的工具都不支持后台任务，记忆和自动标题会暂时不运行。', 'None of the connected tools can run background tasks, so memory and automatic titles will not run for now.')}</p>}
         {effectiveSystem && <ModelCatalogPicker ariaLabel={l('后台系统任务使用的模型', 'Model for background system tasks')} catalog={systemCatalog.catalog} value={systemModel} onChange={setSystemModel} onRefresh={systemCatalog.refresh}/>}
-        {systemChoices.length > 0 && <small>{l('只列支持后台任务的工具。后台任务跑得频繁，选个便宜些的模型能省不少用量。', 'Only tools that can run background tasks are listed. These run often, so a cheaper model saves quota.')}</small>}
+        {effectiveSystem && <EffortSelect ariaLabel={l('后台系统任务的思考强度', 'Reasoning effort for background system tasks')} choices={systemCatalog.catalog.choices} loading={systemCatalog.catalog.loading} model={systemModel} value={systemEffort} onChange={setSystemEffort}/>}
+        {systemChoices.length > 0 && <small>{l('只列支持后台任务的工具。后台任务跑得频繁，选个便宜些的模型、低一点的思考强度能省不少用量。', 'Only tools that can run background tasks are listed. These run often, so a cheaper model and lower effort save quota.')}</small>}
       </div>
       <p className="getting-started-note">{l('新建 Agent 时默认先用 Mandala 的工具，每个 Agent 都可以单独改。', 'New Agents start with Mandala’s tool; each Agent can change it.')}</p>
       <div className="getting-started-actions">
