@@ -256,7 +256,7 @@ export async function connectAcp(options: RuntimeOptions & {nativeModel?:ModelCh
    return choiceValues(setting).map(option=>{
     const current=option.value===setting.currentValue,levels=options.runtimeCli==='claude'?ownLevels(option):current?supportedReasoningEfforts:undefined;
     return {
-     id:option.value,label:option.name,isDefault:current,
+     id:option.value,label:option.name,isDefault:current,...(option.description?{description:option.description}:{}),
      ...(levels?.length?{
       supportedReasoningEfforts:levels,
       ...(current&&currentEffort&&levels.includes(currentEffort)?{defaultReasoningEffort:currentEffort}:{}),

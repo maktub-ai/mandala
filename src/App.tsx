@@ -64,6 +64,8 @@ import SelectionQuote, { QuoteButton, quoteDragType } from "./SelectionQuote";
 import ConversationFind from "./ConversationFind";
 import ComposerActions from "./ComposerActions";
 import ComposerSettings from "./ComposerSettings";
+import RunConfigPanel from "./RunConfigPanel";
+import { saveRunDefault } from "./run-defaults";
 import ConversationWorkspace, { type ConversationWorkspaceTab } from "./ConversationWorkspace";
 import ConversationSubagents from "./NativeSubagents";
 import TurnProcess, { turnErrorText, TurnFooter } from "./TurnProcess";
@@ -1022,6 +1024,24 @@ export default function App({ account, userInitial, draftIdentity = "fixture" }:
     devicePreferences.setItem("mana-chat-preferences", JSON.stringify({ projectId, agentId, cli,
       model: selected ? effectiveModel : model, effort: selected ? activeChat?.agentEffort ? "" : currentEffort : effort,...(onboardingDismissed?{onboardingCompleted:true}:{}) }));
   }, [configLoaded, chatActive, settingsPath, mandalaMain, selected, chat, projectId, agentId, cli, effectiveModel, currentEffort, model, effort,onboardingDismissed]);
+  // The run-config pill: Mandala's main chat edits Mandala's own defaults; other chats edit the chat.
+  const mandalaModel = mandalaAgent && cli ? mandalaAgent.models[cli] || models.find(item => item.isDefault)?.id : undefined;
+  const runModel = mandalaMain ? mandalaModel : effectiveModel;
+  const runChoice = models.find(item => item.id === runModel);
+  const runEfforts = effortOptions(runChoice);
+  const runEffort = mandalaMain ? (cli ? supportedAgentEffort(matchingAgentEffort(mandalaAgent?.defaultEffort, cli, runModel), runChoice) ?? runChoice?.defaultReasoningEffort : undefined) ?? '' : currentEffort;
+  const runEffortLabel = runEfforts.includes(runEffort as ReasoningEffort) ? t(effortLabels[runEffort as ReasoningEffort]) : '';
+  const agentDefaultModel = cli ? agent?.models[cli] || models.find(item => item.isDefault)?.id : undefined;
+  const runIsAgentDefault = !!cli && runModel === agentDefaultModel && (matchingAgentEffort(agent?.defaultEffort, cli, runModel)?.effort ?? runChoice?.defaultReasoningEffort ?? '') === (runEffort || '');
+  const saveRunDefaults = async (id: string, nextModel: string, nextEffort?: ReasoningEffort) => {
+    if (!cli || modeSaving) return;
+    setModeSaving(true);
+    try {
+      const saved = await saveRunDefault(id, cli, nextModel, nextEffort, nextModel || models.find(item => item.isDefault)?.id);
+      configRevision.current = saved.revision; setConfig(saved.config); setError('');
+    } catch (e) { setError((e as Error).message); }
+    finally { setModeSaving(false); }
+  };
   const pickModel = async (value: string, nextEffort?: ReasoningEffort) => {
     if (!selected) {
       setModel(value); setEffort(nextEffort ?? (cli && matchingAgentEffort(agent?.defaultEffort,cli,value) ? "" : models.find(item => item.id === value)?.defaultReasoningEffort ?? "")); return;
@@ -2064,16 +2084,7 @@ export default function App({ account, userInitial, draftIdentity = "fixture" }:
                   requestAnimationFrame(() => { input.focus(); input.setSelectionRange(caret, caret); });
                 }}><span aria-hidden="true">@</span><span className="composer-mention-label">{localize('指定智能体','Assign')}</span></Button>}
               {mandalaMain&&<span className="composer-route-hint" aria-hidden="true">{selectedReferences.some(item=>item.kind==='agent') ? localize(`交给 ${selectedReferences.filter(item=>item.kind==='agent').map(item=>item.name).join('、')}`,`To ${selectedReferences.filter(item=>item.kind==='agent').map(item=>item.name).join(', ')}`) : localize('Mandala 会决定交给谁','Mandala decides who takes it')}</span>}
-              {!mandalaMain&&<ComposerSettings summary={[modelChoice?.label ?? t('模型'), allowedEfforts.includes(currentEffort as ReasoningEffort) ? t(effortLabels[currentEffort as ReasoningEffort]) : ''].filter(Boolean).join(' · ')}
-                model={modelChoice ? modelShortLabel(modelChoice) : (selected ? effectiveModel : model) || t('模型')} provider={providerGroups(models) ? modelChoice?.provider : undefined}
-                effort={allowedEfforts.includes(currentEffort as ReasoningEffort) ? t(effortLabels[currentEffort as ReasoningEffort]) : undefined} disabled={busy || branchPending}>
-              <Select className="composer-model" ariaLabel={t("模型")} disabled={busy || modeSaving || branchPending} value={selected ? effectiveModel ?? "" : model}
-                onChange={value => void pickModel(value || inheritedModel || models.find(item => item.isDefault)?.id || "")}
-                options={selected ? [...(chat?.model && !models.some(item => item.id === chat.model) ? [{ value: chat.model, label: chat.model }] : []), ...models.map(item => ({ value: item.id, label: item.label, ...(providerGroups(models) && item.provider ? { group: item.provider } : {}) }))] : modelOptions(models, inheritedModel)} />
-              <Select className="composer-effort" icon="sparkles" ariaLabel={t("思考强度")} disabled={busy || modeSaving || branchPending || !allowedEfforts.length} searchable={false}
-                value={allowedEfforts.includes(currentEffort as ReasoningEffort) ? currentEffort : ""} placeholder={t("思考强度")}
-                onChange={value => selected ? void pickModel(effectiveModel!, value as ReasoningEffort) : setEffort(value as ReasoningEffort)}
-                options={allowedEfforts.map(value => ({ value, label: t(effortLabels[value]) }))} />
+              {!mandalaMain&&<ComposerSettings summary={t("审批模式")} label={t("审批模式")} icon="approval" disabled={busy || branchPending}>
               <Select className="composer-approval" icon="approval" ariaLabel={t("审批模式")} searchable={false}
                 disabled={busy || modeSaving || branchPending || approvalPreferenceLoading} value={selected ? chat?.approvalMode ?? "" : approvalOverride}
                 onChange={mode => void changeApprovalMode(mode)} options={[
@@ -2082,6 +2093,18 @@ export default function App({ account, userInitial, draftIdentity = "fixture" }:
                   { value: "strict", label: t("严格审批"), description: t("使用更严格的原生规则，暂停平台对话授权。") },
                   { value: "auto", label: t("自动批准"), description: t("自动批准工具操作，不扩大文件和网络访问范围。") },
                 ]} />
+              </ComposerSettings>}
+              {(mandalaMain ? !!mandalaAgent : true)&&<ComposerSettings summary={[runChoice?.label ?? t('模型'), runEffortLabel].filter(Boolean).join(' · ')}
+                model={runChoice ? modelShortLabel(runChoice) : runModel || t('模型')} provider={providerGroups(models) ? runChoice?.provider : undefined}
+                effort={runEffortLabel || undefined} disabled={mandalaMain ? branchPending : busy || branchPending}>
+                <RunConfigPanel runtime={cli ? runtimeName(cli) : ''} models={selected && !mandalaMain && chat?.model && !models.some(item => item.id === chat.model) ? [{ id: chat.model, label: chat.model }, ...models] : models}
+                  model={runModel} defaultModel={mandalaMain ? models.find(item => item.isDefault)?.id : inheritedModel || models.find(item => item.isDefault)?.id}
+                  defaultTag={!mandalaMain && inheritedModel ? localize('Agent 默认', 'Agent default') : localize('工具默认', 'Tool default')}
+                  effort={runEffort} efforts={runEfforts} loading={!models.length} disabled={modeSaving || branchPending || (!mandalaMain && busy)}
+                  scope={mandalaMain ? localize('改的是 Mandala 的设置', 'Changes Mandala’s settings') : selected ? localize('只用于这个对话', 'Only this chat') : localize('只用于这次新对话', 'Only this new chat')}
+                  action={mandalaMain ? undefined : agent && cli && !isSystemAgent(config, agent) && !runIsAgentDefault ? { label: localize('设为 Agent 默认', 'Make Agent default'), onClick: () => void saveRunDefaults(agent.id, runModel ?? '', runEfforts.includes(runEffort as ReasoningEffort) ? runEffort as ReasoningEffort : undefined) } : undefined}
+                  onModel={id => mandalaMain ? void saveRunDefaults(mandalaAgent!.id, id) : void pickModel(id)}
+                  onEffort={value => mandalaMain ? void saveRunDefaults(mandalaAgent!.id, runModel ?? '', value) : selected ? void pickModel(effectiveModel!, value) : setEffort(value)}/>
               </ComposerSettings>}
               <VoiceInput key={JSON.stringify([draftIdentity,selected,projectId,agentId])} disabled={!composerDraft.loaded||pending||stopping||branchPending||!!composerDraft.pending} onBusyChange={setVoiceBusy} onText={value=>{setText(current=>appendVoiceText(current,value));composerInput.current?.focus();}}/>
               <ComposerActions mainChat={mandalaMain} recovering={!!composerDraft.pending} busy={busy} waiting={false} stopping={stopping} stopDisabled={!chat || stopping || pending}

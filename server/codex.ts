@@ -298,7 +298,7 @@ export async function connectCodex(rpc: RpcClient, cwd?: string, fullAccess = tr
         models.push(
           ...result.data
             .filter((m: any) => !m.hidden)
-            .map((m: any) => ({ id: m.model, label: m.displayName,
+            .map((m: any) => ({ id: m.model, label: m.displayName, ...(typeof m.description === "string" && m.description ? { description: m.description } : {}),
               ...(config?.model || m.isDefault !== undefined ? { isDefault: config?.model ? m.model === config.model : m.isDefault } : {}),
               ...(m.defaultReasoningEffort ? { defaultReasoningEffort: (config?.model ? config.model === m.model : m.isDefault) ? config?.model_reasoning_effort ?? m.defaultReasoningEffort : m.defaultReasoningEffort } : {}),
               ...(m.supportedReasoningEfforts ? { supportedReasoningEfforts: m.supportedReasoningEfforts.map((item: any) => item.reasoningEffort) } : {}),

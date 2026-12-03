@@ -48,3 +48,34 @@
 /* Toolbar icon buttons share one ghost style with the pill and @ button. */
 .product-frame .composer-toolbar .attachment-button { border: 0; background: transparent; color: var(--muted); }
 .product-frame .composer-toolbar .attachment-button:hover:not(:disabled) { background: var(--raised); color: var(--text); }
+
+/* Run config: models as a direct list, effort as a segmented control. */
+.composer-settings.is-icon { margin-left: 0; flex: none; }
+
+.product-frame .composer-settings.is-icon .composer-settings-trigger { width: 32px; padding: 0; justify-content: center; color: var(--muted); }
+.composer-settings-popup:has(.run-config) { width: min(360px, calc(100vw - 24px)); padding: 8px; max-height: min(560px, 75dvh); }
+.run-config { display: flex; flex-direction: column; gap: 4px; min-width: 0; }
+.run-config-label { display: flex; justify-content: space-between; gap: 8px; padding: 4px 8px 2px; font-size: var(--type-meta); color: var(--muted); }
+.run-config-label span:last-child { color: var(--subtle); }
+.run-config-search { display: flex; align-items: center; gap: 6px; margin: 2px 4px 4px; padding: 0 8px; height: 32px; border: 1px solid var(--border); border-radius: var(--control-radius); color: var(--muted); }
+.run-config-search input { flex: 1; min-width: 0; border: 0; outline: 0; background: transparent; color: var(--text); font: inherit; font-size: var(--type-ui); }
+.run-config-search:focus-within { border-color: var(--accent); }
+.run-config-models { display: flex; flex-direction: column; gap: 1px; max-height: 280px; overflow-y: auto; overscroll-behavior: contain; }
+.run-config-group { position: sticky; top: 0; z-index: 1; padding: 6px 8px 2px; background: var(--surface); font-size: var(--type-meta); color: var(--subtle); }
+.run-config-model { display: grid; grid-template-columns: 14px minmax(0, 1fr) auto; align-items: center; gap: 8px; width: 100%; padding: 7px 8px; border: 0; border-radius: var(--control-radius); background: transparent; color: var(--text); font: inherit; font-size: var(--type-ui); text-align: left; cursor: pointer; }
+.run-config-model:hover:not(:disabled) { background: var(--raised); }
+.run-config-model[aria-checked="true"] { background: var(--accent-bg, var(--raised)); }
+.run-config-model:disabled { cursor: default; opacity: .6; }
+.run-config-dot { width: 12px; height: 12px; border-radius: 50%; border: 1.5px solid var(--border); box-sizing: border-box; }
+.run-config-model[aria-checked="true"] .run-config-dot { border: 4px solid var(--accent); }
+.run-config-name { min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.run-config-name small { display: block; overflow: hidden; text-overflow: ellipsis; font-size: var(--type-meta); color: var(--muted); }
+.run-config-tag { font-size: var(--type-meta); color: var(--muted); white-space: nowrap; }
+.run-config-efforts { display: flex; gap: 2px; margin: 2px 4px; padding: 2px; border-radius: var(--control-radius); background: var(--raised); }
+.run-config-efforts button { flex: 1; min-width: 0; height: 28px; padding: 0 4px; border: 0; border-radius: calc(var(--control-radius) - 2px); background: transparent; color: var(--muted); font: inherit; font-size: var(--type-meta); cursor: pointer; white-space: nowrap; }
+.run-config-efforts button[aria-checked="true"] { background: var(--surface); color: var(--text); font-weight: 500; box-shadow: 0 1px 2px rgb(0 0 0 / 8%); }
+.run-config-efforts button:disabled { cursor: default; }
+.run-config-empty { margin: 0; padding: 6px 8px; font-size: var(--type-meta); color: var(--muted); }
+.run-config-foot { display: flex; justify-content: space-between; align-items: center; gap: 8px; margin-top: 4px; padding: 8px 8px 2px; border-top: 1px solid var(--border-soft); font-size: var(--type-meta); color: var(--muted); }
+.run-config-action { border: 0; background: transparent; padding: 2px 0; color: var(--accent); font: inherit; cursor: pointer; white-space: nowrap; }
+.run-config-action:disabled { color: var(--subtle); cursor: default; }

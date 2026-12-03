@@ -9,7 +9,8 @@
 .mandala-welcome-message > .brand-mark { width: 26px; height: 26px; flex-shrink: 0; margin-top: 4px; color: var(--text); }
 .mandala-welcome-bubble { max-width: min(92%, 52ch); padding: 12px 16px; border-radius: var(--chat-bubble-radius, 16px); background: var(--chat-reply-background, var(--raised)); font-size: var(--type-body); line-height: 1.6; overflow-wrap: anywhere; }
 .mandala-welcome-bubble p { margin: 0; }
-.mandala-welcome-lead { all: unset; box-sizing: border-box; display: grid; gap: 4px; margin-left: 36px; max-width: min(calc(100% - 36px), 52ch); padding: 10px 14px; border: 1px solid var(--accent); border-radius: 10px; background: var(--accent-bg); color: var(--text); cursor: pointer; }
+.mandala-welcome-lead { all: unset; box-sizing: border-box; display: grid; grid-template-columns: minmax(0, 1fr); gap: 4px; margin-left: 36px; max-width: min(calc(100% - 36px), 52ch); padding: 10px 14px; border: 1px solid var(--accent); border-radius: 10px; background: var(--accent-bg); color: var(--text); cursor: pointer; }
+.product-frame .mandala-welcome-lead { display: grid; justify-content: stretch; align-items: start; text-align: left; }
 .mandala-welcome-lead strong { font-size: var(--type-ui); font-weight: 600; }
 .mandala-welcome-lead span { font-size: var(--type-meta); color: var(--muted); line-height: 1.5; }
 .mandala-welcome-lead:not(:disabled):hover { background: var(--raised); }

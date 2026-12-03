@@ -5,7 +5,9 @@ export async function chooseOption(page: Page, control: string | Locator, value:
   const trigger = typeof control === "string"
     ? page.getByRole("combobox", { name: control, exact: true })
       .or(page.getByRole("radiogroup", { name: control, exact: true })) : control;
-  const settings = page.getByRole('button', { name: /^(输入区设置|Composer settings)$/, exact: true });
+  // Approval has its own composer control; model and effort share the run-config panel.
+  const settings = page.getByRole('button', { name: /^(审批模式|Approval mode)$/.test(typeof control === 'string' ? control : '')
+    ? /^(审批模式|Approval mode)$/ : /^(模型和思考强度|Model and reasoning effort)$/, exact: true });
   if (!await trigger.isVisible() && await settings.isVisible()) await settings.click();
   await expect(trigger).toBeVisible();
   if (await trigger.getAttribute("role") === "radiogroup") {

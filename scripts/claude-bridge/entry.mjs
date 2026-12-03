@@ -57,7 +57,7 @@ async function open(params, resume = false) {
     const state = await session.initialize(nativeMcp(params.mcpServers));
     session.models = (Array.isArray(state.models) ? state.models : []).flatMap(model =>
       typeof model.value === 'string' && typeof model.displayName === 'string'
-        ? [{ name: model.displayName, value: model.value, ...(model.supportsEffort && Array.isArray(model.supportedEffortLevels)
+        ? [{ name: model.displayName, value: model.value, ...(typeof model.description === 'string' && model.description ? { description: model.description } : {}), ...(model.supportsEffort && Array.isArray(model.supportedEffortLevels)
           ? { _meta: { effortLevels: model.supportedEffortLevels.filter(level => typeof level === 'string') } } : {}) }] : []);
     session.model = session.models[0]?.value;
     void session.exit.then(() => {
