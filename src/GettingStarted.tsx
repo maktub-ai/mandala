@@ -1,7 +1,7 @@
 import RuntimeSetup, { RuntimeProbeSummary } from './RuntimeSetup';
 import RuntimeEvidenceBadge from './RuntimeEvidenceBadge';
 import { useEffect, useRef, useState } from 'react';
-import type { Cli, Config } from '../shared/types';
+import type { Cli, Config, ModelChoice } from '../shared/types';
 import { enabledRuntimes, runtimeIds, runtimeLabel, supportsSystemTasks } from '../shared/runtimes';
 import { api } from './api';
 import { useLanguage } from './i18n';
@@ -13,6 +13,7 @@ import RuntimeIcon from './ui/RuntimeIcon';
 import StatusLabel from './ui/StatusLabel';
 import Disclosure from './ui/Disclosure';
 import Select from './ui/Select';
+import ModelCatalogPicker, { type ModelCatalog } from './ModelCatalogPicker';
 import './getting-started.css';
 
 type RuntimeInfo = { nodeVersion: string; nodeSupported: boolean; minimumNodeVersion: string };
@@ -24,10 +25,26 @@ const preference = (cli: Cli) => cli === 'claude' ? 0 : cli === 'codex' ? 1 : su
 /**
  * First-use setup in three steps, each with a recommended answer:
  * 1. which AI coding tools on this computer to connect,
- * 2. which one Mandala uses and which one background system tasks use,
+ * 2. which tool and model Mandala uses, and which tool and model background system tasks use,
  * 3. whether memory and automatic titles run.
  * Everything is saved together on "Get started"; nothing runs until the user sends a message.
  */
+/** Reads one tool's model catalog; a new tool or a refresh starts a fresh read. */
+function useModelCatalog(cli: Cli | '', path: (cli: Cli) => string): { catalog: ModelCatalog; refresh: () => void } {
+  const [catalog, setCatalog] = useState<ModelCatalog>({ choices: [], loading: false, error: '' });
+  const [round, setRound] = useState(0);
+  useEffect(() => {
+    if (!cli) { setCatalog({ choices: [], loading: false, error: '' }); return; }
+    let active = true;
+    setCatalog({ choices: [], loading: true, error: '' });
+    void api<ModelChoice[]>(path(cli))
+      .then(choices => { if (active) setCatalog({ choices, loading: false, error: '' }); })
+      .catch(reason => { if (active) setCatalog({ choices: [], loading: false, error: (reason as Error).message }); });
+    return () => { active = false; };
+  }, [cli, round]);
+  return { catalog, refresh: () => setRound(value => value + 1) };
+}
+
 export default function GettingStarted({ config, onOpenPath, onStart }: {
   config: Config;
   onOpenPath: (path: string) => void;
@@ -42,6 +59,7 @@ export default function GettingStarted({ config, onOpenPath, onStart }: {
   const touched = useRef(false);
   const [mandalaCli, setMandalaCli] = useState<Cli | ''>(''), [systemCli, setSystemCli] = useState<Cli | ''>('');
   const roles = useRef(false);
+  const [mandalaModel, setMandalaModel] = useState(''), [systemModel, setSystemModel] = useState('');
   const [memory, setMemory] = useState(config.system?.memory?.request?.generate !== false);
   const [titles, setTitles] = useState(config.system?.automaticTitles === true);
   const [busy, setBusy] = useState(false), [actionError, setActionError] = useState('');
@@ -90,19 +108,25 @@ export default function GettingStarted({ config, onOpenPath, onStart }: {
   const rescan = () => { touched.current = false; setRound(value => value + 1); };
   // Background tasks follow Mandala when it can run them, otherwise the first capable connected tool.
   const effectiveSystem: Cli | null = systemCli || (mandalaCli && supportsSystemTasks(mandalaCli) ? mandalaCli : systemChoices[0] ?? null);
+  // Models drive cost, so both roles pick one here; each catalog follows its tool.
+  const mandalaCatalog = useModelCatalog(step === 2 ? mandalaCli : '', mandala => '/models?' + new URLSearchParams({ cli: mandala, ...(config.mandala?.agentId ? { agentId: config.mandala.agentId } : {}) }));
+  const systemCatalog = useModelCatalog(step === 2 ? effectiveSystem ?? '' : '', cli => '/models?scope=system&cli=' + cli);
+  useEffect(() => setMandalaModel(''), [mandalaCli]);
+  useEffect(() => setSystemModel(''), [effectiveSystem]);
   const finish = async (choices: Partial<SetupChoices> = {}) => {
     const mandala = choices.mandala ?? mandalaCli;
     if (!mandala || busy) return;
     setBusy(true); setActionError('');
     const memoryLanguage = language === 'zh-CN' || language === 'en' ? language : undefined;
-    try { await onStart({ runtimes: connected, mandala, system: effectiveSystem, memory, titles, language: memoryLanguage, ...choices }); }
+    try { await onStart({ runtimes: connected, mandala, system: effectiveSystem, memory, titles, language: memoryLanguage,
+      ...(mandalaModel && mandala === mandalaCli ? { mandalaModel } : {}), ...(systemModel && effectiveSystem ? { systemModel } : {}), ...choices }); }
     catch (reason) { setActionError((reason as Error).message); }
     finally { setBusy(false); }
   };
-  // With one connected tool both roles can only be that tool, so the second step is skipped.
-  const next = () => setStep(step === 1 ? (connected.length > 1 ? 2 : 3) : 3);
-  const back = () => setStep(step === 3 ? (connected.length > 1 ? 2 : 1) : 1);
-  const steps = connected.length > 1 || step === 2 ? 3 : 2, position = step === 1 ? 1 : step === 2 ? 2 : steps;
+  // Even with one connected tool the second step stays: the models are still the user's call.
+  const next = () => setStep(step === 1 ? 2 : 3);
+  const back = () => setStep(step === 3 ? 2 : 1);
+  const steps = 3, position = step;
   const toolName = (cli: Cli | '' | null) => cli ? runtimeLabel(cli) : '';
   const languages = [{ value: 'zh-CN', label: '中文' }, { value: 'en', label: 'English' }];
 
@@ -184,6 +208,7 @@ export default function GettingStarted({ config, onOpenPath, onStart }: {
         <p>{l('和你对话、拆分任务、派活、汇总结果。用你最常用、最强的那个。', 'Talks with you, breaks work down, hands it out and summarizes results. Use your most capable tool.')}</p>
         <Select ariaLabel={l('Mandala 使用的工具', 'Tool Mandala uses')} value={mandalaCli} onChange={value => { roles.current = true; setMandalaCli(value as Cli); }}
           options={connected.map(cli => ({ value: cli, label: runtimeLabel(cli) + (cli === recommendedFor(connected) ? l('（推荐）', ' (recommended)') : ''), icon: <RuntimeIcon cli={cli} size={18}/> }))}/>
+        {mandalaCli && <ModelCatalogPicker ariaLabel={l('Mandala 使用的模型', 'Model Mandala uses')} catalog={mandalaCatalog.catalog} value={mandalaModel} onChange={setMandalaModel} onRefresh={mandalaCatalog.refresh}/>}
       </div>
       <div className="getting-started-field">
         <strong>{l('后台系统任务', 'Background system tasks')}</strong>
@@ -193,7 +218,8 @@ export default function GettingStarted({ config, onOpenPath, onStart }: {
             options={[...(mandalaCli && supportsSystemTasks(mandalaCli) ? [{ value: '', label: l(`和 Mandala 相同（${toolName(mandalaCli)}）`, `Same as Mandala (${toolName(mandalaCli)})`), icon: <RuntimeIcon cli={mandalaCli} size={18}/> }] : []),
               ...systemChoices.filter(cli => cli !== mandalaCli || !supportsSystemTasks(mandalaCli)).map(cli => ({ value: cli, label: runtimeLabel(cli), icon: <RuntimeIcon cli={cli} size={18}/> }))]}/>
           : <p role="status">{l('接入的工具都不支持后台任务，记忆和自动标题会暂时不运行。', 'None of the connected tools can run background tasks, so memory and automatic titles will not run for now.')}</p>}
-        <small>{l('只列支持后台任务的工具。模型可以之后在 设置 › 系统 里单独选。', 'Only tools that can run background tasks are listed. Pick a model later in Settings › System.')}</small>
+        {effectiveSystem && <ModelCatalogPicker ariaLabel={l('后台系统任务使用的模型', 'Model for background system tasks')} catalog={systemCatalog.catalog} value={systemModel} onChange={setSystemModel} onRefresh={systemCatalog.refresh}/>}
+        {systemChoices.length > 0 && <small>{l('只列支持后台任务的工具。后台任务跑得频繁，选个便宜些的模型能省不少用量。', 'Only tools that can run background tasks are listed. These run often, so a cheaper model saves quota.')}</small>}
       </div>
       <p className="getting-started-note">{l('新建 Agent 时默认先用 Mandala 的工具，每个 Agent 都可以单独改。', 'New Agents start with Mandala’s tool; each Agent can change it.')}</p>
       <div className="getting-started-actions">

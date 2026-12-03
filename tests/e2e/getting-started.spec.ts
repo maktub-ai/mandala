@@ -32,7 +32,12 @@ test('first use finds ready CLIs, adopts the choice for Mandala and opens Mandal
   await expect(codex).toContainText('codex login');
   await codex.click({ force: true });
   await expect(codex).toHaveAttribute('aria-checked', 'false');
-  // One connected tool: the role step is skipped and memory/titles come next.
+  // One connected tool still gets the role step, because its models are the user's call.
+  await guide.getByRole('button', { name: '下一步', exact: true }).click();
+  await expect(guide.getByRole('heading', { name: '谁用哪个工具', exact: true })).toBeVisible();
+  await guide.getByRole('combobox', { name: 'Mandala 使用的模型', exact: true }).click();
+  await page.getByRole('listbox').locator('[role="option"][data-value="synthetic-model"]').click();
+  await expect(guide.getByRole('combobox', { name: '后台系统任务使用的模型', exact: true })).toBeVisible();
   await guide.getByRole('button', { name: '下一步', exact: true }).click();
   await expect(guide.getByRole('heading', { name: '记忆和后台任务', exact: true })).toBeVisible();
   await expect(guide).toContainText('用「Claude Code」运行');
@@ -45,7 +50,8 @@ test('first use finds ready CLIs, adopts the choice for Mandala and opens Mandal
   await expect(page.getByRole('textbox', { name: '消息', exact: true })).toBeVisible();
   const saved = (await (await request.get('/api/config')).json()).config;
   expect(saved.runtimes).toContain('claude');
-  expect(saved.agents.find((agent: any) => agent.id === saved.mandala.agentId).defaultCli).toBe('claude');
+  expect(saved.agents.find((agent: any) => agent.id === saved.mandala.agentId)).toMatchObject({ defaultCli: 'claude', models: { claude: 'synthetic-model' } });
+  expect(saved.system.model).toBeUndefined();
   expect(saved.system).toMatchObject({ cli: 'claude', automaticTitles: true, memory: { language: 'zh-CN', request: { generate: true, read: true } } });
   expect(posts).toEqual([]);
   await page.goto('/');
@@ -125,6 +131,8 @@ test('several ready tools: connect them, then choose Mandala\'s tool and the bac
  await system.click();
  await expect(page.getByRole('listbox').locator('[role="option"][data-value="cursor"]')).toHaveCount(0);
  await page.getByRole('listbox').locator('[role="option"][data-value="gemini"]').click();
+ await guide.getByRole('combobox',{name:'后台系统任务使用的模型',exact:true}).click();
+ await page.getByRole('listbox').locator('[role="option"][data-value="synthetic-model"]').click();
  await guide.getByRole('button',{name:'下一步',exact:true}).click();
  await expect(guide).toContainText('用「Gemini CLI」运行');
  await guide.getByRole('switch',{name:/^记忆/}).uncheck();
@@ -134,7 +142,7 @@ test('several ready tools: connect them, then choose Mandala\'s tool and the bac
  const saved=(await(await request.get('/api/config')).json()).config;
  expect(saved.runtimes).toEqual(expect.arrayContaining(['codex','omp','gemini']));
  expect(saved.runtimes).not.toContain('cursor');
- expect(saved.system).toMatchObject({cli:'gemini',automaticTitles:false,memory:{request:{generate:false,read:false}}});
+ expect(saved.system).toMatchObject({cli:'gemini',model:'synthetic-model',automaticTitles:false,memory:{request:{generate:false,read:false}}});
 });
 
 test('language can be switched on the first step and is used for memory',async({page,request})=>{

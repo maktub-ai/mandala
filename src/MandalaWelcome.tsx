@@ -36,7 +36,7 @@ export default function MandalaWelcome({name,teamEmpty,tools=[],disabled,hasDraf
     </div>
     {teamFirst&&<button type="button" className="mandala-welcome-lead" disabled={disabled||hasDraft} onClick={()=>onSend(buildTeam)}>
       <strong>{l('帮我组建团队','Build my team')}</strong>
-      <span>{l(`看你最近 90 天在 ${toolList} 里做过哪些项目：只读目录和次数，不读对话内容。按业务出一份草案，你确认后才创建。`,`Looks at which projects you worked on in ${toolList} over the last 90 days, reading only folders and session counts, never conversation content. Drafts a team by business area; nothing is created until you confirm.`)}</span>
+      <span>{l(`看你最近 90 天在 ${toolList} 里做过哪些项目：只读目录和次数，不读对话内容。按业务出一份草案，你确认后才创建。目前只能读取 Claude Code、Codex、OMP 的使用记录，其他工具的工作可以用「我先说说我的工作」口述。`,`Looks at which projects you worked on in ${toolList} over the last 90 days, reading only folders and session counts, never conversation content. Drafts a team by business area; nothing is created until you confirm. Only Claude Code, Codex and OMP history can be read for now; describe work in other tools with "Let me describe my work first".`)}</span>
     </button>}
     <div className="mandala-welcome-starters" role="group" aria-label={l('开始方式','Ways to start')}>
       {starters.map(item=><button key={item.label} type="button" className="mandala-welcome-starter" disabled={disabled||hasDraft}
