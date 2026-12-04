@@ -225,7 +225,7 @@ it('discovers only allowlisted inputs in the human main turn and adds only a bou
  const {manager,chat,home,store,entries,finish}=await setup();await manager.send(chat.id,'Plan my work using OMP');
  const before=await readConfig(home),events=store.listEvents(chat.id,0),args={runtimes:['omp'],includePaths:['/work'],excludePaths:['/work/old'],limit:10};
  expect(await manager.callBoundTool(entries[0].token,'mandala_discover_work',args,'discover')).toEqual(discoveryResult);
- expect(discover).toHaveBeenCalledExactlyOnceWith(before.config,args);
+ expect(discover).toHaveBeenCalledExactlyOnceWith(before.config,args,{});
  expect(await readConfig(home)).toEqual(before);const after=store.listEvents(chat.id,0);expect(after.slice(0,events.length)).toEqual(events);expect(after).toHaveLength(events.length+1);expect(after.at(-1)?.data).toMatchObject({operationResult:{command:'mandala_discover_work',kind:'discovery',state:'succeeded'}});
  await expect(manager.callBoundTool(entries[0].token,'mandala_discover_work',{codexHome:'/forged'},'forge')).rejects.toMatchObject({status:422});
  expect(discover).toHaveBeenCalledTimes(1);

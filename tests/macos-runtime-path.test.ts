@@ -118,7 +118,8 @@ mac('prefers the current login-shell Claude over an executable left on the daemo
   // Explicit overrides (even broken ones) are not implicitly switched.
   const override = { CLAUDE_CODE_EXECUTABLE: join(home, 'custom', 'claude') };
   expect(await refreshDesktopRuntimePath('claude', override)).toBe(override);
-  expect(await calls()).toBe(2);
+  // Refresh the shell credentials, not the pinned launcher.
+  expect(await calls()).toBe(3);
 });
 
 

@@ -319,10 +319,14 @@ export function createSessionManager(
     const scope=store.database.prepare('SELECT project_id FROM file_execution_scopes WHERE invocation_id=? AND user_id=? AND agent_id=?').get(p.runId,p.userId,p.agentId);
     return scope?.project_id as string | undefined;
   },(p,asset,version):boolean=>{
-    // Mandala oversees every Agent's work, so it reads files they created; sharing the user set still wins (assets.ts).
-    if(p.agentId&&store.database.prepare("SELECT 1 FROM conversations WHERE json_extract(data,'$.purpose')='mandala-main' AND json_extract(data,'$.agentId')=? LIMIT 1").get(p.agentId))return true;
     if(p.agentId&&asset.owner.agentId&&mandalaHandedOver(p.agentId,asset.owner.agentId,{assetId:asset.id,versionId:version.id}))return true;
     if(!p.agentId||!asset.owner.agentId||!version.provenance.runId)return false;
+    // Default coordinator access applies only to proven Agent outputs. Assigning an
+    // imported file to an Agent is not a publication or a grant; explicit access and
+    // all upstream versions are still checked by assets.ts.
+    if(store.database.prepare("SELECT 1 FROM conversations WHERE json_extract(data,'$.purpose')='mandala-main' AND json_extract(data,'$.agentId')=? LIMIT 1").get(p.agentId)&&store.database.prepare(
+      "SELECT 1 FROM artifact_links WHERE run_id=? AND version_id=? AND (EXISTS (SELECT 1 FROM file_execution_scopes WHERE invocation_id=? AND user_id=? AND agent_id=?) OR EXISTS (SELECT 1 FROM task_runs r JOIN task_executions e ON e.id=r.execution_id JOIN work_tasks t ON t.id=r.task_id WHERE r.id=? AND t.owner_user_id=? AND e.agent_id=?))"
+    ).get(version.provenance.runId,version.id,version.provenance.runId,p.userId,asset.owner.agentId,version.provenance.runId,p.userId,asset.owner.agentId))return true;
     const row=store.database.prepare(`
       SELECT receipt.task_id,receipt.destination_conversation_id AS destination
       FROM task_receipts receipt JOIN task_runs run ON run.id=receipt.source_run_id

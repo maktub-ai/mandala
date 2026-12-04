@@ -34,7 +34,7 @@ it('covers one synthetic first-turn operation and exact approval scope for each 
  for(const row of cases) {
    const fixture=(row as typeof row & {firstTurn?:{method:string;approval:boolean}}).firstTurn;
    expect(fixture,row.cli).toEqual({
-     method:row.cli==='claude'?'sdk/user':firstTurn[row.probe as keyof typeof firstTurn],
+     method:row.cli==='claude'?'native/user':firstTurn[row.probe as keyof typeof firstTurn],
      approval:['cursor','antigravity','dsh','hermes','openclaw'].includes(row.cli),
    });
  }

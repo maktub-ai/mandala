@@ -40,7 +40,18 @@ it('blocks a retired default route until the Agent explicitly selects native set
  }finally{await manager.close();store.close();await rm(home,{recursive:true,force:true});}
 });
 
-it.each(['claude','gemini','opencode','codebuddy'] as const)('system %s probes inherit global connection but exclude Agent environment and execution permissions',async cli=>{
+it('fails closed for restricted Claude catalog probes without launching the native CLI',async()=>{
+ const home=await mkdtemp(join(tmpdir(),'mana-system-claude-')),store=openStore(home);
+ const config:Config={version:2,runtimes:['claude'],projects:[],agents:[],runtimeDefaults:{claude:{gateway:'native',env:{AUTH_ROUTE:'${SYSTEM_ROUTE}'}}}};
+ const manager=createSessionManager(store,async()=>config,undefined,undefined,home);
+ try{
+  expect(await manager.getCliStatus(undefined,'claude',undefined,'system')).toMatchObject({status:'unavailable'});
+  await expect(manager.listModels(undefined,'claude',undefined,'system')).rejects.toMatchObject({code:'claude-restricted-unverified'});
+  expect(native.launches).toHaveLength(0);
+ }finally{await manager.close();store.close();await rm(home,{recursive:true,force:true});}
+});
+
+it.each(['gemini','opencode','codebuddy'] as const)('system %s probes inherit global connection but exclude Agent environment and execution permissions',async cli=>{
  const home=await mkdtemp(join(tmpdir(),'mana-system-catalog-')),store=openStore(home);
  const config:Config={version:2,runtimes:[cli],projects:[],agents:[{id:'a',name:'A',instructions:'PRIVATE',defaultCli:cli,models:{},mcp:[],skills:[],runtime:{[cli]:{env:{PRIVATE:'${MISSING_AGENT_SECRET}'}}}}],runtimeDefaults:{[cli]:{gateway:'native',env:{AUTH_ROUTE:'${SYSTEM_ROUTE}'},approvalMode:'auto',args:['--unsafe']}}};
  vi.stubEnv('SYSTEM_ROUTE','synthetic');const manager=createSessionManager(store,async()=>config,undefined,undefined,home);

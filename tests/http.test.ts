@@ -534,7 +534,7 @@ it("serves the system catalog without requiring a Project and validates CLI scop
   const response = await fetch(url + "/api/models?scope=system&cli=omp");
   expect(response.status).toBe(200);
   expect(await response.json()).toEqual([{ id: "synthetic-system", label: "Synthetic global model" }]);
-  expect(calls).toEqual([[undefined, "omp", undefined, "system"]]);
+  expect(calls).toEqual([[undefined, "omp", undefined, "system", undefined]]);
   expect((await fetch(url + "/api/models?scope=other&cli=omp")).status).toBe(400);
   expect((await fetch(url + "/api/models?scope=system&cli=unknown")).status).toBe(400);
   expect((await fetch(url + "/api/models?cli=codex")).status).toBe(200);
@@ -573,7 +573,7 @@ it('serves the selected-conversation reference catalog at the composer route',as
  const item={id:'skill:'+ 'a'.repeat(64),kind:'skill' as const,name:'Personal skill',source:'Agent · Personal',detail:'/synthetic/SKILL.md',status:'available'};
  const catalog=vi.spyOn(manager,'listComposerReferences').mockResolvedValue([item]);
  const response=await fetch(url+`/api/conversations/${conversation.id}/references`);
- expect(response.status).toBe(200);expect(await response.json()).toEqual({items:[item]});expect(catalog).toHaveBeenCalledWith(conversation.id);
+ expect(response.status).toBe(200);expect(await response.json()).toEqual({items:[item]});expect(catalog).toHaveBeenCalledWith(conversation.id,undefined,undefined);
 });
 
 it('previews effective default references and marks changed workspace defaults pending until the next launch',async()=>{

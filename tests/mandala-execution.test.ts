@@ -365,12 +365,12 @@ it('self work runs in an independent managed workspace while main remains respon
  await expect.poll(()=>entries.length).toBe(2);expect(entries[1].cwd).not.toBe(entries[0].cwd);expect(entries[1].cwd.startsWith(entries[0].cwd+'/')).toBe(false);
  expect(store.getConversation(run.routing!.executionConversationId)).toMatchObject({purpose:'mandala-background',projectId:'',agentId:chat.agentId});
 });
-it('aggregate limit counts owned work, keeps main responsive, and does not preempt when lowered',async()=>{
+it('limits Mandala background work without consuming a slot in the primary chat',async()=>{
  const {manager,home,chat,entries,finish,store}=await setup();const {updateMandalaSettings}=await import('../server/config');
  const cfg=await readConfig(home);await updateMandalaSettings(home,{name:'Mandala',soul:'',cli:'codex',maxParallel:1},cfg.revision);
  await manager.send(chat.id,'Coordinate');const token=entries[0].token;
  const goal=await manager.callBoundTool(token,'mandala_create',{goal:'Goal',criteria,projectId:null},'goal') as {id:string};
- for(let i=0;i<2;i++)await manager.callBoundTool(token,'mandala_delegate',{taskId:goal.id,targetAgentId:i?'worker':chat.agentId,projectId:null,request:'Work '+i,criteria},'child'+i);
+ for(let i=0;i<2;i++)await manager.callBoundTool(token,'mandala_delegate',{taskId:goal.id,targetAgentId:chat.agentId,projectId:null,request:'Work '+i,criteria},'child'+i);
  await expect.poll(()=>store.database.prepare("SELECT COUNT(*) n FROM task_runs WHERE state='running'").get()?.n).toBe(1);
  expect(entries).toHaveLength(2);finish(entries[1]);await expect.poll(()=>entries.length).toBe(3);
  expect(store.getConversation(chat.id)?.status).toBe('running');
@@ -1506,7 +1506,7 @@ describe('one access rule: Mandala reaches every chat from plain words, project 
   const first=entries[0];
   const asked=await manager.callBoundTool(first.token,'message_ask',{targetAgentId:'worker',targetProjectId:null,text:'雪球易创 Azure 日账单接进来了吗？',policy:'notify'},'first-ask') as import('../shared/agent-messages').AgentMessage;
   const created=asked.targetConversationId;
-  await expect.poll(()=>store.listEvents(created,0).some(e=>e.kind==='user'),{timeout:5000}).toBe(true);
+  await expect.poll(()=>entries.find(e=>e.native!==first.native&&e.input.includes('雪球易创 Azure 日账单接进来了吗？')),{timeout:5000}).toBeTruthy();
   finish(first);
   const worker=entries.find(e=>e.native!==first.native)!;finish(worker);
   store.appendEvent(created,'text',{text:'雪球易创的账单已接入一半'});

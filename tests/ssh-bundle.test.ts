@@ -19,7 +19,8 @@ it('builds relocatable service/CLI bundles and executes a bound mailbox command 
   expect(await readFile(join(bundle,'pi-permission-extension.mjs'),'utf8')).toContain('mandala-permission-gate');
   const assets=await sshBundleFiles();
   expect(createHash('sha256').update(assets.claude).digest('hex')).toBe(bridge.sha256);
-  expect(assets.notices.toString()).toContain('@anthropic-ai/claude-agent-sdk');
+  expect(assets.notices.toString()).toContain('@agentclientprotocol/sdk');
+  expect(assets.notices.toString()).not.toContain('@anthropic-ai/claude-agent-sdk');
   const loaded=await exec(process.execPath,['--input-type=module','-e',`const runner=await import(${JSON.stringify(pathToFileURL(join(bundle,'ssh-runner.mjs')).href)});console.log(typeof runner.runSshDaemon,typeof runner.attachSshDaemon);`],{cwd:root,timeout:5000});
   expect(loaded.stdout.trim()).toBe('function function');
   const help=await exec(process.execPath,[join(bundle,'mandala.mjs'),'--help']);expect(help.stdout).toContain('memory search');
@@ -50,8 +51,10 @@ createInterface({input:process.stdin}).on('line',line=>{
    markerInArgv:args.some(arg=>arg.includes(marker)||arg.startsWith('--mcp-config')),
    markerInInitialize:JSON.stringify(request.request).includes(marker),
    protectedDelivery:args.includes('--await-initialize'),
-   manualMode:args.includes('--permission-mode=default')&&!args.includes('--allow-dangerously-skip-permissions'),
+   hostPermissions:args[args.indexOf('--permission-prompts')+1]==='host'&&args.includes('--permission-prompt-tool')&&!args.some(arg=>arg.includes('dangerously-skip-permissions')),
   })+'\\n');
+ }else if(request.request?.subtype==='set_permission_mode'){
+  appendFileSync(process.env.MANDALA_TEST_CLAUDE_LEDGER,JSON.stringify({permissionMode:request.request.mode})+'\\n');
  }
  emit({type:'control_response',response:{request_id:request.request_id,subtype:'success',
   response:{models:[],commands:[],account:{},mcp_servers_applied:process.env.MANDALA_TEST_CLAUDE_ACK==='1'}}});
@@ -77,7 +80,7 @@ createInterface({input:process.stdin}).on('line',line=>{
    } finally { await client.close(); }
   }
   const records=(await readFile(ledger,'utf8')).trim().split('\n').map(line=>JSON.parse(line));
-  expect(records).toHaveLength(2);
-  expect(records).toEqual(Array(2).fill({markerInArgv:false,markerInInitialize:true,protectedDelivery:true,manualMode:true}));
+  const initialized={markerInArgv:false,markerInInitialize:true,protectedDelivery:true,hostPermissions:true};
+  expect(records).toEqual([initialized,{permissionMode:'default'},initialized]);
  } finally { vi.unstubAllEnvs(); }
 }
