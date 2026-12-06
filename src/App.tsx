@@ -1424,11 +1424,13 @@ export default function App({ account, userInitial, draftIdentity = "fixture" }:
     for(const {turn} of presentedTurns){
       const own=turn.key>lens.from&&turn.messages.some(m=>m.kind==='user'&&!m.source&&!m.agentMessage);
       const relevant=own||relatesTo(topics.turns.get(turn.key),lens.id)||(resultGroups.get(turn.key)??[]).some(item=>relatesTo(topics.results.get(item.id),lens.id));
-      if(relevant){related++;current=undefined;plan.set(turn.key,{hidden:false});continue;}
+      if(relevant){current=undefined;plan.set(turn.key,{hidden:false});continue;}
       if(!current){current={id:'f:'+turn.key,count:0};plan.set(turn.key,{hidden:true,fold:current});}else plan.set(turn.key,{hidden:true});
       current.count++;
       if(openFolds.has(current.id))plan.set(turn.key,{hidden:false,...(plan.get(turn.key)?.fold?{fold:current}:{})});
     }
+    // Count what the user will see about this chat: labelled replies and reports, not turns.
+    related=[...topics.slots.values()].filter(slot=>relatesTo(slot.anchors,lens.id)).length;
     return {plan,related};
   },[lens,presentedTurns,topics,resultGroups,openFolds]);
   const renderResultLabel=(item:{id:string})=>{const slot=topics.slots.get('r:'+item.id);return slot?.anchors.length?<TopicLabel anchors={slot.anchors} compact={slot.compact} context={topicContext}/>:null;};
