@@ -33,7 +33,7 @@ export function createTaskScheduler(store: Store, tasks: ReturnType<typeof creat
   const task=r.taskId?tasks.getTask(principal,r.taskId):null;
   const run=r.sourceRunId?tasks.getRun(principal,r.sourceRunId):null;
   const execution=run?.routing?.executionConversationId;
-  const previous=r.taskId?db.prepare('SELECT summary FROM task_receipts WHERE task_id=? AND id<>? AND created_at<=? ORDER BY created_at DESC LIMIT 1').get(r.taskId,r.id,r.createdAt):undefined;
+  const previous=r.taskId?db.prepare("SELECT summary FROM task_receipts WHERE task_id=? AND id<>? AND created_at<=? AND delivery_state='consumed' ORDER BY created_at DESC LIMIT 1").get(r.taskId,r.id,r.createdAt):undefined;
   return {receiptId:r.id,taskId:r.taskId,executionId:r.executionId,runId:r.sourceRunId,state:r.sourceRunId?tasks.getRunControl(principal,r.sourceRunId).state:null,
    userRequest:humanRequestBefore(store,conversationId,task?.createdAt),brief:task?.goal,agentClaim:r.summary,
    records:execution&&run?receiptRecords(runEvents(store,execution,{invocationId:run.id})):undefined,
