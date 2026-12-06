@@ -87,7 +87,7 @@ function FollowUpReceipt({message,config,onOpen,chat,state,summaryKey,original}:
  const canRetry=!changing&&message.state==='failed'&&message.submissionState==='not_submitted'&&message.retryAttemptId;
  const footer=canRetry?<div className="handoff-follow-action"><RetryInquiry id={message.id} attemptId={canRetry}/></div>
   :summaryKey!==undefined?<div className="handoff-follow-action"><button type="button" className="operation-text-button" onClick={()=>scrollToSummary(summaryKey)}>{t('看总结','See summary')}<Icon name="arrowDown" size={13}/></button></div>:undefined;
- return <CollaborationReceipt title={t('跟进已有对话','Follow-up in an existing chat')} footer={footer}>
+ return <CollaborationReceipt headless title={t('跟进已有对话','Follow-up in an existing chat')} footer={footer}>
   <CollaborationReceiptRow agent={owner} name={name} detail={owner?.name} chat={chat} onOpen={onOpen}
    linkLabel={t(`打开原对话「${name}」`,`Open original chat “${name}”`)}
    status={<StatusLabel filled icon={state.icon} tone={state.tone} shape={delivered?'check':state.shape}>{label}</StatusLabel>}/>
@@ -207,7 +207,7 @@ export default function AgentMessageCards({messages,config,onOpen,renderCopy,sum
      <div className="operation-row-side">
       <StatusLabel filled icon={state.icon} tone={state.tone} shape={state.shape}>{state.label}</StatusLabel>
       {notSubmitted&&m.retryAttemptId&&<RetryInquiry key={m.retryAttemptId} id={m.id} attemptId={m.retryAttemptId}/>}
-      {related&&!incoming&&<button type="button" className="operation-icon-link" aria-label={t('在协作中查看','Show in Collaboration')} title={t('在协作中查看','Show in Collaboration')} onClick={()=>dispatchEvent(new CustomEvent(collabFocusEvent,{detail:{conversationId:related}}))}><Icon name="panel" size={15}/></button>}
+      {related&&!incoming&&!mainChats&&<button type="button" className="operation-icon-link" aria-label={t('在协作中查看','Show in Collaboration')} title={t('在协作中查看','Show in Collaboration')} onClick={()=>dispatchEvent(new CustomEvent(collabFocusEvent,{detail:{conversationId:related}}))}><Icon name="panel" size={15}/></button>}
       {related&&<OperationLink path={'/?conversation='+encodeURIComponent(related)} onOpen={onOpen}>{t(incoming?'查看来源对话':'查看接收对话',incoming?'View source chat':'View receiving chat')}</OperationLink>}
      </div>
     </div>;

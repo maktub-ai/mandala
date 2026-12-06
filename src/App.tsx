@@ -6,6 +6,8 @@ import ExecutionResults,{ChatReviewRequests,useExecutionResults} from './Executi
 import PageErrorBoundary from './PageErrorBoundary';
 import MandalaPanels,{referenceDragType} from "./MandalaPanels";
 import {collabFocusEvent} from "./mandala-collab";
+import TopicLabel,{RoutedLine,type TopicContext} from "./TopicLabel";
+import {relatesTo,resultAnchors,routedTo,sequenceSlots,turnAnchors,orderAnchors,type TurnAnchor} from "./turn-anchors";
 import { useDesktopPetBridge } from "./MandalaPet";
 import MandalaCoordinationCards from './MandalaCoordinationCards';
 import CollaborationHandoffReceipt from './CollaborationHandoffReceipt';
@@ -233,6 +235,10 @@ export default function App({ account, userInitial, draftIdentity = "fixture" }:
   const [libraryView, setLibraryView] = useState(() => devicePreferences.getItem("mana-view") === "completed" ? "recent" : devicePreferences.getItem("mana-view") || "recent");
   const [librarySort, setLibrarySort] = useState(() => devicePreferences.getItem("mana-sort") || "activity");
   const [tasksOpen,setTasksOpen]=useState(initialRoute.current.tasks);
+  // Lens: the main chat scoped to one conversation. Never persisted; a new chat starts unscoped.
+  const [lens,setLens]=useState<{id:string;from:number;referenceId?:string}|null>(null);
+  const [openFolds,setOpenFolds]=useState<ReadonlySet<string>>(()=>new Set());
+  const [topicHover,setTopicHover]=useState<string|null>(null);
   const [taskDialog,setTaskDialog]=useState<string|null>(null);
   useEffect(()=>{if(!taskDialog)return;const close=()=>setTaskDialog(null);addEventListener("popstate",close);return()=>removeEventListener("popstate",close);},[taskDialog]);
   const [marketOpen, setMarketOpen] = useState(initialRoute.current.market);
@@ -1363,6 +1369,70 @@ export default function App({ account, userInitial, draftIdentity = "fixture" }:
   const verifiedFiles = useVerifiedConversationFiles(chatActive && auxiliaryReady ? selected : "", chatMessages);
   const publishedFiles=usePublishedConversationFiles(chatActive&&auxiliaryReady&&chat?.id===selected?selected:'',chat?.updatedAt??'');
   const operationTasks=useOperationTasks(auxiliaryReady?events:[],selected);
+  // Which conversation each turn and report is about, derived only from what the host recorded.
+  const topics=useMemo(()=>{
+    const turnsById=new Map<number,TurnAnchor[]>(),results=new Map<string,TurnAnchor[]>(),routes=new Map<number,TurnAnchor[]>();
+    if(!mandalaMain)return {turns:turnsById,results,routes,slots:sequenceSlots([])};
+    const slots:{id:string;anchors:TurnAnchor[];breaks?:boolean}[]=[];
+    const pushResults=(items:typeof executionResults.items)=>{for(const item of items){const anchors=resultAnchors(item,selected);results.set(item.id,anchors);slots.push({id:'r:'+item.id,anchors});}};
+    pushResults(resultGroups.get(null)??[]);
+    for(const {turn,run} of presentedTurns){
+      const receipts=executionResults.items.filter(item=>turn.messages.some(m=>m.source?.kind==='coordination'&&m.source.receiptIds.includes(item.id)));
+      pushResults(receipts);
+      const own=turnAnchors(turn,{self:selected,tasks:operationTasks.tasks,summarized:threads.sourcesOf(turn.key)});
+      const anchors=orderAnchors([...own,...receipts.flatMap(item=>resultAnchors(item,selected))],selected);
+      turnsById.set(turn.key,anchors);routes.set(turn.key,routedTo(own));
+      slots.push({id:'t:'+turn.key,anchors,breaks:run.answers.length>0});
+      pushResults(resultGroups.get(turn.key)??[]);
+    }
+    return {turns:turnsById,results,routes,slots:sequenceSlots(slots)};
+  },[mandalaMain,presentedTurns,executionResults.items,resultGroups,operationTasks.tasks,threads,selected]);
+  useEffect(()=>{setLens(null);setOpenFolds(new Set());setTopicHover(null);},[selected]);
+  const exitLens=useCallback(()=>{
+    setLens(current=>{
+      if(current?.referenceId){const id=current.referenceId;setSelectedReferences(items=>items.filter(item=>item.id!==id));}
+      return null;
+    });
+    setOpenFolds(new Set());
+  },[]);
+  const toggleLens=(id:string)=>{
+    if(lens?.id===id){exitLens();return;}
+    // The composer carries the conversation as an ordinary chat reference, removed again on exit.
+    const item=conversationReferences.get(id);
+    const present=selectedReferences.some(value=>value.kind==='chat'&&value.objectId===id);
+    const referenceId=item&&!present&&!quoteDisabled&&id!==selected?item.id:undefined;
+    if(lens?.referenceId)setSelectedReferences(items=>items.filter(value=>value.id!==lens.referenceId));
+    if(referenceId&&item)setSelectedReferences(items=>items.some(value=>value.id===item.id)?items:[...items,item]);
+    setOpenFolds(new Set());
+    setLens({id,from:turns.at(-1)?.key??0,referenceId});
+  };
+  useEffect(()=>{
+    if(!lens)return;
+    const onKey=(event:KeyboardEvent)=>{
+      const target=event.target as HTMLElement|null;
+      if(event.key!=='Escape'||event.defaultPrevented||target?.closest('input,textarea,[contenteditable="true"],[role="dialog"],[role="menu"]'))return;
+      exitLens();
+    };
+    addEventListener('keydown',onKey);return()=>removeEventListener('keydown',onKey);
+  },[lens,exitLens]);
+  const topicContext:TopicContext={chats:receiptChats,config,lens:lens?.id??null,onLens:toggleLens,onOpen:path=>openWorkspacePath(path),onHover:setTopicHover};
+  // Under a lens, unrelated turns in a row fold into one quiet row that expands in place.
+  const lensPlan=useMemo(()=>{
+    const plan=new Map<number,{hidden:boolean;fold?:{id:string;count:number}}>();
+    if(!lens)return {plan,related:0};
+    let related=0,current:{id:string;count:number}|undefined;
+    for(const {turn} of presentedTurns){
+      const own=turn.key>lens.from&&turn.messages.some(m=>m.kind==='user'&&!m.source&&!m.agentMessage);
+      const relevant=own||relatesTo(topics.turns.get(turn.key),lens.id)||(resultGroups.get(turn.key)??[]).some(item=>relatesTo(topics.results.get(item.id),lens.id));
+      if(relevant){related++;current=undefined;plan.set(turn.key,{hidden:false});continue;}
+      if(!current){current={id:'f:'+turn.key,count:0};plan.set(turn.key,{hidden:true,fold:current});}else plan.set(turn.key,{hidden:true});
+      current.count++;
+      if(openFolds.has(current.id))plan.set(turn.key,{hidden:false,...(plan.get(turn.key)?.fold?{fold:current}:{})});
+    }
+    return {plan,related};
+  },[lens,presentedTurns,topics,resultGroups,openFolds]);
+  const renderResultLabel=(item:{id:string})=>{const slot=topics.slots.get('r:'+item.id);return slot?.anchors.length?<TopicLabel anchors={slot.anchors} compact={slot.compact} context={topicContext}/>:null;};
+  const lensFacts=lens?{chat:receiptChats.get(lens.id),agent:config.agents.find(item=>item.id===receiptChats.get(lens.id)?.agentId)}:null;
   useLayoutEffect(() => {
     const viewport = bottom.current?.closest('.conversation');
     const anchor = historyAnchor.current;
@@ -1849,7 +1919,17 @@ export default function App({ account, userInitial, draftIdentity = "fixture" }:
                   ? localize('加载失败，点击重试', 'Could not load history. Retry') : localize('加载更早的记录', 'Load earlier messages')}
               </Button>
             </div>}
-            <ExecutionResults onRefresh={executionResults.retry} renderCopy={mandalaMain ? messageCopy : undefined} items={resultGroups.get(null)??[]} config={config} tasks={operationTasks.tasks} onOpen={openWorkspacePath}/>
+            {mandalaMain && lens && <div className="topic-lens" role="region" aria-label={localize('只看一段对话的相关消息','Showing one conversation')}>
+              <Icon name="filter" size={14}/><span>{localize('只看','Only')}</span>
+              {lensFacts?.agent && <IdentityAvatar identity={lensFacts.agent} kind="agent" size={16}/>}
+              <strong>{lensFacts?.chat?.title?.trim()||localize('未命名对话','Untitled chat')}</strong>
+              {lensFacts?.agent && <span>· {lensFacts.agent.name}</span>}
+              <span>· {localize(`${lensPlan.related} 条相关`,`${lensPlan.related} related`)}</span>
+              <span className="topic-lens-spacer"/>
+              <button type="button" className="topic-lens-locate" onClick={()=>dispatchEvent(new CustomEvent(collabFocusEvent,{detail:{conversationId:lens.id}}))}><Icon name="panel" size={14}/>{localize('在协作面板中定位','Show in Collaboration')}</button>
+              <button type="button" onClick={exitLens} aria-keyshortcuts="Escape" title={localize('退出（Esc）','Exit (Esc)')}><Icon name="close" size={14}/>{localize('退出','Exit')}</button>
+            </div>}
+            <ExecutionResults onRefresh={executionResults.retry} renderCopy={mandalaMain ? messageCopy : undefined} renderLabel={mandalaMain ? renderResultLabel : undefined} items={resultGroups.get(null)??[]} config={config} tasks={operationTasks.tasks} onOpen={openWorkspacePath}/>
             {presentedTurns.map(({ turn, run, turnHandoffs, replyText }) => {
               const inspect = () => { followLatest.current = false; setAwayFromLatest(true); };
               const checkpoint = [...turn.events].reverse().find(event => event.kind === "status" && (event.data as {status?: string}).status === "idle");
@@ -1871,11 +1951,17 @@ export default function App({ account, userInitial, draftIdentity = "fixture" }:
               const onlyChildOutput = !run.answers.length && !run.progress.length && !errors.length && run.subagents.some(child => child.agentId && child.text?.trim());
               const waitingForParent = onlyChildOutput && run.status === 'running' && turn === turns.at(-1) && activeChat?.status === 'running' && !stopping && !approvals.length;
               if (threads.hiddenTurn(turn) && !(resultGroups.get(turn.key)?.length)) return null;
+              const lensRow = lensPlan.plan.get(turn.key);
+              if (lensRow?.hidden) return lensRow.fold ? <button type="button" key={'fold:'+turn.key} className="topic-fold" aria-expanded={false}
+                onClick={()=>setOpenFolds(open=>new Set([...open,lensRow.fold!.id]))}>{localize(`${lensRow.fold.count} 条其他消息`,`${lensRow.fold.count} other messages`)}</button> : null;
+              const topicSlot = topics.slots.get('t:'+turn.key);
+              const topicLabel = mandalaMain && topicSlot?.anchors.length ? <TopicLabel anchors={topicSlot.anchors} compact={topicSlot.compact} context={topicContext}/> : null;
+              const routes = mandalaMain ? topics.routes.get(turn.key) ?? [] : [];
               const replySources = threads.sourcesOf(turn.key);
               const operationCards = <><AgentMessageCards {...mainReceiptContext} messages={turn.messages.filter(message=>message.agentMessage?.direction!=='reply')} summaryOf={threads.summaryOf} config={config} onOpen={openWorkspacePath}/>
                 {turnHandoffs.map(handoff=><CollaborationHandoffReceipt key={handoff.id} handoff={handoff} config={config} chats={receiptChats} onOpen={openWorkspacePath}/>)}
                 <MandalaCoordinationCards config={config} events={turn.events} allEvents={events} onOpen={openWorkspacePath}/><OperationResults taskState={operationTasks} events={turn.events} allEvents={events} onOpen={openWorkspacePath}/></>;
-              const renderUserMessage = (m:ChatMessage) => m.source?.kind==='coordination' ? <ExecutionResults onRefresh={executionResults.retry} renderCopy={mandalaMain ? messageCopy : undefined} key={m.key} items={executionResults.items.filter(item=>m.source?.kind==='coordination'&&m.source.receiptIds.includes(item.id))} config={config} tasks={operationTasks.tasks} onOpen={openWorkspacePath}/> : m.source && m.source.kind!=='telegram' ? <Disclosure key={m.key} className="handoff-input" title={<><Icon name="workflow" size={14}/>{localize('自动后台输入', 'Automatic background input')}</>}><div className="message-text">{m.text}</div></Disclosure> : m.task ? <Disclosure key={m.key} className="handoff-input" title={<> <Icon name="workflow" size={14} />{t(m.task.kind === "return" ? "帮手结果 · 结合原对话整合" : "接收的 Agent 任务")} </>}>
+              const renderUserMessage = (m:ChatMessage) => m.source?.kind==='coordination' ? <ExecutionResults onRefresh={executionResults.retry} renderCopy={mandalaMain ? messageCopy : undefined} renderLabel={mandalaMain ? renderResultLabel : undefined} key={m.key} items={executionResults.items.filter(item=>m.source?.kind==='coordination'&&m.source.receiptIds.includes(item.id))} config={config} tasks={operationTasks.tasks} onOpen={openWorkspacePath}/> : m.source && m.source.kind!=='telegram' ? <Disclosure key={m.key} className="handoff-input" title={<><Icon name="workflow" size={14}/>{localize('自动后台输入', 'Automatic background input')}</>}><div className="message-text">{m.text}</div></Disclosure> : m.task ? <Disclosure key={m.key} className="handoff-input" title={<> <Icon name="workflow" size={14} />{t(m.task.kind === "return" ? "帮手结果 · 结合原对话整合" : "接收的 Agent 任务")} </>}>
 
               <div className="message-text">{m.text}</div>
             </Disclosure> : <article key={m.key} className="message user" aria-label={localize('你的消息', 'Your message')} data-message-key={m.key}>
@@ -1901,6 +1987,7 @@ export default function App({ account, userInitial, draftIdentity = "fixture" }:
                 </span>)}</div>}
                 {m.attachments?.length ? <div className="message-attachments">{m.attachments.map(item => <AttachmentItem key={item.id} item={item} conversationId={selected} />)}</div> : null}
                 {recoverUnsentRequest(m)}
+                {mandalaMain && !m.source && !m.inTurnQuestionReply && routes.length > 0 && <RoutedLine anchors={routes} context={topicContext}/>}
               </div>
               {mandalaMain && <div className="message-name"><span className="message-actions">
                 {m.text.trim() && <QuoteButton kind="message" text={m.text} disabled={quoteDisabled} onQuote={addQuote} />}
@@ -1910,7 +1997,7 @@ export default function App({ account, userInitial, draftIdentity = "fixture" }:
                   onClick={() => setEditingMessage({ eventId: m.key, text: m.text })}><Icon name="edit" size={14} /></Button>}
               </span></div>}
             </article>;
-              return <section className="chat-turn" key={turn.key} tabIndex={-1} data-run-id={chatTurnRunId(turn)} data-turn-key={turn.key}>
+              return <section className="chat-turn" key={turn.key} tabIndex={-1} data-run-id={chatTurnRunId(turn)} data-turn-key={turn.key} data-topic-highlight={topicHover && relatesTo(topics.turns.get(turn.key),topicHover) ? true : undefined}>
             {turn.messages.filter(message=>message.kind==='user'&&!message.inTurnQuestionReply).map(renderUserMessage)}
             <AgentMessageCards {...mainReceiptContext} renderCopy={mandalaMain ? messageCopy : undefined} messages={turn.messages.filter(message=>message.agentMessage?.direction==='reply')} summaryOf={threads.summaryOf} config={config} onOpen={openWorkspacePath}/>
             {showReply || waiting ? <section className="agent-reply" aria-label={agent?.name ?? (runtimeName(cli))}>
@@ -1922,6 +2009,7 @@ export default function App({ account, userInitial, draftIdentity = "fixture" }:
               {waitingForParent ? <p className="native-subagent-waiting" role="status">{localize('正在等待主代理回复…','Waiting for the parent agent to reply…')}</p>
                 : waiting && <MandalaTyping startedAt={run.startedAt}/>}
               {onlyChildOutput && run.status === 'idle' && <p className="native-subagent-waiting">{localize('主代理尚未提供回复。','The parent agent did not provide a reply.')}</p>}
+              {topicLabel}
               {exchanges.filter(m => !mandalaMain || m.text.trim()).map(m => m.inTurnQuestionReply
                 ? <div key={m.key}>{renderUserMessage(m)}</div>
                 : <article className={"message text"+(mandalaMain?" chat-reply-bubble":"")} key={m.key} data-message-key={m.key}>
@@ -1937,8 +2025,8 @@ export default function App({ account, userInitial, draftIdentity = "fixture" }:
                 {messageCopy(answer.key, replyText)}
                 {!mandalaMain && <Button type="button" aria-label="Fork" title={t("从这轮回答继续新对话，不重新执行")} disabled={!canFork} onClick={() => void forkReply(checkpoint.id)}><Icon name="workflow" size={15} /></Button>}
               </> : undefined} />}
-            </section> : <>{replySources.map(message=><ReplySource {...mainReceiptContext} key={message.id} message={message} config={config} onOpen={openWorkspacePath} renderCopy={mandalaMain ? messageCopy : undefined}/>)}{operationCards}</>}
-            <ExecutionResults onRefresh={executionResults.retry} renderCopy={mandalaMain ? messageCopy : undefined} items={resultGroups.get(turn.key)??[]} config={config} tasks={operationTasks.tasks} onOpen={openWorkspacePath}/>
+            </section> : <>{topicLabel}{replySources.map(message=><ReplySource {...mainReceiptContext} key={message.id} message={message} config={config} onOpen={openWorkspacePath} renderCopy={mandalaMain ? messageCopy : undefined}/>)}{operationCards}</>}
+            <ExecutionResults onRefresh={executionResults.retry} renderCopy={mandalaMain ? messageCopy : undefined} renderLabel={mandalaMain ? renderResultLabel : undefined} items={resultGroups.get(turn.key)??[]} config={config} tasks={operationTasks.tasks} onOpen={openWorkspacePath}/>
             </section>; })}
             {approvals.filter(approval=>!showExecutionDetails || !presentedTurns.some(({turn})=> turn.messages.some(message=>message.kind!=='agent_message')&&turn.events.some(event=>event.kind==='approval'&&(event.data as Approval).id===approval.id))).map(renderApprovalRequest)}
             <ChatReviewRequests reviews={executionResults.reviews} onRefresh={executionResults.retry} onOpen={openWorkspacePath}/>

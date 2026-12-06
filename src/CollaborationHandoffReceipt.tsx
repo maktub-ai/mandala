@@ -67,9 +67,10 @@ export function CollaborationReceiptRow({agent, name, detail, status, chat, link
     : <div className="handoff-party">{content}</div>}</li>;
 }
 
-export function CollaborationReceipt({title, label=title, children, footer}:{title:string;label?:string;children:ReactNode;footer?:ReactNode}) {
-  return <section className="turn-changes handoff-receipt" aria-label={label} aria-live="polite">
-    <h3>{title}</h3><ul>{children}</ul>{footer}
+/** `headless` drops the visible heading when a conversation label above already says what this is. */
+export function CollaborationReceipt({title, label=title, children, footer, headless=false}:{title:string;label?:string;children:ReactNode;footer?:ReactNode;headless?:boolean}) {
+  return <section className="turn-changes handoff-receipt" aria-label={label} aria-live="polite" data-headless={headless||undefined}>
+    {!headless&&<h3>{title}</h3>}<ul>{children}</ul>{footer}
   </section>;
 }
 

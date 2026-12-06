@@ -1,0 +1,41 @@
+/* Conversation labels in the Mandala main chat (DESIGN.md §8 "Which conversation"). Meta-line weight: they never compete with speech. */
+.topic-label,.topic-route{display:flex;align-items:center;gap:4px;min-width:0;max-width:100%;font-size:var(--type-meta);color:var(--muted);line-height:20px}
+.topic-label{margin:0 0 2px 2px}
+.topic-route{justify-content:flex-end;margin:2px 2px 0 0}
+.topic-route>span{flex-shrink:0}
+.topic-chip{display:inline-flex;align-items:center;gap:5px;min-width:0;max-width:min(420px,100%);height:20px;padding:0 6px 0 2px;border:0;border-radius:var(--pill-radius);
+ background:transparent;color:inherit;font:inherit;cursor:pointer}
+.topic-chip:hover,.topic-chip[aria-pressed="true"]{background:var(--accent-bg);color:var(--text)}
+.topic-chip:focus-visible{outline:2px solid var(--focus);outline-offset:1px}
+.topic-chip[data-compact]{padding:0 2px}
+.topic-chip-agent{flex-shrink:0;font-weight:500;color:var(--text)}
+.topic-chip-agent::after{content:'·';margin-left:5px;color:var(--muted);font-weight:400}
+.topic-chip-title{overflow:hidden;text-overflow:ellipsis;white-space:nowrap}
+.topic-chip-more{padding:0 6px}
+.topic-more{gap:2px;padding:6px}
+.topic-more .topic-chip{max-width:100%;justify-content:flex-start;height:28px}
+.topic-card{display:flex;flex-direction:column;gap:8px;font-size:var(--type-ui)}
+.topic-card-head{display:flex;gap:8px;align-items:flex-start}
+.topic-card-head>div{display:flex;flex-direction:column;min-width:0}
+.topic-card-head strong{font-weight:500;overflow:hidden;text-overflow:ellipsis;white-space:nowrap}
+.topic-card-head small,.topic-card-relation{color:var(--muted);font-size:var(--type-meta);margin:0}
+.topic-card-actions{display:flex;flex-direction:column;gap:2px;margin:0 -6px -6px}
+.topic-card-actions button{display:flex;align-items:center;gap:8px;height:28px;padding:0 6px;border:0;border-radius:var(--control-radius);background:transparent;color:var(--text);font:inherit;cursor:pointer;text-align:left}
+.topic-card-actions button:hover{background:var(--subtle)}
+/* Lens: one conversation in view; everything else folds into quiet rows. */
+.topic-lens{position:sticky;top:0;z-index:3;display:flex;align-items:center;gap:8px;min-height:36px;margin:0 0 8px;padding:4px 6px 4px 10px;
+ border:1px solid var(--border-soft);border-radius:var(--panel-radius);background:var(--raised);font-size:var(--type-meta);color:var(--muted)}
+.topic-lens strong{min-width:0;overflow:hidden;text-overflow:ellipsis;white-space:nowrap;color:var(--text);font-weight:500}
+.topic-lens-spacer{flex:1}
+.topic-lens button{display:inline-flex;align-items:center;gap:4px;height:26px;padding:0 8px;border:0;border-radius:var(--control-radius);background:transparent;color:var(--text);font:inherit;cursor:pointer}
+.topic-lens button:hover{background:var(--subtle)}
+.topic-fold{display:flex;align-items:center;gap:8px;width:100%;margin:2px 0;padding:0;border:0;background:transparent;color:var(--muted);font:inherit;font-size:var(--type-meta);cursor:pointer}
+.topic-fold::before,.topic-fold::after{content:'';flex:1;border-top:1px dashed var(--border-soft)}
+.topic-fold:hover{color:var(--text)}
+.topic-fold:focus-visible{outline:2px solid var(--focus);outline-offset:2px;border-radius:var(--control-radius)}
+.chat-turn[data-topic-highlight="true"]{box-shadow:-3px 0 0 var(--accent-bg);border-radius:2px}
+@media (max-width:640px){
+ .topic-chip{max-width:calc(100vw - 96px)}
+ .topic-lens{flex-wrap:wrap}
+ .topic-lens-locate{display:none!important}
+}

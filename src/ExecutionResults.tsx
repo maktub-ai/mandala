@@ -68,13 +68,13 @@ export function ChatReviewRequests({reviews,onRefresh,onOpen}:{reviews:ChatTaskR
  })}</>;
 }
 
-type BubbleActions = { onRefresh:()=>void; renderCopy?: (key: string, text: string) => ReactNode };
+type BubbleActions = { onRefresh:()=>void; renderCopy?: (key: string, text: string) => ReactNode; renderLabel?: (item:ConversationResult) => ReactNode };
 
-export default function ExecutionResults({items,config,onOpen,tasks=[],renderCopy,onRefresh}:BubbleActions & {items:ConversationResult[];config:Config;onOpen:(path:string)=>void;tasks?:readonly Task[]}){
- return <>{items.map(item=><ExecutionResult onRefresh={onRefresh} renderCopy={renderCopy} key={item.id} item={item} config={config} onOpen={onOpen} tasks={tasks}/>)}</>;
+export default function ExecutionResults({items,config,onOpen,tasks=[],renderCopy,renderLabel,onRefresh}:BubbleActions & {items:ConversationResult[];config:Config;onOpen:(path:string)=>void;tasks?:readonly Task[]}){
+ return <>{items.map(item=><ExecutionResult onRefresh={onRefresh} renderCopy={renderCopy} renderLabel={renderLabel} key={item.id} item={item} config={config} onOpen={onOpen} tasks={tasks}/>)}</>;
 }
 
-function ExecutionResult({item,config,onOpen,tasks,renderCopy,onRefresh}:BubbleActions & {item:ConversationResult;config:Config;onOpen:(path:string)=>void;tasks:readonly Task[]}){
+function ExecutionResult({item,config,onOpen,tasks,renderCopy,renderLabel,onRefresh}:BubbleActions & {item:ConversationResult;config:Config;onOpen:(path:string)=>void;tasks:readonly Task[]}){
  const {text: localize, language}=useLanguage(),en=language !== 'zh-CN';
  const sender=config.agents.find(agent=>agent.id===item.agentId);
  const labels:Record<ConversationResult['state'],string>=en
@@ -87,7 +87,8 @@ function ExecutionResult({item,config,onOpen,tasks,renderCopy,onRefresh}:BubbleA
  const summary=item.summary.trim(),root=tasks.find(task=>task.id===item.taskId),rootPath='/tasks/'+encodeURIComponent(root?.id??item.taskId),rootTitle=root?.goal.split('\n')[0];
  const link=(href:string,label:string,icon:IconName)=><a href={href} onClick={event=>{if(event.button||event.metaKey||event.ctrlKey||event.shiftKey||event.altKey)return;event.preventDefault();onOpen(href);}}><Icon name={icon} size={14}/>{label}</a>;
  return <article className="execution-result agent-reply" aria-label={item.title+(localize(' · 执行结果', ' · Execution result'))}>
-  <div className="chat-reply-bubble"><a className="execution-result-task" href={rootPath} title={rootTitle} aria-label={localize('所属任务：','Task: ')+(rootTitle??item.title)} onClick={event=>{if(event.button||event.metaKey||event.ctrlKey||event.shiftKey||event.altKey)return;event.preventDefault();onOpen(rootPath);}}><Icon name="undo-2" size={13}/>{localize('任务','Task')}{rootTitle&&<> · <span>{rootTitle}</span></>}</a><header className="agent-reply-header"><div className="message-avatar">{sender?<IdentityAvatar identity={sender} kind="agent" size={24}/>:<Icon name="agent" size={18}/>}</div><span className="message-name execution-result-sender">{sender?.name??localize('智能体','Agent')}</span><span className="chat-reply-source">{localize('任务回报','Task reply')}</span></header>
+  {renderLabel?.(item)}
+  <div className="chat-reply-bubble">{!renderLabel&&<a className="execution-result-task" href={rootPath} title={rootTitle} aria-label={localize('所属任务：','Task: ')+(rootTitle??item.title)} onClick={event=>{if(event.button||event.metaKey||event.ctrlKey||event.shiftKey||event.altKey)return;event.preventDefault();onOpen(rootPath);}}><Icon name="undo-2" size={13}/>{localize('任务','Task')}{rootTitle&&<> · <span>{rootTitle}</span></>}</a>}<header className="agent-reply-header"><div className="message-avatar">{sender?<IdentityAvatar identity={sender} kind="agent" size={24}/>:<Icon name="agent" size={18}/>}</div><span className="message-name execution-result-sender">{sender?.name??localize('智能体','Agent')}</span><span className="chat-reply-source">{localize('任务回报','Task reply')}</span></header>
   <div className="execution-result-heading"><Icon name="message" size={14}/><strong title={item.title}>{item.title}</strong></div>
   {item.reportAccessBlocked&&<p className="field-hint">{localize('Mandala 缺少读取交付物或来源资料的权限。授权后会使用本次执行结果补报。','Mandala needs access to the deliverables or source material. Once access is granted, it will report on this execution.')}</p>}
   {summary&&<div className="execution-result-body"><MarkdownMessage text={summary}/></div>}
@@ -95,7 +96,7 @@ function ExecutionResult({item,config,onOpen,tasks,renderCopy,onRefresh}:BubbleA
   </div>
   <div className="execution-result-footer">
    <div className="execution-result-meta"><StatusLabel icon={icon} tone={item.state==='failed'?'danger':'neutral'}>{labels[item.state]}</StatusLabel>{item.awaitingReview&&<StatusLabel icon="approval" tone="warning">{localize('待验收', 'Awaiting review')}</StatusLabel>}{item.taskState==='completed'&&item.completion&&<StatusLabel icon="check" tone="success">{item.completion.sourceRunId!==item.runId?localize('任务已完成','Task completed'):item.completion.completedBy==='user'?localize('用户已验收','Accepted by user'):item.completion.completedBy==='checks'?localize('检查通过，任务完成','Checks passed; task completed'):item.completion.completedBy==='agent'?localize('智能体确认完成','Marked completed by Agent'):localize('已交付，任务完成','Delivered; task completed')}</StatusLabel>}{item.taskState==='cancelled'&&<StatusLabel icon="stop">{localize('任务已取消','Task cancelled')}</StatusLabel>}<time dateTime={item.createdAt} title={date.toLocaleString(language)}>{stamp}</time></div>
-   <div className="execution-result-actions">{item.awaitingReview&&<AcceptTask key={item.taskRevision} taskId={item.taskId} revision={item.taskRevision} runId={item.runId} onRefresh={onRefresh}/>} {item.conversationId&&link(executionResultHref(item.conversationId,item.runId),localize('查看执行详情', 'View execution details'),'arrowRight')}{item.artifactCount>0&&link('/tasks/'+encodeURIComponent(item.taskId),localize(`查看产物（${item.artifactCount}）`, `Deliverables (${item.artifactCount})`),'files')}</div>
+   <div className="execution-result-actions">{renderLabel&&link(rootPath,rootTitle?localize('任务 · ','Task · ')+(rootTitle.length>24?rootTitle.slice(0,23)+'…':rootTitle):localize('查看任务','View task'),'target')}{item.awaitingReview&&<AcceptTask key={item.taskRevision} taskId={item.taskId} revision={item.taskRevision} runId={item.runId} onRefresh={onRefresh}/>} {item.conversationId&&link(executionResultHref(item.conversationId,item.runId),localize('查看执行详情', 'View execution details'),'arrowRight')}{item.artifactCount>0&&link('/tasks/'+encodeURIComponent(item.taskId),localize(`查看产物（${item.artifactCount}）`, `Deliverables (${item.artifactCount})`),'files')}</div>
   </div>
  </article>;
 }
