@@ -33,6 +33,10 @@ export function projectOperationOutcome(command:string,args:Record<string,unknow
  if(command.startsWith('task_')||command.startsWith('mandala_')){
   if(typeof result.state==='string')facts[result.taskId?'runState':'taskState']=result.state;
   const id=result.taskId??result.id??args.taskId;
+  // The chat the work runs in lets the main chat label this turn with it.
+  const routing=result.routing&&typeof result.routing==='object'?result.routing as Record<string,unknown>:{};
+  const executionChat=result.executionConversationId??routing.executionConversationId??result.conversationId;
+  if(typeof executionChat==='string'&&executionChat)facts.conversationId=executionChat;
   return {kind:'task',name:text(result.goal??args.goal??args.request),facts,path:id?'/tasks/'+encodeURIComponent(String(id)):undefined};
  }
  const skill=result.skill as Record<string,unknown>|undefined,suggestion=result.suggestion as Record<string,unknown>|undefined;

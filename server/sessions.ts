@@ -3450,6 +3450,9 @@ export function createSessionManager(
             const scope:CollaborationScope={targetConversationId:c.id,targetAgentId:c.agentId,targetProjectId:c.projectId||null,originalChat:original};
             store.appendEvent(source.id,'metadata',{receiptContext:true,collaborationScopes:[scope],originalChatRead:runtime.humanEventId,invocationId:bound.invocationId});
           }
+          // The main chat labels a turn with the chats Mandala actually read; once per chat per invocation.
+          if(c.id!==source.id&&store.getConversation(source.id)?.purpose==='mandala-main'&&!store.database.prepare("SELECT 1 FROM events WHERE conversationId=? AND kind='metadata' AND json_extract(data,'$.conversationRead')=? AND json_extract(data,'$.invocationId')=? LIMIT 1").get(source.id,c.id,bound.invocationId))
+            store.appendEvent(source.id,'metadata',{conversationRead:c.id,invocationId:bound.invocationId});
           const events=c.id===source.id?messages.withOutgoingRoutes(c.id,history,mandalaContextBoundary(store,c.id)):history;
           // File evidence inside another Agent's chat is pinned when it can be; it never hides the chat from Mandala.
           if(events.length)try{recordInquiryRead(c.id,boundary);}catch(error){if(!(crossAgent&&error instanceof DomainError&&error.status===403))throw error;}
