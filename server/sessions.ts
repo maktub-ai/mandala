@@ -83,7 +83,7 @@ import type {
   EventKind,
 } from "../shared/types";
 import type { Store } from "./store";
-import type { ExecutionClient } from './execution-client';
+import { readOnlyContextResume, type ExecutionClient } from './execution-client';
 import { codexMailboxFailure, startCodex } from './codex';
 import { startOmp, prepareCapabilityRuntime, type OmpOptions } from "./omp";
 import { workspaceExecutionLocation } from '../shared/execution-machines';
@@ -2457,7 +2457,11 @@ export function createSessionManager(
       clients.add(client);
       try{if(!inspectOnly&&c.cli==='codex'&&(await client.inspectContext?.(c.nativeId!))?.settled)await client.resumeThread(c.nativeId!);}
       catch(error){await client.close();clients.delete(client);throw error;}
-      return {client,release:async()=>{await client.close();clients.delete(client);}};
+      const inspect = client.inspectContext?.bind(client);
+      const inspectionClient = inspectOnly && c.cli==='codex' && !context.executionLocation && inspect
+        ? {inspectContext:(nativeId:string)=>inspect(nativeId,readOnlyContextResume)}
+        : client;
+      return {client:inspectionClient,release:async()=>{await client.close();clients.delete(client);}};
     },
     async retire(id){
       const runtime=live.get(id);if(runtime){revokeBusinessCli(runtime);runtime.generation++;live.delete(id);runtime.controller.abort();await runtime.client?.close();}

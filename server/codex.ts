@@ -1,6 +1,6 @@
 import { codexMailboxErrors, isCodexMailboxErrorCode, type CodexMailboxErrorCode } from '../shared/codex-mailbox-errors';
 import type { TurnOptions } from "../shared/chat-input";
-import { matchesNativeForkInput, type ExecutionClient, type RuntimeOptions } from './execution-client';
+import { matchesNativeForkInput, readOnlyContextResume, type ExecutionClient, type RuntimeOptions } from './execution-client';
 import { spawn } from "./native-spawn";
 import { createHash } from "node:crypto";
 import { lstat, mkdtemp } from "node:fs/promises";
@@ -163,7 +163,7 @@ export async function connectCodex(rpc: RpcClient, cwd?: string, fullAccess = tr
   const terminalThread = (thread: any, threadId: string, status: string) => thread?.id === threadId &&
     thread.status?.type === status && Array.isArray(thread.turns) &&
     thread.turns.every((turn: any) => ['completed', 'failed', 'interrupted'].includes(turn.status));
-  const backgroundTerminals = async (threadId: string, cursor?:string) => {
+  const backgroundTerminals = async (threadId: string, cursor?:string, readOnlyResume = false) => {
     try { return await rpc.request('thread/backgroundTerminals/list', { threadId,...(cursor?{cursor}:{}) }); }
     catch (error) {
       // After a process restart this endpoint only knows loaded threads, even
@@ -171,7 +171,17 @@ export async function connectCodex(rpc: RpcClient, cwd?: string, fullAccess = tr
       if (cursor || !(error instanceof Error) || error.message !== `thread not found: ${threadId}`) throw error;
       const { thread } = await rpc.request('thread/read', { threadId, includeTurns: true });
       if (!terminalThread(thread, threadId, 'notLoaded')) throw error;
-      const { thread: resumed } = await rpc.request('thread/resume', { threadId });
+      let resumed;
+      try {
+        ({thread: resumed} = await rpc.request('thread/resume', {threadId}));
+      } catch (resumeError) {
+        // Generated mailbox profiles belong to the previous process. Only a
+        // dedicated inspection with no model turns can use this read-only resume.
+        if (!readOnlyResume || !(resumeError instanceof RpcResponseError) || resumeError.code !== -32600 ||
+            !/^failed to load configuration: Could not load saved permission profile `mandala-cli-[0-9a-f]{24}`/.test(resumeError.message))
+          throw resumeError;
+        ({thread: resumed} = await rpc.request('thread/resume', {threadId, permissions: ':read-only', approvalPolicy: 'never'}));
+      }
       if (!terminalThread(resumed, threadId, 'idle')) throw error;
       return await rpc.request('thread/backgroundTerminals/list', { threadId });
     }
@@ -219,8 +229,8 @@ export async function connectCodex(rpc: RpcClient, cwd?: string, fullAccess = tr
     return {busy,owned};
   };
   return {
-    async inspectContext(threadId){
-      const terminals=await backgroundTerminals(threadId);
+    async inspectContext(threadId, mode){
+      const terminals=await backgroundTerminals(threadId, undefined, mode === readOnlyContextResume);
       const {thread}=await rpc.request('thread/read',{threadId,includeTurns:true});
       return {settled:thread?.id===threadId&&['idle','notLoaded'].includes(thread.status?.type)&&Array.isArray(thread.turns)&&thread.turns.every((turn:any)=>['completed','failed','interrupted'].includes(turn.status))&&Array.isArray(terminals?.data)&&terminals.data.length===0&&!terminals.nextCursor,
         completedCompactions:(thread?.turns??[]).filter((turn:any)=>turn.status==='completed'&&turn.items?.some((item:any)=>item.type==='contextCompaction')).map((turn:any)=>turn.id)};

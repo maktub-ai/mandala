@@ -27,8 +27,11 @@ export type RuntimeOptions = {
   onApproval: (request: RpcMessage) => void;
   onExit: (reason: string) => void;
 };
+// A local-only capability. It cannot be passed through the SSH RPC transport.
+export const readOnlyContextResume = Symbol('readOnlyContextResume');
+
 export interface ExecutionClient {
-  inspectContext?(nativeId:string):Promise<{settled:boolean;completedCompactions?:string[]}>;
+  inspectContext?(nativeId:string,mode?:typeof readOnlyContextResume):Promise<{settled:boolean;completedCompactions?:string[]}>;
   compactThread?(nativeId:string):Promise<'started'|'completed'|'noop'|'unsupported'>;
   getStatus(explain?:boolean): Promise<CliStatus & {nativeAccountPresent?:boolean;nativeVersion?:string;capabilityIssue?:NonNullable<CliStatus['diagnostics']>['capabilityIssue']}>;
   requiresRuntimeReload?(runtimeMailboxPath?:string):Promise<boolean>;

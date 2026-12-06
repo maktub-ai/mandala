@@ -1,7 +1,8 @@
 import { expect, it, vi } from "vitest";
 import { spawn } from "node:child_process";
-import { createRpcClient, type RpcMessage } from "../server/rpc";
+import { createRpcClient, RpcResponseError, type RpcMessage } from "../server/rpc";
 import { connectCodex, startCodex } from "../server/codex";
+import { readOnlyContextResume } from "../server/execution-client";
 import { mkdtemp, readFile, rm, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join, resolve } from "node:path";
@@ -441,6 +442,38 @@ it.each(['reload','context'] as const)('recovers an unloaded persisted thread be
  else expect(await cli.inspectContext!('persisted')).toEqual({settled:true,completedCompactions:['done']});
  expect(calls.filter(call=>call.method==='thread/resume')).toEqual([{method:'thread/resume',params:{threadId:'persisted'}}]);
  expect(calls.some(call=>call.method==='turn/start'||call.method==='thread/start')).toBe(false);
+});
+
+it('can inspect a cold thread whose transient mailbox profile no longer exists', async () => {
+  let loaded = false;
+  const calls: RpcMessage[] = [];
+  const thread = () => ({id: 'persisted', status: {type: loaded ? 'idle' : 'notLoaded'}, turns: [{status: 'completed'}]});
+  const missingProfile = new RpcResponseError(
+    'failed to load configuration: Could not load saved permission profile `mandala-cli-0123456789abcdef01234567`',
+    -32600,
+  );
+  const rpc = {
+    async request(method: string, params?: {permissions?: string; approvalPolicy?: string}) {
+      calls.push({method, params});
+      if (method === 'initialize') return {};
+      if (method === 'thread/read') return {thread: thread()};
+      if (method === 'thread/backgroundTerminals/list') {
+        if (!loaded) throw new Error('thread not found: persisted');
+        return {data: [], nextCursor: null};
+      }
+      if (method === 'thread/resume') {
+        if (!params?.permissions) throw missingProfile;
+        expect(params).toMatchObject({permissions: ':read-only', approvalPolicy: 'never'});
+        loaded = true;
+        return {thread: thread()};
+      }
+      throw new Error('Unexpected RPC: ' + method);
+    }, notify() {}, reply() {}, close() {},
+  };
+  const cli = await connectCodex(rpc);
+  await expect(cli.inspectContext!('persisted')).rejects.toBe(missingProfile);
+  await expect(cli.inspectContext!('persisted', readOnlyContextResume)).resolves.toMatchObject({settled: true});
+  expect(calls.filter(call => call.method === 'thread/resume')).toHaveLength(3);
 });
 
 it.each(['background','active','unfinished','wrong-id','missing-turns','writer-conflict','resumed-active','timeout'] as const)('cold inspection preserves uncertain or occupied native work: %s',async mode=>{
