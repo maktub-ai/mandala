@@ -75,7 +75,7 @@ function MessageLink({ href = "", children,publishedFile,workspaceLinks=false }:
   const [opened, setOpened] = useState(false);
   const [loading, setLoading] = useState(false);
   const [error, setError] = useState("");
-  const [file, setFile] = useState<{ name: string; path: string; text: string }>();
+  const [file, setFile] = useState<{ name: string; path: string; text: string; binary?: boolean }>();
   const requestVersion = useRef(0);
   useEffect(() => () => { requestVersion.current++; }, []);
   const close = () => { requestVersion.current++; setOpened(false); };
@@ -97,7 +97,7 @@ function MessageLink({ href = "", children,publishedFile,workspaceLinks=false }:
       const conversationId = new URL(window.location.href).searchParams.get("conversation");
       try {
         if (!conversationId) throw new Error("File preview requires a chat");
-        const file = await api<{ name: string; path: string; text: string }>(`/conversations/${conversationId}/local-file`, "POST", { href });
+        const file = await api<{ name: string; path: string; text: string; binary?: boolean }>(`/conversations/${conversationId}/local-file`, "POST", { href });
         if (version === requestVersion.current) setFile(file);
       } catch (error) { if (version === requestVersion.current) setError(errorText((error as Error).message)); }
       finally { if (version === requestVersion.current) setLoading(false); }
@@ -113,7 +113,7 @@ function MessageLink({ href = "", children,publishedFile,workspaceLinks=false }:
       <div className="file-preview-content">
         {loading && <p role="status">{t("正在加载文件…")}</p>}
         {error && <p role="alert">{error}</p>}
-        {file && (/\.md$/i.test(file.name) ? <MarkdownMessage text={file.text} /> : /\.html?$/i.test(file.name)?<HtmlPreview key={href} name={file.name} url={'/api/conversations/'+encodeURIComponent(new URL(window.location.href).searchParams.get('conversation')??'')+'/local-file/preview?href='+encodeURIComponent(href)} source={<CodePreview text={file.text} language={codeLanguage(file.name)}/>}/>:<CodePreview text={file.text} language={codeLanguage(file.name)} />)}
+        {file?.binary ? <p>{localize('此格式或大小暂不支持预览，可用默认应用打开。','Preview is unavailable for this format or size. Open it in the default app.')}</p> : file && (/\.md$/i.test(file.name) ? <MarkdownMessage text={file.text} /> : /\.html?$/i.test(file.name)?<HtmlPreview key={href} name={file.name} url={'/api/conversations/'+encodeURIComponent(new URL(window.location.href).searchParams.get('conversation')??'')+'/local-file/preview?href='+encodeURIComponent(href)} source={<CodePreview text={file.text} language={codeLanguage(file.name)}/>}/>:<CodePreview text={file.text} language={codeLanguage(file.name)} />)}
       </div>
     </Dialog>, document.body)}
   </>;

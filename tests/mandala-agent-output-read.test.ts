@@ -12,6 +12,9 @@ import {businessCliContext} from './business-cli-context';
 import {ensureConfiguredMandala} from './configured-mandala';
 import {createAssetFiles} from '../server/asset-files';
 import {createAssets} from '../server/assets';
+import {deliveredOutputRoots} from '../server/delivered-outputs';
+import {createHttpServer} from '../server/http';
+import {Readable} from 'node:stream';
 
 type NativeTurn={options:CodexOptions;thread:string;turnId:string;token:string;text:string;instructions:string};
 const cleanup:(()=>Promise<void>)[]=[];
@@ -59,4 +62,41 @@ it('lets Mandala read a file an Agent created while answering its inquiry',async
  const assets=createAssets(store,createAssetFiles(home)),owner={userId:store.ownerUserId};
  assets.setAccess(owner,out.asset.id,{mode:'owner'},assets.getAuthorizedAsset(owner,out.asset.id).revision);
  await expect(manager.callBoundTool(next.token,'artifact_read',ref,'restricted')).rejects.toMatchObject({status:403});
+});
+
+it('shows the user the files an Agent delivered to Mandala, as links and as openable local paths',async()=>{
+ const {home,manager,store,main,entries,finish}=await setup();
+ await manager.send(main.id,'Ask A for a report');
+ const sent=await manager.callBoundTool(entries[0].token,'message_ask',{targetAgentId:'a',targetProjectId:null,text:'Write the report',policy:'notify'},'ask') as AgentMessage;
+ await expect.poll(()=>entries.find(entry=>entry.text.includes('Write the report'))).toBeTruthy();
+ const worker=entries.find(entry=>entry.text.includes('Write the report'))!;
+ const invocation=store.database.prepare('SELECT invocation_id AS id FROM file_execution_scopes WHERE conversation_id=?').get(sent.targetConversationId)!.id as string;
+ const folder=join(home,'outputs','conversations',sent.targetConversationId,invocation),path=join(folder,'report.docx');
+ await writeFile(path,Buffer.from([0x50,0x4b,0x03,0x04,0,0xff]));
+ const out=await manager.callBoundTool(worker.token,'artifact_publish',{title:'Report',files:[{path:'report.docx'}]},'publish') as {asset:{id:string};version:{id:string}};
+ finish(worker);
+ // The Agent's file belongs to the whole Mandala chat, so any later Mandala reply can link it by name.
+ await expect.poll(async()=>(await manager.listReferenceSummary(main.id,true)).documents.map(doc=>doc.assetId)).toContain(out.asset.id);
+ const delivered=(await manager.listReferenceSummary(main.id,true)).documents.find(doc=>doc.assetId===out.asset.id)!;
+ expect(delivered).toMatchObject({relations:['output'],files:[{name:'report.docx',fileId:'0'}]});
+ expect(delivered.runId).toBeUndefined();
+ // An unrelated chat does not receive it.
+ const other=await manager.create('','');
+ expect((await manager.listReferenceSummary(other.id,true)).documents).toEqual([]);
+ expect(deliveredOutputRoots(home,store,main.id)).toContain(folder);
+ expect(deliveredOutputRoots(home,store,other.id)).not.toContain(folder);
+ // A local path Mandala relays is clickable and opens in the chat that asked.
+ store.appendEvent(main.id,'text',{itemId:'relay',text:`A wrote [the report](<${path}>)`});
+ const server=createHttpServer({requireIdentity:false,home,store,manager});
+ const call=(id:string,action:string,data:object)=>new Promise<{status:number;body:string}>(done=>{
+  let status=0;
+  const req=Object.assign(Readable.from([Buffer.from(JSON.stringify(data))]),{url:`/api/conversations/${id}/${action}`,method:'POST',headers:{host:'127.0.0.1',origin:'http://127.0.0.1','content-type':'application/json'}});
+  server.emit('request',req,{writeHead(code:number){status=code;},end(body:string){done({status,body});}});
+ });
+ try{
+  const resolved=await call(main.id,'local-files/resolve',{hrefs:[path]});
+  expect(resolved.status).toBe(200);expect(JSON.parse(resolved.body).hrefs).toEqual([path]);
+  const read=await call(main.id,'local-file',{href:path});
+  expect(read.status).toBe(200);expect(JSON.parse(read.body)).toMatchObject({name:'report.docx',binary:true});
+ }finally{server.close();}
 });

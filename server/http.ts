@@ -23,7 +23,8 @@ import { fileURLToPath } from "node:url";
 import { createLocalAccess } from "./local-access";
 import { cloneProjectWorkspace } from "./clone-workspace";
 import { saveAttachment, loadAttachments, readAttachmentBytes, MAX_ATTACHMENT_SIZE } from "./attachments";
-import { linkedLocalFiles, localFilePath, readLinkedMedia, readLocalFilePreview, resolveConversationLocalFiles } from "./local-files";
+import { inspectLocalFile, linkedLocalFiles, localFilePath, readLinkedMedia, readLocalFileOrBinary, readLocalFilePreview, resolveConversationLocalFiles } from "./local-files";
+import { deliveredOutputRoots } from "./delivered-outputs";
 import { openLocalFile } from './local-file-open';
 import { isRelativeLocalFileReference, messageFileLinks } from "../shared/local-file-links";
 import { createChatPreferences } from "./chat-preferences";
@@ -747,8 +748,9 @@ export function createHttpServer({
           manager.authorizeConversationRead(id);
           if(action==='workspace-file'&&approvalId){
             // Use the current on-disk file, never a historical diff or a deleted path.
-            const file=conversation.executionLocation ? result :
-              await readLocalFilePreview(resolve(project.cwd,input!.path),[project.cwd]);
+            const file=conversation.executionLocation ? result : approvalId==='open'
+              ? await inspectLocalFile(resolve(project.cwd,input!.path),[project.cwd])
+              : await readLocalFilePreview(resolve(project.cwd,input!.path),[project.cwd]);
             manager.authorizeConversationRead(id);
             if((await readConfig(home)).revision!==revision||store.getConversation(id)?.cwd!==conversation.cwd)throw new DomainError('workspace_changed',409,'Working directory changed while loading; open it again');
             if(approvalId==='preview'&&method==='GET')return htmlPreview(res,file);
@@ -777,10 +779,8 @@ export function createHttpServer({
               if (!isRelativeLocalFileReference(link.href)) absoluteLinkedPaths.add(target);
             } catch { /* Remote and example references do not grant local scope. */ }
           }
-          const outputs = store.database.prepare("SELECT id FROM task_runs WHERE json_extract(routing,'$.executionConversationId')=?").all(id)
-            .map(run => resolve(home, "outputs", run.id as string));
           const roots = [project.cwd, ...project.resources.filter(resource => resource.kind === "local").map(resource => resource.location),
-            resolve(home, "outputs", "conversations", id), ...outputs];
+            ...deliveredOutputRoots(home, store, id)];
           const result = await resolveConversationLocalFiles(b.hrefs, { cwd: project.cwd, roots, linkedPaths, absoluteLinkedPaths });
           manager.authorizeConversationRead(id);
           if (store.getConversation(id)?.cwd !== conversation.cwd || (await readConfig(home)).revision !== revision)
@@ -810,13 +810,15 @@ export function createHttpServer({
             .some(message => message.kind !== "error" && linkedLocalFiles(message.text).includes(target)));
           if (!linked()) throw new DomainError("file_scope", 403, "File is outside this chat's preview scope");
           const scoped = relative || !absoluteLinked();
-          const outputs = store.database.prepare("SELECT id FROM task_runs WHERE json_extract(routing,'$.executionConversationId')=?").all(id)
-            .map(run => resolve(home, "outputs", run.id as string));
-          const workspaceRoots = [project.cwd, ...project.resources.filter(resource => resource.kind === 'local').map(resource => resource.location), ...outputs];
+          // The same output folders as link resolution: this chat's own work plus results delivered to it.
+          const workspaceRoots = [project.cwd, ...project.resources.filter(resource => resource.kind === 'local').map(resource => resource.location), ...deliveredOutputRoots(home, store, id)];
           const roots = [...workspaceRoots, tmpdir(), "/tmp"];
+          const fileRoots = scoped ? [project.cwd] : roots;
           const file = approvalId === 'media' && method === 'GET'
-            ? await readLinkedMedia(string(b.href), relative ? [project.cwd] : [...workspaceRoots, resolve(home, 'outputs', 'conversations', id)], project.cwd)
-            : await readLocalFilePreview(string(b.href), scoped ? [project.cwd] : roots, !scoped, project.cwd);
+            ? await readLinkedMedia(string(b.href), relative ? [project.cwd] : workspaceRoots, project.cwd)
+            : approvalId === 'open' ? await inspectLocalFile(string(b.href), fileRoots, !scoped, project.cwd)
+            : approvalId === 'preview' ? await readLocalFilePreview(string(b.href), fileRoots, !scoped, project.cwd)
+            : await readLocalFileOrBinary(string(b.href), fileRoots, !scoped, project.cwd);
           manager.authorizeConversationRead(id);
           if (!linked() || !scoped && !absoluteLinked() || store.getConversation(id)?.cwd !== conversation.cwd || (await readConfig(home)).revision !== revision)
             throw new DomainError("file_changed", 409, "File changed while loading; open it again");
@@ -824,7 +826,7 @@ export function createHttpServer({
             res.writeHead(200, {'Content-Type':file.mediaType,'Content-Disposition':'attachment','X-Content-Type-Options':'nosniff','Content-Security-Policy':"default-src 'none'; sandbox",'Cache-Control':'no-store'});
             return res.end(file.bytes);
           }
-          if(approvalId==='preview'&&method==='GET')return htmlPreview(res,file);
+          if(approvalId==='preview'&&method==='GET'&&'text' in file)return htmlPreview(res,file);
           if(approvalId==='open'&&method==='POST'){await openLocalFile(file.path);return json(res,200,{ok:true});}
           if(approvalId)throw new DomainError('invalid_request',400,'Invalid file action');
           return json(res, 200, file);

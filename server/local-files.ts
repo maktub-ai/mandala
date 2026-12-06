@@ -121,6 +121,28 @@ export async function readLocalFilePreview(href: string, roots: string[], linked
   } catch { throw new DomainError("file_type", 415, "Only text files can be previewed here"); }
 }
 
+// Scope-checks a linked file without reading it, so any format can be opened in its
+// default app. Callers recheck conversation access exactly as for a preview.
+export async function inspectLocalFile(href: string, roots: string[], linked = false, cwd?: string) {
+  const { handle, path } = await openScopedLocalFile(href, roots, linked, cwd);
+  try {
+    const info = await handle.stat();
+    if (!info.isFile()) throw new DomainError("file_type", 415, "Only files can be opened here");
+    return { name: basename(path), path, size: info.size };
+  } finally { await handle.close(); }
+}
+
+// A preview that reports binary or oversized files instead of failing, so the reader can
+// still offer to open them in the default app.
+export async function readLocalFileOrBinary(href: string, roots: string[], linked = false, cwd?: string): Promise<{ name: string; path: string; text: string; binary?: true }> {
+  try { return await readLocalFilePreview(href, roots, linked, cwd); }
+  catch (error) {
+    if (!(error instanceof DomainError) || !["file_type", "file_size"].includes(error.code)) throw error;
+    const file = await inspectLocalFile(href, roots, linked, cwd);
+    return { name: file.name, path: file.path, text: "", binary: true };
+  }
+}
+
 export async function readLinkedMedia(href: string, roots: string[], cwd: string) {
   const { path, bytes } = await readLocalFileBytes(href, roots, false, cwd, MAX_ATTACHMENT_SIZE);
   const mediaType = bytes.subarray(0, 5).equals(Buffer.from('%PDF-')) ? 'application/pdf' : attachmentImageType(bytes);

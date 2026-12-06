@@ -62,3 +62,25 @@ it('opens only authorized chat or workspace files and serves HTML with an opaque
   expect((await call(chat.id,'local-file/open',{href:path})).status).toBe(503);
  }finally{await manager.close();store.close();server.close();await rm(home,{recursive:true,force:true});}
 });
+
+it('opens a linked binary file in its default app instead of failing as an unpreviewable format',async()=>{
+ const home=await realpath(await mkdtemp(join(tmpdir(),'chat-binary-open-'))),store=openStore(home);
+ const manager=createSessionManager(store,async()=>({runtimes:['codex','omp'],version:2,projects:[],agents:[]}),undefined,undefined,home);
+ const server=createHttpServer({requireIdentity:false,home,store,manager});
+ const call=(id:string,action:string,data:object={})=>new Promise<{status:number;body:string}>(done=>{
+  let status=0;
+  const req=Object.assign(Readable.from([Buffer.from(JSON.stringify(data))]),{url:`/api/conversations/${id}/${action}`,method:'POST',headers:{host:'127.0.0.1',origin:'http://127.0.0.1','content-type':'application/json'}});
+  server.emit('request',req,{writeHead(code:number){status=code;},end(body:string){done({status,body});}});
+ });
+ try{
+  const chat=await manager.create('','',undefined,'codex',{cwd:home});
+  const sheet=join(home,'budget.xlsx');await writeFile(sheet,Buffer.from([0x50,0x4b,0x03,0x04,0,0,0xff,0x00]));
+  store.appendEvent(chat.id,'text',{itemId:'sheet',text:`[Budget](<${sheet}>)`});
+  const read=await call(chat.id,'local-file',{href:sheet});
+  expect(read.status).toBe(200);expect(JSON.parse(read.body)).toMatchObject({name:'budget.xlsx',path:sheet,text:'',binary:true});
+  expect((await call(chat.id,'local-file/open',{href:sheet})).status).toBe(200);
+  expect(openLocalFile).toHaveBeenLastCalledWith(sheet);
+  expect((await call(chat.id,'workspace-file/open',{path:'budget.xlsx'})).status).toBe(200);
+  expect(openLocalFile).toHaveBeenLastCalledWith(sheet);
+ }finally{await manager.close();store.close();server.close();await rm(home,{recursive:true,force:true});}
+});

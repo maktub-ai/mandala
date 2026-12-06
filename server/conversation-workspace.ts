@@ -248,7 +248,8 @@ export async function readConversationWorkspaceFile(cwd: string, path: unknown, 
   if (!target.missing) {
     try { text = (await readLocalFilePreview(target.path, [target.root])).text; }
     catch (error) {
-      if (repository && error instanceof DomainError && error.status === 415) binary = true;
+      // Binary or oversized files stay listed so the reader can still open them in their default app.
+      if (error instanceof DomainError && (error.code === 'file_type' || error.code === 'file_size')) binary = true;
       else throw error;
     }
   }

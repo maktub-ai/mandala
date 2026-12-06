@@ -8,6 +8,7 @@ import type { createTasks } from './tasks';
 import type { MemoryStore } from './memory-store';
 import { memoryHistoryReferences } from './memory-runtime';
 import { workspacePrincipal } from './workspace-identity';
+import { inquiryRunCondition } from './delivered-outputs';
 
 // Conversation lineage is distinct from a project's catalog or prepared context.
 export function createConversationReferences({store,assets,attachments,tasks,memory,authorize}:{
@@ -15,6 +16,7 @@ export function createConversationReferences({store,assets,attachments,tasks,mem
  tasks:Pick<ReturnType<typeof createTasks>,'listLinkedTasks'|'getTask'>;memory?:MemoryStore;authorize:(id:string)=>void;
 }) {
  const root=workspacePrincipal(store),limit=100;
+ const inquiryTables=()=>['agent_messages','task_input_invocations','file_execution_scopes'].every(name=>store.database.prepare("SELECT name FROM sqlite_master WHERE type='table' AND name=?").get(name));
  return (id:string,memoryKinds:('request'|'session')[]=['request','session'],outputsOnly=false):ConversationReferenceSummary=>{
   authorize(id);const chat=store.getConversation(id)!;
   const documents=new Map<string,ReferenceDocument>();
@@ -36,11 +38,21 @@ export function createConversationReferences({store,assets,attachments,tasks,mem
    if(data.memoryRecall&&data.status==='completed')for(const ref of data.entries??[])if(ref.assetId&&ref.versionId)add(ref,'context');
   }
   }
-  const outputRows=store.database.prepare(`SELECT v.asset_id,v.id FROM asset_versions v
-   WHERE EXISTS (SELECT 1 FROM file_execution_scopes s WHERE s.invocation_id=json_extract(v.data,'$.provenance.runId') AND s.user_id=? AND s.conversation_id=?)
-   OR EXISTS (SELECT 1 FROM task_runs r JOIN work_tasks t ON t.id=r.task_id WHERE r.id=json_extract(v.data,'$.provenance.runId') AND t.owner_user_id=? AND (json_extract(r.routing,'$.executionConversationId')=? OR json_extract(r.routing,'$.destinationConversationId')=?))
-   ORDER BY v.rowid DESC LIMIT ?`).all(root.userId,id,root.userId,id,id,limit+1);
-  for(const row of outputRows)add({assetId:row.asset_id as string,versionId:row.id as string},'output');
+  // Outputs of this chat's own runs keep their runId so a message links only its own
+  // run's files. Files delivered from other chats (a Task run delivering here, or an
+  // Agent answering this chat's inquiry) are chat-wide: the coordinator relays them later.
+  const inquiries=inquiryTables();
+  const own=`EXISTS (SELECT 1 FROM file_execution_scopes s WHERE s.invocation_id=json_extract(v.data,'$.provenance.runId') AND s.user_id=? AND s.conversation_id=?)
+   OR EXISTS (SELECT 1 FROM task_runs r JOIN work_tasks t ON t.id=r.task_id WHERE r.id=json_extract(v.data,'$.provenance.runId') AND t.owner_user_id=? AND json_extract(r.routing,'$.executionConversationId')=?)`;
+  const delivered=`EXISTS (SELECT 1 FROM task_runs r JOIN work_tasks t ON t.id=r.task_id WHERE r.id=json_extract(v.data,'$.provenance.runId') AND t.owner_user_id=? AND json_extract(r.routing,'$.destinationConversationId')=?)`
+   +(inquiries?` OR EXISTS (SELECT 1 FROM file_execution_scopes s WHERE s.invocation_id=json_extract(v.data,'$.provenance.runId') AND s.user_id=? AND ${inquiryRunCondition("s.invocation_id")})`:'');
+  const outputRows=store.database.prepare(`SELECT v.asset_id,v.id,(${own}) AS own FROM asset_versions v
+   WHERE (${own}) OR ${delivered}
+   ORDER BY v.rowid DESC LIMIT ?`).all(root.userId,id,root.userId,id,root.userId,id,root.userId,id,root.userId,id,...(inquiries?[root.userId,id]:[]),limit+1);
+  for(const row of outputRows){
+   add({assetId:row.asset_id as string,versionId:row.id as string},'output');
+   const document=documents.get(row.asset_id+'@'+row.id);if(document&&!row.own)delete document.runId;
+  }
   if(outputsOnly){authorize(id);return {tasks:[],documents:[...documents.values()].slice(0,limit),memories:[],truncated:outputRows.length>limit};}
   const memories:ConversationReferenceSummary['memories']=[];
   if(memory&&memoryKinds.includes('request'))memory.withAuthorityQuery(()=>{

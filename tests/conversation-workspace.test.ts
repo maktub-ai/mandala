@@ -105,15 +105,15 @@ it("bounds discovery in large ordinary document folders", async () => {
   expect(listing.files.length).toBeLessThanOrEqual(1000);
 });
 
-it("rejects symlink escapes, binary files, large files and missing files", async () => {
+it("rejects symlink escapes and missing files, and lists binary or large files for opening without a text preview", async () => {
   writeFileSync(join(home, "outside.txt"), "private");
   symlinkSync(join(home, "outside.txt"), join(cwd, "link.txt"));
   symlinkSync(home, join(cwd, "linked"));
   file("binary.bin", Buffer.from([0, 1, 2])); file("large.txt", Buffer.alloc(1024 * 1024 + 1, 65));
   await expect(readConversationWorkspaceFile(cwd, "link.txt")).rejects.toMatchObject({ status: 403 });
   await expect(readConversationWorkspaceFile(cwd, "linked/outside.txt")).rejects.toMatchObject({ status: 403 });
-  await expect(readConversationWorkspaceFile(cwd, "binary.bin")).rejects.toMatchObject({ status: 415 });
-  await expect(readConversationWorkspaceFile(cwd, "large.txt")).rejects.toMatchObject({ status: 413 });
+  expect(await readConversationWorkspaceFile(cwd, "binary.bin")).toMatchObject({ name: "binary.bin", text: "", binary: true });
+  expect(await readConversationWorkspaceFile(cwd, "large.txt")).toMatchObject({ name: "large.txt", text: "", binary: true });
   await expect(readConversationWorkspaceFile(cwd, "missing.txt")).rejects.toMatchObject({ status: 404 });
   expect((await listConversationWorkspace(cwd)).files.map(f => f.path)).not.toContain("link.txt");
 });
