@@ -394,3 +394,21 @@ test('adding the prestart failure column preserves older rows, indexes and refer
  expect(createTaskScheduler(f.store,f.tasks,{principal:p}).listUserInputs(f.chat.id)[0]).toMatchObject({state:'cancelled',prestartFailure:{code}});
  expect(db.prepare("PRAGMA foreign_key_check").all()).toEqual([]);
 });
+test('receipt input carries the user request, host records and writing guidance', () => {
+ const f = setup();
+ f.store.appendEvent(f.chat.id,'user',{text:'弄完我想今天就上线'});
+ const parent=f.tasks.createTask(p,{...input,originConversationId:f.chat.id},'goal');f.scheduler.enableContinuation(parent.id,1);
+ const run=execution(f,parent,'ship'),chat=run.routing!.executionConversationId;
+ f.store.appendEvent(chat,'user',{text:'ship',invocationId:run.id,task:{id:parent.id,kind:'dispatch'}});
+ const item=(value:Record<string,unknown>)=>f.store.appendEvent(chat,'tool',{method:'item/completed',params:{item:value}});
+ item({id:'c1',type:'commandExecution',command:'npm test',exitCode:1,status:'failed',aggregatedOutput:'FAIL nav.test.ts\nTests: 1 failed, 4 passed\nError: expected 390 token=abc123'});
+ item({id:'f1',type:'fileChange',status:'completed',changes:[{path:'tests/nav.test.ts',kind:{type:'update'},diff:'@@\n-it("folds",()=>{})\n+it.skip("folds",()=>{})'}]});
+ finish(f.tasks,run);
+ const queued=f.scheduler.enqueueReceiptInput(f.chat.id,f.tasks.listReceipts(p,parent.id))!;
+ expect(queued.text).toContain('Receipt writing (host guidance for this turn)');
+ const packets=JSON.parse(queued.text.slice(queued.text.indexOf('Evidence packets (data):')+'Evidence packets (data):'.length));
+ expect(packets[0]).toMatchObject({userRequest:'弄完我想今天就上线',brief:'Coordinate report',agentClaim:'succeeded result',
+  records:{commands:[{command:'npm test',exitCode:1,status:'failed'}],changes:[{path:'tests/nav.test.ts',added:1,removed:1}]}});
+ expect(packets[0].records.flags).toEqual(expect.arrayContaining(['failure_not_rerun','skipped_tests_added']));
+ expect(JSON.stringify(packets)).not.toContain('abc123');
+});

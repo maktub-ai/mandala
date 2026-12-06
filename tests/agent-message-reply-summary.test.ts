@@ -31,7 +31,9 @@ test('main chat asks for a contextual summary of all sibling replies in one cont
  messages.finish(queued[1].id,'succeeded','Benchmark added');messages.queueReplies(source.id);
  expect(queued).toHaveLength(3);
  const continuation=queued[2];
- expect(continuation.text).toContain('short summary in the context of their original request');
+ expect(continuation.text).toContain('in the context of their original request');
+ expect(continuation.text).toContain('Receipt writing (host guidance for this turn)');
+ expect(continuation.text).toContain('"userRequest":"长对话滚动很卡，能这周修掉吗？"');
  expect(continuation.text).toContain('Long diagnostic report');
  expect(continuation.text).toContain('Benchmark added');
  expect(messages.metadata(continuation.id)).toMatchObject({id:a.id,direction:'reply',batchIds:[a.id,b.id]});

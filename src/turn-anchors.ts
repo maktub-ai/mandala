@@ -1,7 +1,6 @@
 import type {ChatMessage,ChatTurn} from '../shared/chat-turns';
 import type {ConversationResult} from '../shared/conversation-results';
 import type {OperationResult} from '../shared/operation-results';
-import type {Task} from '../shared/types';
 
 /**
  * Which conversation a Mandala turn is about. Anchors come only from what the host recorded
@@ -16,7 +15,9 @@ const rank:Record<AnchorSource,number>={followUp:0,delegate:1,receipt:2,request:
 const taskStarts=new Set(['mandala_delegate','mandala_takeover','task_start','task_assign','task_execution_add']);
 
 type Reply=NonNullable<ChatMessage['agentMessage']>;
-type Context={self?:string;tasks?:readonly Task[];summarized?:readonly Reply[]};
+/** Only what anchors need from a task; the control view may omit conversationIds. */
+export type AnchorTask={id:string;conversationIds?:readonly string[]};
+type Context={self?:string;tasks?:readonly AnchorTask[];summarized?:readonly Reply[]};
 
 /** Same conversation once, strongest evidence first, earliest first within one kind. */
 export function orderAnchors(anchors:readonly TurnAnchor[],self?:string):TurnAnchor[]{
@@ -51,7 +52,7 @@ export function turnAnchors(turn:ChatTurn,{self,tasks=[],summarized=[]}:Context=
   if(result?.kind==='task'&&result.state==='succeeded'&&taskStarts.has(result.command)){
    const taskId=result.path?.startsWith('/tasks/')?decodeURIComponent(result.path.slice(7)):undefined;
    const task=taskId?tasks.find(item=>item.id===taskId):undefined;
-   const conversationId=result.facts.conversationId??task?.conversationIds.at(-1);
+   const conversationId=result.facts.conversationId??task?.conversationIds?.at(-1);
    if(conversationId)found.push({conversationId,source:'delegate',taskId});
   }
   if(typeof data.conversationRead==='string')found.push({conversationId:data.conversationRead,source:'read'});
