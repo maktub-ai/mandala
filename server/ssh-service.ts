@@ -10,7 +10,7 @@ import {startNativeRuntime} from './native-runtime';
 import {bindLocalCatalogLauncher,resolveRuntime} from './runtime';
 import {createBusinessCliRuntime,type BusinessCliRuntime} from './business-cli-runtime';
 import {conversationEnvironment,listConversationWorkspace,readConversationWorkspaceFile} from './conversation-workspace';
-import {readLocalFilePreview,resolveConversationLocalFiles,localFilePath} from './local-files';
+import {readLocalFilePreview,readLocalFileOrBinary,readLinkedFileBytes,resolveConversationLocalFiles,localFilePath} from './local-files';
 import {discoverNative,discoverNativeSkills} from './capabilities';
 import {isCli} from '../shared/runtimes';
 import {DomainError} from '../shared/workspace-contracts';
@@ -80,16 +80,23 @@ export class SshService extends EventEmitter{
     if(p.method==='replyApproval')this.approvals.delete(p.runtimeId+':'+p.args[0]);return result??null;
    }
    case 'fs.stat':{if(typeof p.path!=='string'||!isAbsolute(p.path))throw new Error('Absolute remote path required');const path=await realpath(p.path);return {isDirectory:(await lstat(path)).isDirectory(),realpath:path};}
-   case 'local-files.resolve':case 'local-files.preview':{
+   case 'local-files.resolve':case 'local-files.preview':case 'local-files.read':{
     const linkedPaths=new Set<string>(),absoluteLinkedPaths=new Set<string>();
     for(const text of p.messages??[])for(const link of messageFileLinks(text)){try{const path=localFilePath(link.href,p.cwd);linkedPaths.add(path);if(!isRelativeLocalFileReference(link.href))absoluteLinkedPaths.add(path);}catch{}}
     if(method==='local-files.resolve')return resolveConversationLocalFiles(p.hrefs,{cwd:p.cwd,roots:p.roots,linkedPaths,absoluteLinkedPaths});
-    const target=localFilePath(p.href,p.cwd);if(!linkedPaths.has(target))throw new DomainError('file_scope',403,'File is not linked by this conversation');const scoped=isRelativeLocalFileReference(p.href)||!absoluteLinkedPaths.has(target);return readLocalFilePreview(p.href,scoped?[p.cwd]:p.roots,!scoped,p.cwd);
+    const target=localFilePath(p.href,p.cwd);if(!linkedPaths.has(target))throw new DomainError('file_scope',403,'File is not linked by this conversation');const scoped=isRelativeLocalFileReference(p.href)||!absoluteLinkedPaths.has(target);
+    // Binary files preview as binary; read returns their bytes so the local App can open a copy.
+    if(method==='local-files.read'){const file=await readLinkedFileBytes(p.href,scoped?[p.cwd]:p.roots,!scoped,p.cwd,SSH_TRANSFER_LIMIT);return {name:file.name,data:file.bytes.toString('base64')};}
+    return p.binary?readLocalFileOrBinary(p.href,scoped?[p.cwd]:p.roots,!scoped,p.cwd):readLocalFilePreview(p.href,scoped?[p.cwd]:p.roots,!scoped,p.cwd);
    }
    case 'capabilities.discover':{if(!isCli(p.cli))throw new Error('Unknown CLI runtime');return p.kind==='skills'?{mcp:[],skills:await discoverNativeSkills(p.cli,p.cwd)}:discoverNative(p.cli,p.cwd);}
    case 'workspace.environment':return conversationEnvironment(p.cwd);
    case 'workspace.list':return listConversationWorkspace(p.cwd,p.scope,p.directory,p.base);
    case 'workspace.read':return readConversationWorkspaceFile(p.cwd,p.path,p.scope,p.base);
+   case 'workspace.download':{
+    await readConversationWorkspaceFile(p.cwd,p.path);
+    const file=await readLinkedFileBytes(join(p.cwd,p.path),[p.cwd],false,p.cwd,SSH_TRANSFER_LIMIT);return {name:file.name,data:file.bytes.toString('base64')};
+   }
    case 'workspace.preview':{
     // Existing workspace policy performs traversal, sensitive-path and symlink checks.
     await readConversationWorkspaceFile(p.cwd,p.path);

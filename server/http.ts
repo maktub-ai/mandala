@@ -26,6 +26,7 @@ import { saveAttachment, loadAttachments, readAttachmentBytes, MAX_ATTACHMENT_SI
 import { inspectLocalFile, linkedLocalFiles, localFilePath, readLinkedMedia, readLocalFileOrBinary, readLocalFilePreview, resolveConversationLocalFiles } from "./local-files";
 import { deliveredOutputRoots } from "./delivered-outputs";
 import { openLocalFile } from './local-file-open';
+import { openRemoteCopy } from './remote-file-copy';
 import { isRelativeLocalFileReference, messageFileLinks } from "../shared/local-file-links";
 import { createChatPreferences } from "./chat-preferences";
 import { conversationEnvironment, listConversationWorkspace, readConversationWorkspaceFile } from "./conversation-workspace";
@@ -737,7 +738,13 @@ export function createHttpServer({
           const { config, revision } = await readConfig(home);
           const { project } = conversationContext(config, conversation, resolve(home, "workspaces", "conversations", id));
           const input = action === "workspace-file" ? method === 'GET' ? {path:url.searchParams.get('path')} : await requestBody(req) : null;
-          if(conversation.executionLocation&&approvalId==='open')throw new DomainError('remote_file_open',409,'Opening a remote file in a local App is unavailable');
+          if(conversation.executionLocation&&action==='workspace-file'&&approvalId==='open'&&method==='POST'){
+            // The remote side applies the workspace path policy, then sends the bytes for a local copy.
+            const file=await remoteRequest(conversation.executionLocation,id,'workspace.download',{cwd:project.cwd,path:input!.path});
+            manager.authorizeConversationRead(id);
+            if((await readConfig(home)).revision!==revision||store.getConversation(id)?.cwd!==conversation.cwd)throw new DomainError('workspace_changed',409,'Working directory changed while loading; open it again');
+            await openRemoteCopy(home,id,file);return json(res,200,{ok:true});
+          }
           const result = conversation.executionLocation ? await remoteRequest(conversation.executionLocation,id,action==='workspace'?'workspace.list':approvalId?'workspace.preview':'workspace.read',{
             cwd:project.cwd,...(action==='workspace'?{scope:url.searchParams.get('scope')??undefined,directory:url.searchParams.get('directory')??undefined,base:url.searchParams.get('base')??undefined}:
               {path:input!.path,scope:approvalId?'all':input!.scope,base:approvalId?undefined:input!.base}),
@@ -792,14 +799,14 @@ export function createHttpServer({
           const { config, revision } = await readConfig(home);
           const { project } = conversationContext(config, conversation, resolve(home, "workspaces", "conversations", id));
           if(conversation.executionLocation){
-            if(approvalId==='open')throw new DomainError('remote_file_open',409,'Opening a remote file in a local App is unavailable');
-            if(approvalId&&approvalId!=='preview')throw new DomainError('invalid_request',400,'Invalid file action');
+            if(approvalId&&approvalId!=='preview'&&approvalId!=='open')throw new DomainError('invalid_request',400,'Invalid file action');
             const messages=()=>groupChatTurns(store.listEvents(id,0)).flatMap(turn=>turn.messages).filter(message=>message.kind!=='error').map(message=>message.text);
             const before=messages();
             const roots=[project.cwd,...project.resources.filter(resource=>resource.kind==='local').map(resource=>resource.location)];
-            const file=await remoteRequest(conversation.executionLocation,id,'local-files.preview',{cwd:project.cwd,roots,href:string(b.href),messages:before});
+            const file=await remoteRequest(conversation.executionLocation,id,approvalId==='open'?'local-files.read':'local-files.preview',{cwd:project.cwd,roots,href:string(b.href),messages:before,...(approvalId?{}:{binary:true})});
             manager.authorizeConversationRead(id);
             if(JSON.stringify(messages())!==JSON.stringify(before)||(await readConfig(home)).revision!==revision)throw new DomainError('file_changed',409,'File changed while loading; open it again');
+            if(approvalId==='open'){if(method!=='POST')throw new DomainError('invalid_request',400,'Invalid file action');await openRemoteCopy(home,id,file);return json(res,200,{ok:true});}
             if(approvalId==='preview'&&method==='GET')return htmlPreview(res,file);
             return json(res,200,file);
           }

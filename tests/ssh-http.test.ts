@@ -11,6 +11,9 @@ import { readConfig, writeConfig } from '../server/config';
 import type { Config } from '../shared/types';
 import { createTerminals } from '../server/terminals';
 import { SshService } from '../server/ssh-service';
+import { readFileSync } from 'node:fs';
+import { openLocalFile } from '../server/local-file-open';
+vi.mock('../server/local-file-open',()=>({openLocalFile:vi.fn(async()=>{})}));
 
 const ssh=vi.hoisted(()=>({request:vi.fn(),connect:vi.fn(),probe:vi.fn(),checkPath:vi.fn(),close:vi.fn()}));
 vi.mock('../server/ssh-execution',()=>({connectSshExecution:ssh.connect,probeSshHost:ssh.probe,checkSshPath:ssh.checkPath}));
@@ -25,7 +28,7 @@ beforeEach(async()=>{
  id=store.createConversation({projectId:'p',agentId:'',workspaceId:'remote',cwd:'/srv/project',cli:'omp',model:null,
   executionLocation:{machineId:'linux',machineName:'Pinned machine',host:'pinned-host',cwd:'/srv/project'}}).id;
  store.appendEvent(id,'text',{text:'Read [report](./report.html)'});
- ssh.request.mockReset();ssh.connect.mockReset();ssh.probe.mockReset();ssh.checkPath.mockReset();ssh.close.mockReset();
+ vi.mocked(openLocalFile).mockClear();ssh.request.mockReset();ssh.connect.mockReset();ssh.probe.mockReset();ssh.checkPath.mockReset();ssh.close.mockReset();
  ssh.connect.mockResolvedValue({request:ssh.request,close:ssh.close});
  ssh.request.mockImplementation(async(method:string,p:any)=>{
   if(method==='workspace.environment')return {cwd:p.cwd,git:false,worktrees:[]};
@@ -33,6 +36,7 @@ beforeEach(async()=>{
   if(method==='workspace.read')return {path:p.path,text:'Remote source'};
   if(method==='workspace.preview'||method==='local-files.preview')return {name:'report.html',path:'/srv/project/report.html',text:'<h1>Remote report</h1>'};
   if(method==='local-files.resolve')return {hrefs:['./report.html']};
+  if(method==='local-files.read'||method==='workspace.download')return {name:'report.html',data:Buffer.from('<h1>Remote report</h1>').toString('base64')};
   if(method==='capabilities.discover')return {mcp:[],skills:[{name:'remote-only',path:'/srv/project/.agents/skills/remote-only/SKILL.md',source:'native'}]};
   if(method==='fs.stat')return {isDirectory:true,realpath:p.path};
   throw new Error('Unexpected remote operation '+method);
@@ -84,15 +88,21 @@ it('routes remote environment, workspace and file previews to the pinned host',a
  expect(preview.status).toBe(200);expect(await preview.text()).toBe('<h1>Remote report</h1>');
  expect(ssh.connect).toHaveBeenCalledWith({id:'linux',name:'Pinned machine',host:'pinned-host'},{home,conversationId:id});
  expect(ssh.close).toHaveBeenCalled();
- expect((await post(route('workspace-file/open'),{path:'report.html'})).status).toBe(409);
+ // The remote side checks the workspace path and sends the bytes; the local App opens a private copy.
+ expect((await post(route('workspace-file/open'),{path:'report.html'})).status).toBe(200);
+ expect(ssh.request).toHaveBeenCalledWith('workspace.download',{cwd:'/srv/project',path:'report.html'});
+ const copy=vi.mocked(openLocalFile).mock.lastCall![0];
+ expect(copy.startsWith(join(home,'remote-files',id)+'/')).toBe(true);expect(readFileSync(copy,'utf8')).toBe('<h1>Remote report</h1>');
 });
 
-it('resolves and previews transcript links remotely and refuses opening them in a local App',async()=>{
+it('resolves, previews and opens transcript links from the remote host through a local copy',async()=>{
  expect(await (await post(route('local-files/resolve'),{hrefs:['./report.html']})).json()).toEqual({hrefs:['./report.html']});
  expect((await (await post(route('local-file'),{href:'./report.html'})).json()).text).toBe('<h1>Remote report</h1>');
  expect(await (await fetch(url+route('local-file/preview')+'?href=.%2Freport.html')).text()).toBe('<h1>Remote report</h1>');
  expect(ssh.request).toHaveBeenCalledWith('local-files.resolve',expect.objectContaining({cwd:'/srv/project',roots:['/srv/project'],messages:['Read [report](./report.html)']}));
- expect((await post(route('local-file/open'),{href:'./report.html'})).status).toBe(409);
+ expect((await post(route('local-file/open'),{href:'./report.html'})).status).toBe(200);
+ expect(ssh.request).toHaveBeenCalledWith('local-files.read',expect.objectContaining({href:'./report.html',messages:['Read [report](./report.html)']}));
+ expect(readFileSync(vi.mocked(openLocalFile).mock.lastCall![0],'utf8')).toBe('<h1>Remote report</h1>');
 });
 
 it('discovers native Skills on the execution machine and never scans the local remote cwd',async()=>{
@@ -143,4 +153,27 @@ it('round-trips remote workspace and transcript previews through the real servic
  expect((await post(scoped('workspace-file'),{path:'.env'})).status).toBe(403);
  expect((await post(scoped('local-file'),{href:'./.env'})).status).toBe(403);
  expect((await post(scoped('local-file'),{href:'./unlinked.html'})).status).toBe(403);
+});
+
+it('opens a binary file on the remote host through the real service file protections',async()=>{
+ const directory=join(home,'remote-binary');mkdirSync(directory);const bytes=Buffer.from([0x50,0x4b,0x03,0x04,0,0xff,0x00,0x10]);
+ writeFileSync(join(directory,'budget.xlsx'),bytes);writeFileSync(join(directory,'.env'),'SECRET=fixture');
+ const chat=store.createConversation({projectId:'p',agentId:'',cli:'omp',model:null,cwd:directory,executionLocation:{machineId:'linux',machineName:'Pinned machine',host:'pinned-host',cwd:directory}});
+ store.appendEvent(chat.id,'text',{text:'See [budget](./budget.xlsx) and [secret](./.env)'});
+ const service=new SshService(join(home,'remote-service'),'/unused-cli');
+ ssh.request.mockImplementation((method:string,params:unknown)=>service.request({id:randomUUID(),method,params}));
+ const scoped=(action:string)=>`/api/conversations/${chat.id}/${action}`;
+ expect(await (await post(scoped('local-file'),{href:'./budget.xlsx'})).json()).toMatchObject({name:'budget.xlsx',text:'',binary:true});
+ expect(await (await post(scoped('workspace-file'),{path:'budget.xlsx'})).json()).toMatchObject({text:'',binary:true});
+ for(const [action,body] of [['local-file/open',{href:'./budget.xlsx'}],['workspace-file/open',{path:'budget.xlsx'}]] as const){
+  vi.mocked(openLocalFile).mockClear();
+  expect((await post(scoped(action),body)).status).toBe(200);
+  const copy=vi.mocked(openLocalFile).mock.lastCall![0];
+  expect(copy.endsWith('/budget.xlsx')).toBe(true);expect(readFileSync(copy).equals(bytes)).toBe(true);
+ }
+ vi.mocked(openLocalFile).mockClear();
+ expect((await post(scoped('local-file/open'),{href:'./.env'})).status).toBe(403);
+ expect((await post(scoped('workspace-file/open'),{path:'.env'})).status).toBe(403);
+ expect((await post(scoped('local-file/open'),{href:'./unlinked.xlsx'})).status).toBe(403);
+ expect(openLocalFile).not.toHaveBeenCalled();
 });

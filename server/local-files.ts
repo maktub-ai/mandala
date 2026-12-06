@@ -143,6 +143,12 @@ export async function readLocalFileOrBinary(href: string, roots: string[], linke
   }
 }
 
+// Bytes of a linked file of any format, for handing a remote file to the local default app.
+export async function readLinkedFileBytes(href: string, roots: string[], linked: boolean, cwd: string | undefined, limit: number) {
+  const { path, bytes } = await readLocalFileBytes(href, roots, linked, cwd, limit);
+  return { name: basename(path), path, bytes };
+}
+
 export async function readLinkedMedia(href: string, roots: string[], cwd: string) {
   const { path, bytes } = await readLocalFileBytes(href, roots, false, cwd, MAX_ATTACHMENT_SIZE);
   const mediaType = bytes.subarray(0, 5).equals(Buffer.from('%PDF-')) ? 'application/pdf' : attachmentImageType(bytes);
