@@ -20,6 +20,7 @@ import { CodePreview, codeLanguage } from './CodePreview';
 import type { ContentTarget } from './ContentPreviewContext';
 import Icon, { type IconName } from './ui/Icon';
 import DiffPreview from './DiffPreview';
+import FileFind from './FileFind';
 import { type ConversationFile } from './conversationFiles';
 import MarkdownMessage from './MarkdownMessage';
 import {AssetLocalActions} from './AssetPreview';
@@ -279,6 +280,7 @@ export default function ConversationWorkspace({conversationId,projectId,activity
      {copyError&&<span role="alert" className="field-hint">{copyError}</span>}
     </header>
     <section ref={reader} tabIndex={-1} onScroll={event=>{if(tab==='files'&&selected&&restoredScroll.current===selected.path)openFileMemory(conversationId).scroll.set(selected.path,event.currentTarget.scrollTop);}} className={"conversation-workspace-preview"+(tab==='changes'&&!showFile?' is-diff':'')} aria-label={label('内容预览','Content preview')}>
+     <FileFind root={reader}/>
      {external?.kind==='image'?<ReaderImage key={external.src} src={external.src} name={external.name}/>:materialChoice?<>
       {!materialResult||materialResult.busy?<p role="status">{loading}</p>:materialResult.error?<div role="alert"><p>{errorText(materialResult.error)}</p><Button type="button" onClick={()=>setMaterialSelection({...materialChoice,attempt:materialChoice.attempt+1})}>{retry}</Button></div>:materialResult.value&&<>
        {materialResult.value.file?isImage(materialResult.value.file.mediaType)?<ReaderImage key={materialUrl(materialResult.value,materialResult.value.file)} src={materialUrl(materialResult.value,materialResult.value.file)} name={materialResult.value.file.name}/>:<ReaderText name={materialResult.value.file.name} text={materialResult.value.text} markdown={materialResult.value.file.mediaType.includes('markdown')} previewUrl={materialUrl(materialResult.value,materialResult.value.file)+'?preview=1'}/>:<p>{label('暂不支持此格式或大小的预览。','This format or size cannot be previewed.')}</p>}

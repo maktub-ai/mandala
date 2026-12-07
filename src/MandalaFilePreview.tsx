@@ -6,6 +6,7 @@ import { api } from './api';
 import AssetPreview, { AssetLocalActions } from './AssetPreview';
 import type { ContentTarget } from './ContentPreviewContext';
 import { ReaderImage, ReaderText, readAttachment } from './ConversationWorkspace';
+import FileFind from './FileFind';
 import LocalFileActions from './LocalFileActions';
 import WorkspaceInspector from './WorkspaceInspector';
 import { useLanguage } from './i18n';
@@ -64,6 +65,7 @@ function FileContents({conversationId,target}:{conversationId:string;target:Cont
   const unsupported = localize('此格式或大小暂不支持预览。','Preview is unavailable for this format or size.');
   const loading = <p role="status">{t('加载中…')}</p>;
   return <div className="mandala-file-body" ref={body} tabIndex={-1}>
+    <FileFind root={body}/>
     {target.kind==='asset' && file?.asset && <div className="content-reader-actions"><a href={assetUrl} download={file.name}>{t('下载固定版本')}</a><AssetLocalActions assetId={target.assetId} versionId={target.versionId} file={file.asset} compact/></div>}
     {target.kind==='attachment' && <a href={target.src} download={target.name}>{localize('下载附件','Download attachment')}</a>}
     {target.kind==='file' && file && <LocalFileActions url={'/api'+localBase+'/open'} body={{href:target.href}} compact/>}

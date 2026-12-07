@@ -66,3 +66,42 @@ test('a published file in the main reply opens its exact version', async ({page,
   await expect(preview.getByRole('link',{name:'下载固定版本'})).toHaveAttribute('href',
     '/api/v2/assets/'+asset.id+'/versions/'+version.id+'/files/0');
 });
+
+test('Cmd/Ctrl+F searches the open file while focus is in it, and the chat otherwise', async ({page,request}) => {
+  const {conversation} = await (await request.get('/api/mandala')).json();
+  const folder = join(conversation.cwd, 'find-fixture');
+  await mkdir(folder, {recursive:true});
+  await writeFile(join(folder, 'guide.md'), '# Guide\n\nAlpha needle here.\n\n| a | b |\n| - | - |\n| nee | dle |\n\n- second needle\n');
+  await writeFile(join(folder, 'long.txt'), Array.from({length:400},(_,i)=>'line '+i+(i===380?' needle':'')).join('\n'));
+  const posted = await request.post('/api/conversations/'+conversation.id+'/messages', {data:{text:'[Guide](./find-fixture/guide.md) [Long](./find-fixture/long.txt)'}});
+  expect(posted.ok()).toBe(true);
+  await page.goto('/mandala');
+  const find = (process.platform === 'darwin' ? 'Meta' : 'Control') + '+F';
+  await page.getByRole('link', {name:'Guide', exact:true}).first().click();
+  const reader = page.getByRole('region', {name:'文件预览', exact:true});
+  await expect(reader.getByRole('heading', {name:'Guide'})).toBeVisible();
+  await page.keyboard.press(find);
+  const box = reader.getByRole('searchbox', {name:'文件内查找'});
+  await expect(box).toBeFocused();
+  await expect(page.getByRole('searchbox', {name:'对话内查找'})).toHaveCount(0);
+  await box.fill('NEEDLE');
+  // Table cells are searched one at a time, so "nee" | "dle" is not a match.
+  await expect(reader.getByTestId('file-find-count')).toHaveText('1 / 2');
+  await box.press('Enter');
+  await expect(reader.getByTestId('file-find-count')).toHaveText('2 / 2');
+  await box.press('Shift+Enter');
+  await expect(reader.getByTestId('file-find-count')).toHaveText('1 / 2');
+  await box.press('Escape');
+  await expect(box).toHaveCount(0);
+  await expect(reader).toBeVisible();
+  await page.getByRole('link', {name:'Long', exact:true}).first().click();
+  await expect(reader.getByText('line 0', {exact:false}).first()).toBeVisible();
+  await page.keyboard.press(find);
+  await reader.getByRole('searchbox', {name:'文件内查找'}).fill('needle');
+  await expect(reader.getByTestId('file-find-count')).toHaveText('1 / 1');
+  const scrolled = await reader.locator('.mandala-file-body').evaluate(element => element.scrollTop);
+  expect(scrolled).toBeGreaterThan(0);
+  await page.getByRole('textbox', {name:'消息', exact:true}).click();
+  await page.keyboard.press(find);
+  await expect(page.getByRole('searchbox', {name:'对话内查找'})).toBeFocused();
+});

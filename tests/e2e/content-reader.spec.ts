@@ -53,3 +53,24 @@ test('opens chat file links directly in content and preserves the unsent draft',
  await expect(page.getByRole('dialog')).toHaveCount(0);
  await expect(page.getByRole('textbox',{name:'消息',exact:true})).toHaveValue('My pending question');
 });
+
+test('Cmd/Ctrl+F finds text in the side-panel file reader', async ({ page, request }) => {
+ const chat=await (await request.post('/api/conversations',{data:{workspaceId:null}})).json();
+ await page.route('**/api/conversations/'+chat.id+'/workspace',route=>route.fulfill({json:{cwd:'/tmp/reading',git:true,truncated:false,files:[{path:'src/main.ts',status:''}]}}));
+ await page.route('**/api/conversations/'+chat.id+'/workspace-file',route=>route.fulfill({json:{name:'main.ts',path:'src/main.ts',text:'const target = 1;\n'+'// filler\n'.repeat(300)+'export const TargetValue = target;\n',diff:null}}));
+ await page.goto('/?conversation='+chat.id+'&project=&agent=');
+ await page.getByRole('button',{name:'展开右侧栏',exact:true}).click();
+ const panel=page.locator('#chat-environment-panel');
+ await panel.getByRole('tab',{name:'文件',exact:true}).click();
+ await panel.getByRole('searchbox',{name:'筛选文件',exact:true}).fill('main');
+ await panel.getByRole('button',{name:'src/main.ts',exact:true}).click();
+ await expect(panel.getByText('const target',{exact:false})).toBeVisible();
+ await page.keyboard.press((process.platform==='darwin'?'Meta':'Control')+'+F');
+ const box=panel.getByRole('searchbox',{name:'文件内查找'});
+ await expect(box).toBeFocused();
+ await box.fill('target');
+ await expect(panel.getByTestId('file-find-count')).toHaveText('1 / 3');
+ await box.press('Shift+Enter');
+ await expect(panel.getByTestId('file-find-count')).toHaveText('3 / 3');
+ expect(await panel.locator('.conversation-workspace-preview').evaluate(el=>el.scrollTop)).toBeGreaterThan(0);
+});

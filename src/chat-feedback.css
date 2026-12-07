@@ -32,6 +32,9 @@
 .conversation-find button { flex: none; min-height: 28px; padding: 4px; border: 0; background: transparent; }
 ::highlight(conversation-matches) { color: var(--text); background: var(--accent-bg); }
 ::highlight(conversation-current) { color: var(--button-text); background: var(--button); }
+.conversation-find.file-find { position: sticky; top: 0; margin: 0 0 12px auto; width: min(420px, 100%); }
+::highlight(file-matches) { color: var(--text); background: color-mix(in srgb, var(--button) 28%, transparent); }
+::highlight(file-current) { color: var(--button-text); background: var(--button); }
 .ui-select-popup[data-compact-descriptions] .ui-select-option small { display: -webkit-box; -webkit-box-orient: vertical; -webkit-line-clamp: 1; overflow: hidden; }
 .composer-settings { display: contents; }
 .composer-settings.is-compact { display: flex; flex: 1; min-width: 0; }
