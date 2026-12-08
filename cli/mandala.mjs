@@ -184,7 +184,7 @@ function inputHelp(entry) {
   if (entry.name.startsWith('tasks ') && ['start', 'stop', 'cancel', 'review', 'complete', 'mark-completed', 'accept', 'reopen', 'request-changes', 'assign'].includes(entry.name.split(' ')[1])) {
     dataExample = { expectedRevision: 1, ...(['reopen', 'request-changes'].some(action => entry.name.endsWith(action)) ? { reason: 'Needs changes' } : {}), ...(entry.name.endsWith('assign') ? { agentId: 'agent-id' } : {}) };
   }
-  const agentExamples = { progress_report: examples['progress report'],
+  const agentExamples = { progress_report: examples['progress report'], conversation_rename: { title: 'Reading notes export' },
     skill_find: examples['skills find'], skill_read: { skillId: 'skill-id' }, skill_register: examples['skills register'],
     skill_update: { skillId: 'skill-id', expectedVersionId: 'version-id', content: '---\nname: query-review\ndescription: Review queries\n---\nCheck predicates.' },
     skill_versions: { skillId: 'skill-id' }, skill_suggestions: { skillId: 'skill-id' },

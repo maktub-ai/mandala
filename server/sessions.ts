@@ -1348,7 +1348,7 @@ export function createSessionManager(
         current.businessCli = cli;
         if(remote&&'outputRoot'in cli)nativeOutputRoot=outputRoot?cli.outputRoot as string:undefined;
         const coordinator=isSystemAgent(config,agent.id);
-        cliInstructions = businessCliInstructions(cli, { coordinator, primaryCoordinator:coordinator&&before.purpose==='mandala-main', project: !!(project.id && agent.id), assets: !!outputRoot, memory: !!memoryRuntime, tasks: true, skills: !!(skillTools && agent.id), wiki:!!(project.id||agent.id), codeGraph:!!current.codeGraphScope?.bindings.length });
+        cliInstructions = businessCliInstructions(cli, { coordinator, primaryCoordinator:coordinator&&before.purpose==='mandala-main', title:before.purpose==='mandala-main'?undefined:{current:store.getConversation(id)?.title??before.title??null,userSet:(store.getConversation(id)?.titleSource??before.titleSource)==='user',follow:config.system?.agentTitles!==false}, project: !!(project.id && agent.id), assets: !!outputRoot, memory: !!memoryRuntime, tasks: true, skills: !!(skillTools && agent.id), wiki:!!(project.id||agent.id), codeGraph:!!current.codeGraphScope?.bindings.length });
       }
       const fileInput=(ref:VersionRef)=>{
         const v=assets.getAuthorizedVersion({...root,agentId:agent.id,runId:invocationId},ref);
@@ -3414,7 +3414,7 @@ export function createSessionManager(
       }
       if (name.startsWith('task_') || name.startsWith('conversation_')) {
         const source=chat(bound.conversationId),p={...root,...(source.agentId?{agentId:source.agentId}:{})};
-        const fields:Record<string,string[]>={task_review:['taskId','expectedRevision'],task_mark_completed:['taskId','expectedRevision'],task_accept:['taskId','expectedRevision'],task_reopen:['taskId','expectedRevision','reason','expectedOutput'],task_request_changes:['taskId','expectedRevision','reason','expectedOutput'],task_assign:['taskId','expectedRevision','agentId'],task_cancel:['taskId','expectedRevision'],task_start:['taskId','expectedRevision','conversationId'],task_stop:['taskId','expectedRevision'],task_runs:['taskId'],task_context:[],task_list:['query','projectId','conversationId'],task_read:['taskId'],task_create:['goal','criteria','projectId','assigneeAgentId','participantAgentIds','originConversationId','acceptance'],task_update:['taskId','expectedRevision','goal','criteria','projectId','assigneeAgentId','participantAgentIds','originConversationId','state'],task_execution_add:['taskId','expectedRevision','conversationId'],task_execution_remove:['taskId','expectedRevision','executionId'],conversation_list:['query','projectId','agentId'],conversation_read:['conversationId'],conversation_history:['conversationId','after']};
+        const fields:Record<string,string[]>={task_review:['taskId','expectedRevision'],task_mark_completed:['taskId','expectedRevision'],task_accept:['taskId','expectedRevision'],task_reopen:['taskId','expectedRevision','reason','expectedOutput'],task_request_changes:['taskId','expectedRevision','reason','expectedOutput'],task_assign:['taskId','expectedRevision','agentId'],task_cancel:['taskId','expectedRevision'],task_start:['taskId','expectedRevision','conversationId'],task_stop:['taskId','expectedRevision'],task_runs:['taskId'],task_context:[],task_list:['query','projectId','conversationId'],task_read:['taskId'],task_create:['goal','criteria','projectId','assigneeAgentId','participantAgentIds','originConversationId','acceptance'],task_update:['taskId','expectedRevision','goal','criteria','projectId','assigneeAgentId','participantAgentIds','originConversationId','state'],task_execution_add:['taskId','expectedRevision','conversationId'],task_execution_remove:['taskId','expectedRevision','executionId'],conversation_list:['query','projectId','agentId'],conversation_read:['conversationId'],conversation_history:['conversationId','after'],conversation_rename:['conversationId','title','userRequested','unlock']};
         const allowed=fields[name];if(!allowed)throw new DomainError('forbidden',403,'Command unavailable to Agents');
         if(!args||typeof args!=='object'||Array.isArray(args)||Object.keys(args).some(k=>!allowed.includes(k)))throw new DomainError('invalid_tool_arguments',422,'Unknown Task or conversation argument');
         if(Object.hasOwn(args,'criteria'))args={...args,criteria:boundTaskCriteria(args.criteria)};
@@ -3446,6 +3446,31 @@ export function createSessionManager(
         }).slice(0,100).map(conversationInfo);
         if(name==='task_context')return {conversationId:source.id,project:config.projects.find(v=>v.id===source.projectId)?{id:source.projectId,name:config.projects.find(v=>v.id===source.projectId)!.name}:null,agent:config.agents.find(v=>v.id===source.agentId)?{id:source.agentId,name:config.agents.find(v=>v.id===source.agentId)!.name}:null};
         if(name==='conversation_list')return listConversations();
+        if(name==='conversation_rename'){
+          // Agents keep a chat's title on the work in focus; a title the person set stays theirs until they ask.
+          const title=typeof args.title==='string'?args.title.trim().replace(/\s+/g,' '):'';
+          if(!title||Array.from(title).length>80)throw new DomainError('invalid_title',422,'Title must be 1–80 characters');
+          if(args.userRequested!==undefined&&typeof args.userRequested!=='boolean'||args.unlock!==undefined&&typeof args.unlock!=='boolean')throw new DomainError('invalid_tool_arguments',422,'userRequested and unlock are booleans');
+          const userRequested=args.userRequested===true;
+          if(args.unlock&&!userRequested)throw new DomainError('invalid_tool_arguments',422,'unlock applies only when the user hands titling back');
+          const targetId=args.conversationId??source.id;
+          if(typeof targetId!=='string')throw new DomainError('invalid_tool_arguments',422,'Conversation ID required');
+          const c=chat(targetId);
+          if(c.purpose==='mandala-main')throw new DomainError('primary_title_fixed',409,'The Mandala primary chat keeps its fixed title');
+          if(c.id!==source.id){
+            if(!userRequested)throw new DomainError('rename_requires_request',403,'Rename another conversation only when the user asks; pass userRequested');
+            if(c.agentId===source.agentId)canRead(c.id);else assertAccess(coordinatorSubject,accessTarget(c),'read');
+          }
+          if(!userRequested){
+            if(config.system?.agentTitles===false)throw new DomainError('agent_titles_disabled',409,'Agent title updates are off in Settings; rename only when the user asks');
+            if(c.titleSource==='user')throw new DomainError('title_set_by_user',409,'The user set this title. Keep it unless the user asks for a change or hands titling back');
+          }
+          const by:Conversation['titleSource']=userRequested&&!args.unlock?'user':'agent';
+          if(c.title===title&&c.titleSource===by)return {conversationId:c.id,title,titleSource:by,changed:false};
+          store.renameConversation(c.id,title,by);
+          if(c.id===source.id)store.appendEvent(c.id,'metadata',{titleChange:{title,previous:c.title??null,by:userRequested?'user_request':'agent',invocationId:bound.invocationId}});
+          return {conversationId:c.id,title,titleSource:by,changed:true};
+        }
         if(name==='conversation_read'||name==='conversation_history'){
           if(typeof args.conversationId!=='string')throw new DomainError('invalid_tool_arguments',422,'Conversation ID required');
           const after=args.after??0;if(!Number.isSafeInteger(after)||Number(after)<0)throw new DomainError('invalid_tool_arguments',422,'Invalid event cursor');

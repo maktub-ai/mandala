@@ -314,7 +314,7 @@ export function openStore(home: string, maintenanceToken?:symbol): Store {
     setAutomaticTitle(id, title) {
       const chat = get(id);
       if (!chat) throw new Error("conversation not found");
-      if (chat.titleSource === "user" || chat.titleSource === "automatic") return false;
+      if (chat.titleSource === "user" || chat.titleSource === "automatic" || chat.titleSource === "agent") return false;
       write({ ...chat, title, titleSource: "automatic" });
       return true;
     },

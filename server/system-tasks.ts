@@ -168,7 +168,7 @@ export function createSystemTasks({ store, loadConfig, home, generate = nativeGe
         timer = setTimeout(() => controller.abort(cancelled("timeout")), 60000);
         const config = await loadConfig(), chat = store.getConversation(id);
         if (!chat || closed || controller.signal.aborted ||
-          kind === "title" && ["user", "automatic"].includes(chat.titleSource ?? "")) return;
+          kind === "title" && ["user", "automatic", "agent"].includes(chat.titleSource ?? "")) return;
         if (kind === "memory" && !chat.agentId) return;
         const events = store.listEvents(id, 0);
         const snapshot = captured ?? round(events.filter((event) => event.kind !== "metadata"), false, false, kind !== "title");

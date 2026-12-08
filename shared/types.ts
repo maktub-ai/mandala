@@ -30,6 +30,8 @@ export type RuntimeConfig = Partial<Record<Cli, { args?: string[]; env?: Record<
 export type SystemTaskConfig = { cli: Cli; model?: string; effort?: ReasoningEffort };
 export type SystemConfig = Partial<SystemTaskConfig> & {
   skillLearning?: boolean; automaticTitles?: boolean; memoryCapture?: boolean;
+  /** Agents rename their chat when its focus clearly shifts; on unless false. */
+  agentTitles?: boolean;
   /** Preserved for legacy configuration round-trips; no longer schedules evaluations. */
   automaticTaskProgress?: boolean;
   memory?: { language?: "zh-CN" | "en"; request?: { generate?: boolean; read?: boolean }; session?: { generate?: boolean; read?: boolean }; idleHours?: number };
@@ -145,7 +147,7 @@ export type Conversation = {
   updatedAt?: string;
   completedAt?: string | null;
   archivedAt?: string | null;
-  titleSource?: "user" | "message" | "automatic";
+  titleSource?: "user" | "message" | "automatic" | "agent";
 };
 export type EventKind =
   | "user"

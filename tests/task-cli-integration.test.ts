@@ -249,3 +249,24 @@ test('standalone independent rules remain scoped to the bound Agent and Project 
   expect((await manager.callBoundTool(invocationToken,'automation_list',{},'with-history') as any).runs.map((r:any)=>r.id)).toEqual([run.id]);
  }finally{service.close();}
 });
+test('Agents rename their chat by focus but keep a title the user set unless the user asks',async()=>{
+ const source=await manager.create('p','a',undefined,undefined,{workspaceId:null});await manager.send(source.id,'Look into the export bug');
+ const renamed=await manager.callBoundTool(token,'conversation_rename',{title:'  Export   bug  '},'focus');
+ expect(renamed).toMatchObject({conversationId:source.id,title:'Export bug',titleSource:'agent',changed:true});
+ expect(store.getConversation(source.id)).toMatchObject({title:'Export bug',titleSource:'agent'});
+ expect(store.listEvents(source.id,0).some(event=>event.kind==='metadata'&&(event.data as {titleChange?:{title:string;by:string}}).titleChange?.by==='agent')).toBe(true);
+ await expect(manager.callBoundTool(token,'conversation_rename',{title:''},'empty')).rejects.toMatchObject({code:'invalid_title',status:422});
+ await expect(manager.callBoundTool(token,'conversation_rename',{title:'x'.repeat(81)},'long')).rejects.toMatchObject({code:'invalid_title'});
+ await expect(manager.callBoundTool(token,'conversation_rename',{title:'x',unlock:true},'unlock-alone')).rejects.toMatchObject({status:422});
+ store.renameConversation(source.id,'My title');
+ await expect(manager.callBoundTool(token,'conversation_rename',{title:'Release notes'},'override')).rejects.toMatchObject({code:'title_set_by_user',status:409});
+ expect(await manager.callBoundTool(token,'conversation_rename',{title:'Release notes',userRequested:true},'asked')).toMatchObject({titleSource:'user'});
+ expect(await manager.callBoundTool(token,'conversation_rename',{title:'Release work',userRequested:true,unlock:true},'hand-back')).toMatchObject({titleSource:'agent'});
+ expect(await manager.callBoundTool(token,'conversation_rename',{title:'Release work',userRequested:true,unlock:true},'same')).toMatchObject({changed:false});
+ const own=await manager.create('p','a',undefined,undefined,{workspaceId:null});
+ await expect(manager.callBoundTool(token,'conversation_rename',{conversationId:own.id,title:'Other'},'other')).rejects.toMatchObject({code:'rename_requires_request',status:403});
+ const foreign=await manager.create('','b',undefined,undefined,{workspaceId:null});
+ await expect(manager.callBoundTool(token,'conversation_rename',{conversationId:foreign.id,title:'Other',userRequested:true},'foreign')).rejects.toMatchObject({status:403});
+ const {config,revision}=await readConfig(home);await writeConfig(home,{...config,system:{...config.system,agentTitles:false}},revision);
+ await expect(manager.callBoundTool(token,'conversation_rename',{title:'Something else'},'off')).rejects.toMatchObject({code:'agent_titles_disabled'});
+});

@@ -264,3 +264,19 @@ test("workspace-write mailbox rotation reloads the real adapter, retains native 
   expect(await manager.callBoundTool(second.token, "task_context", {}, "current")).toMatchObject({ conversationId: chat.id });
   expect(nativeConfig.sandbox_workspace_write.network_access).toBe(false);
 });
+
+test("tells Agents how to keep the chat title on the work in focus", () => {
+  const runtime = { command: "mandala", launcher: "mandala", contextFile: "", dispose() {} };
+  const base = { project: false, assets: false, memory: false, tasks: true };
+  const follow = businessCliInstructions(runtime, { ...base, title: { current: "Export bug", userSet: false, follow: true } });
+  expect(follow).toContain("conversations rename");
+  expect(follow).toContain('"Export bug"');
+  expect(follow).toContain("rename only when the focus clearly shifts");
+  const userSet = businessCliInstructions(runtime, { ...base, title: { current: "Mine", userSet: true, follow: true } });
+  expect(userSet).toContain("set by the user: keep it unless the user asks");
+  expect(userSet).not.toContain("focus clearly shifts");
+  const off = businessCliInstructions(runtime, { ...base, title: { current: null, userSet: false, follow: false } });
+  expect(off).toContain("Rename only when the user asks");
+  const primary = businessCliInstructions(runtime, { ...base, coordinator: true, primaryCoordinator: true });
+  expect(primary).toContain("primary chat keeps its fixed title");
+});

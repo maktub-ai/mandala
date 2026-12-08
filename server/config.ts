@@ -142,6 +142,7 @@ export function validateConfig(value: unknown): asserts value is Config {
       (c.system.effort !== undefined && !validEffort(c.system.effort)) ||
       (c.system.automaticTaskProgress !== undefined && typeof c.system.automaticTaskProgress !== "boolean") ||
       (c.system.automaticTitles !== undefined && typeof c.system.automaticTitles !== "boolean") ||
+      (c.system.agentTitles !== undefined && typeof c.system.agentTitles !== "boolean") ||
       (c.system.skillLearning !== undefined && typeof c.system.skillLearning !== "boolean") ||
       (c.system.memoryCapture !== undefined && typeof c.system.memoryCapture !== "boolean"))) invalid();
   if (c.system?.memory !== undefined) {

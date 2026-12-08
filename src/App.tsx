@@ -15,6 +15,7 @@ import {collaborationHandoffHistory} from '../shared/collaboration-handoff';
 import AgentMessageCards,{ReplySource} from './AgentMessageCards';
 import {replyThreads} from './agent-reply-threads';
 import OperationResults from './OperationResults';
+import TitleChangeNotes from './TitleChangeNotes';
 import {useOperationTasks} from './TaskOperationCards';
 import {canonicalObjectPath} from './object-routes';
 import ComposerRecovery from './ComposerRecovery';
@@ -1962,7 +1963,7 @@ export default function App({ account, userInitial, draftIdentity = "fixture" }:
               const replySources = threads.sourcesOf(turn.key);
               const operationCards = <><AgentMessageCards {...mainReceiptContext} messages={turn.messages.filter(message=>message.agentMessage?.direction!=='reply')} summaryOf={threads.summaryOf} config={config} onOpen={openWorkspacePath}/>
                 {turnHandoffs.map(handoff=><CollaborationHandoffReceipt key={handoff.id} handoff={handoff} config={config} chats={receiptChats} onOpen={openWorkspacePath}/>)}
-                <MandalaCoordinationCards config={config} events={turn.events} allEvents={events} onOpen={openWorkspacePath}/><OperationResults taskState={operationTasks} events={turn.events} allEvents={events} onOpen={openWorkspacePath}/></>;
+                <MandalaCoordinationCards config={config} events={turn.events} allEvents={events} onOpen={openWorkspacePath}/><OperationResults taskState={operationTasks} events={turn.events} allEvents={events} onOpen={openWorkspacePath}/><TitleChangeNotes events={turn.events}/></>;
               const renderUserMessage = (m:ChatMessage) => m.source?.kind==='coordination' ? <ExecutionResults onRefresh={executionResults.retry} renderCopy={mandalaMain ? messageCopy : undefined} renderLabel={mandalaMain ? renderResultLabel : undefined} key={m.key} items={executionResults.items.filter(item=>m.source?.kind==='coordination'&&m.source.receiptIds.includes(item.id))} config={config} tasks={operationTasks.tasks} onOpen={openWorkspacePath}/> : m.source && m.source.kind!=='telegram' ? <Disclosure key={m.key} className="handoff-input" title={<><Icon name="workflow" size={14}/>{localize('自动后台输入', 'Automatic background input')}</>}><div className="message-text">{m.text}</div></Disclosure> : m.task ? <Disclosure key={m.key} className="handoff-input" title={<> <Icon name="workflow" size={14} />{t(m.task.kind === "return" ? "帮手结果 · 结合原对话整合" : "接收的 Agent 任务")} </>}>
 
               <div className="message-text">{m.text}</div>

@@ -38,7 +38,7 @@ export const COMMANDS = [
   command('knowledge list', 'GET', '/api/knowledge'), command('knowledge create', 'POST', '/api/knowledge'),
   command('knowledge update', 'PATCH', '/api/knowledge/:knowledgeId'), command('knowledge remove', 'DELETE', '/api/knowledge/:knowledgeId'),
   command('conversations list', 'GET', '/api/conversations', { boundTool: 'conversation_list', boundFields: ['query', 'projectId', 'agentId'] }), command('conversations create', 'POST', '/api/conversations'),
-  command('conversations get', 'GET', chat, { boundTool: 'conversation_read', boundFields: ['conversationId'] }), command('conversations rename', 'PATCH', chat),
+  command('conversations get', 'GET', chat, { boundTool: 'conversation_read', boundFields: ['conversationId'] }), command('conversations rename', 'PATCH', chat, { boundTool: 'conversation_rename', boundFields: ['conversationId', 'title', 'userRequested', 'unlock'] }),
   command('conversations workspace', 'GET', `${chat}/workspace`),
   command('conversations workspace-file', 'POST', `${chat}/workspace-file`, { readOnly: true }), command('conversations local-file', 'POST', `${chat}/local-file`, { readOnly: true }),
   command('conversations upload', 'POST', `${chat}/attachments`, { transport: 'upload' }),

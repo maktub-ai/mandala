@@ -1,0 +1,2 @@
+.title-change-note { margin:var(--space-2) 0; color:var(--muted); font-size:var(--type-meta); overflow-wrap:anywhere; }
+.title-change-note q { color:var(--text); quotes:"「" "」" "\201C" "\201D"; }
