@@ -971,6 +971,12 @@ export const english = {
   申请网络访问: "Network access requested",
   "CLI 尚未提供文件变更明细。": "The CLI has not provided file change details.",
   原生请求详情: "Native request details",
+  "配置超过 16 MiB，未能保存。当前修改仍保留在页面上，请缩短过长的 Agent 指令后重试。":
+    "Configuration is larger than 16 MiB and was not saved. Your edits are still on this page. Shorten very long Agent instructions, then retry.",
+  "请求内容过大，未能保存。当前输入仍保留在页面上。":
+    "The request was too large and was not saved. Your input is still on this page.",
+  "暂时无法连接本机工作区，这次请求的结果未确认。页面上的输入仍保留，可以重试。":
+    "Could not reach the local workspace, so this request was not confirmed. Your input is still on this page; you can retry.",
   "配置已被其他窗口或文件修改，请关闭配置后重新打开。":
     "Configuration changed elsewhere. Close settings and reopen them before saving.",
   "配置无效，请检查项目、Agent 和目录设置。":

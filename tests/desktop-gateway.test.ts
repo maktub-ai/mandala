@@ -142,6 +142,11 @@ test('production account workspace reports real child exit and restores persiste
   const bootstrap=await fetch(origin+'/auth/desktop/bootstrap',{headers:{'X-Mandala-Launcher':setupToken}}).then(r=>r.json());const headers={Cookie:`mandala_desktop=${bootstrap.token}`,Origin:origin,'Content-Type':'application/json'};
   const config=await fetch(origin+'/api/config',{headers}).then(r=>r.json());
   const saved=await fetch(origin+'/api/config',{method:'PUT',headers,body:JSON.stringify({revision:config.revision,config:{...config.config,agents:[...config.config.agents,{id:'recovery-test',name:'Recovery test',defaultCli:'codex',models:{},instructions:'isolated data',mcp:[],skills:[]}]}})});expect(saved.status).toBe(200);
+  // Settings saves send the whole configuration; long Agent instructions must pass the gateway too.
+  const longInstructions='长指令'.repeat(200_000),afterSave=await saved.json();
+  const longSave=await fetch(origin+'/api/config',{method:'PUT',headers,body:JSON.stringify({revision:afterSave.revision,config:{...afterSave.config,agents:afterSave.config.agents.map((agent:any)=>agent.id==='recovery-test'?{...agent,instructions:longInstructions}:agent)}})});
+  expect(longSave.status).toBe(200);const longSaved=await longSave.json();expect(longSaved.config.agents.find((agent:any)=>agent.id==='recovery-test').instructions).toBe(longInstructions);
+  const shortened=await fetch(origin+'/api/config',{method:'PUT',headers,body:JSON.stringify({revision:longSaved.revision,config:{...longSaved.config,agents:longSaved.config.agents.map((agent:any)=>agent.id==='recovery-test'?{...agent,instructions:'isolated data'}:agent)}})});expect(shortened.status).toBe(200);
   const before=await fetch(origin+'/api/conversation-progress?windowMinutes=360',{headers});expect(before.status).toBe(200);await before.json();
   const oldSession=JSON.parse(readFileSync(join(bootstrap.home,'accounts.json'),'utf8')).sessions[0].tokenHash;
   const oldKey=JSON.parse(readFileSync(join(bootstrap.home,'.account-session'),'utf8')).key;

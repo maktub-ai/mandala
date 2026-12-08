@@ -24,7 +24,7 @@ async function fixture() {
   const chat = store.createConversation({ projectId: '', agentId: '', cli: 'codex', model: null });
   const server = createHttpServer({ home, store, manager, requireIdentity: false });
   cleanups.push(async () => { await closeServer(server); await manager.close(); store.close(); });
-  return { server, method: 'PATCH', path: '/api/conversations/' + chat.id, value: { title: '中文🙂标题' }, success: 200, store, chat };
+  return { server, home, method: 'PATCH', path: '/api/conversations/' + chat.id, value: { title: '中文🙂标题' }, success: 200, store, chat };
 }
 async function invoke(server: Server, method: string, path: string, chunks: Buffer[], contentType = 'application/json') {
   // Async source keeps each byte boundary observable without relying on TCP packet timing.
@@ -89,3 +89,26 @@ for (const kind of ['local'] as const) {
     expect((await invoke(f.server, f.method, f.path, [Buffer.from('{}')], 'text/plain')).status).toBe(400);
   });
 }
+test('settings save accepts long Agent instructions beyond the ordinary request limit', async () => {
+  const f = await fixture();
+  f.server.listen(0, '127.0.0.1');
+  await once(f.server, 'listening');
+  const origin = `http://127.0.0.1:${(f.server.address() as { port: number }).port}`, headers = { 'Content-Type': 'application/json', Origin: origin };
+  const current = await (await fetch(origin + '/api/config', { headers })).json();
+  const instructions = '长指令'.repeat(200_000); // ~1.8 MB, well past the 256 KiB API limit.
+  const agent = { id: 'long-instructions', name: 'Long instructions', defaultCli: 'codex', models: {}, instructions, mcp: [], skills: [] };
+  const saved = await fetch(origin + '/api/config', { method: 'PUT', headers, body: JSON.stringify({ revision: current.revision, config: { ...current.config, agents: [...current.config.agents, agent] } }) });
+  expect(saved.status).toBe(200);
+  expect((await readConfig(f.home)).config.agents.find(item => item.id === agent.id)?.instructions).toBe(instructions);
+  // Ordinary routes keep their 256 KiB limit.
+  const ordinary = await fetch(origin + f.path, { method: f.method, headers, body: JSON.stringify({ title: 'x', padding: 'x'.repeat(262144) }) });
+  expect(ordinary.status).toBe(400);
+  expect((await ordinary.json()).error).toBe('invalid request size');
+});
+test('oversized settings save gets a specific error that names the configuration', async () => {
+  const f = await fixture();
+  const over = await invoke(f.server, 'PUT', '/api/config', [Buffer.from('{"padding":"'), Buffer.alloc(16 * 1024 * 1024, 'x'), Buffer.from('"}')]);
+  expect(over.status).toBe(413);
+  expect(over.value.error).toBe('configuration too large');
+  expect(over.destroyedAtResponse).toBe(false);
+});

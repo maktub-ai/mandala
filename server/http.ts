@@ -88,8 +88,20 @@ function htmlPreview(res:ServerResponse,file:{name:string;text:string}){
     'Content-Security-Policy':htmlPreviewPolicy});
   res.end(file.text);
 }
-function body(req: IncomingMessage): Promise<any> {
-  return readJsonBody(req, { maxBytes: 262144, contentTypeError: 'invalid content type', sizeError: 'invalid request size', jsonError: 'invalid JSON' });
+// Settings saves carry the whole configuration, including every Agent's
+// instructions, so they get a larger limit than ordinary API requests. It stays
+// below the 20 MiB remote-access body limit so both paths fail the same way.
+export const JSON_BODY_MAX_BYTES = 256 * 1024, CONFIG_BODY_MAX_BYTES = 16 * 1024 * 1024;
+const configSaveRoute = (method: string | undefined, path: string) => method === 'PUT' && (path === '/api/config' || path === '/api/mandala');
+async function body(req: IncomingMessage, path: string): Promise<any> {
+  if (!configSaveRoute(req.method, path))
+    return readJsonBody(req, { maxBytes: JSON_BODY_MAX_BYTES, contentTypeError: 'invalid content type', sizeError: 'invalid request size', jsonError: 'invalid JSON' });
+  try {
+    return await readJsonBody(req, { maxBytes: CONFIG_BODY_MAX_BYTES, contentTypeError: 'invalid content type', sizeError: 'configuration too large', jsonError: 'invalid JSON' });
+  } catch (error) {
+    if (error instanceof Error && error.message === 'configuration too large') throw new DomainError('configuration_too_large', 413, 'configuration too large');
+    throw error;
+  }
 }
 const string = (x: unknown) => {
   if (typeof x !== "string" || !x.trim()) throw new Error("invalid string");
@@ -201,7 +213,7 @@ export function createHttpServer({
         method = req.method;
       let cachedBody: any, hasBody = false;
       const requestBody = async (request: IncomingMessage) => {
-        if (!hasBody) { cachedBody = await body(request); hasBody = true; }
+        if (!hasBody) { cachedBody = await body(request, path); hasBody = true; }
         return cachedBody;
       };
       if (access) {
