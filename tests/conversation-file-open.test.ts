@@ -84,3 +84,28 @@ it('opens a linked binary file in its default app instead of failing as an unpre
   expect(openLocalFile).toHaveBeenLastCalledWith(sheet);
  }finally{await manager.close();store.close();server.close();await rm(home,{recursive:true,force:true});}
 });
+
+it('makes every linked file the chat can open clickable, including absolute paths elsewhere and ~ paths',async()=>{
+ const home=await realpath(await mkdtemp(join(tmpdir(),'chat-link-scope-'))),elsewhere=await realpath(await mkdtemp(join(tmpdir(),'chat-link-elsewhere-'))),store=openStore(home);
+ const manager=createSessionManager(store,async()=>({runtimes:['codex','omp'],version:2,projects:[],agents:[]}),undefined,undefined,home);
+ const server=createHttpServer({requireIdentity:false,home,store,manager});
+ const call=(id:string,action:string,data:object={},method='POST')=>new Promise<{status:number;body:string}>(done=>{
+  let status=0;
+  const req=Object.assign(Readable.from([Buffer.from(JSON.stringify(data))]),{url:`/api/conversations/${id}/${action}`,method,headers:{host:'127.0.0.1',origin:'http://127.0.0.1','content-type':'application/json'}});
+  server.emit('request',req,{writeHead(code:number){status=code;},end(body:string|Buffer){done({status,body:String(body??'')});}});
+ });
+ const previousHome=process.env.HOME;process.env.HOME=elsewhere;
+ try{
+  const chat=await manager.create('','',undefined,'codex',{cwd:home});
+  const notes=join(elsewhere,'notes.md'),pdf=join(elsewhere,'deck.pdf'),secret=join(elsewhere,'.env');
+  await writeFile(notes,'# Notes');await writeFile(pdf,'%PDF-1.4\nfixture');await writeFile(secret,'SECRET=1');
+  store.appendEvent(chat.id,'text',{itemId:'links',text:`See \`${notes}\`, [deck](<${pdf}>), \`~/notes.md\` and [env](<${secret}>)`});
+  const resolved=await call(chat.id,'local-files/resolve',{hrefs:[notes,pdf,'~/notes.md',secret]});
+  expect(JSON.parse(resolved.body).hrefs).toEqual([notes,pdf,'~/notes.md']);
+  expect(JSON.parse((await call(chat.id,'local-file',{href:'~/notes.md'})).body)).toMatchObject({text:'# Notes',path:notes});
+  expect((await call(chat.id,'local-file/media?href='+encodeURIComponent(pdf),{},'GET')).status).toBe(200);
+  expect((await call(chat.id,'local-file/open',{href:'~/notes.md'})).status).toBe(200);
+  expect(openLocalFile).toHaveBeenLastCalledWith(notes);
+  expect((await call(chat.id,'local-file',{href:secret})).status).toBe(403);
+ }finally{process.env.HOME=previousHome;await manager.close();store.close();server.close();await rm(home,{recursive:true,force:true});await rm(elsewhere,{recursive:true,force:true});}
+});

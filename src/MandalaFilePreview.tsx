@@ -68,7 +68,7 @@ function FileContents({conversationId,target}:{conversationId:string;target:Cont
     <FileFind root={body}/>
     {target.kind==='asset' && file?.asset && <div className="content-reader-actions"><a href={assetUrl} download={file.name}>{t('下载固定版本')}</a><AssetLocalActions assetId={target.assetId} versionId={target.versionId} file={file.asset} compact/></div>}
     {target.kind==='attachment' && <a href={target.src} download={target.name}>{localize('下载附件','Download attachment')}</a>}
-    {target.kind==='file' && file && <LocalFileActions url={'/api'+localBase+'/open'} body={{href:target.href}} compact/>}
+    {target.kind==='file' && <LocalFileActions url={'/api'+localBase+'/open'} body={{href:target.href}} compact/>}
     {error ? <p role="alert">{errorText(error)}</p>
       : mediaUrl && mediaType==='application/pdf' ? <Suspense fallback={loading}><PdfPreview url={mediaUrl}/></Suspense>
       : mediaUrl && (target.kind==='file' || target.kind==='attachment') ? <ReaderImage src={mediaUrl} name={target.kind==='file'?target.href:target.name}/>

@@ -19,7 +19,7 @@ it('leaves unverified local links plain and out of the conversation file list', 
 it('rejects cloud, template, glob and remote path examples before resolution', () => {
  for (const path of ['.../data/BILLING_PERIOD=YYYY-MM/*.parquet','data/*.parquet','/tmp/*.md','/tmp/{name}.md','outputs/YYYY-MM/report.csv','s3://bucket/file.parquet','gs://bucket/file.csv','user@host:/tmp/file.md','\\\\host\\share\\file.md']) expect(isInlineFileReference(path),path).toBe(false);
 });
-it('batch resolves only authorized existing files and retains secret/symlink boundaries', async () => {
+it('batch resolves only linked existing files and retains secret/symlink boundaries', async () => {
  const {resolveConversationLocalFiles}=await import('../server/local-files');
  const home=await realpath(await mkdtemp(join(tmpdir(),'mana-resolve-'))),cwd=join(home,'workspace');
  try {
@@ -29,7 +29,10 @@ it('batch resolves only authorized existing files and retains secret/symlink bou
   await writeFile(literal,'Literal filename, not an inferred delivery');
   expect(await resolveConversationLocalFiles([literal],{cwd,roots:[cwd],linkedPaths:new Set([literal]),absoluteLinkedPaths:new Set([literal])})).toEqual({hrefs:[]});
   const outside=join(home,'outside.md');
-  expect(await resolveConversationLocalFiles([outside],{cwd,roots:[cwd],linkedPaths:new Set([outside]),absoluteLinkedPaths:new Set([outside])})).toEqual({hrefs:[]});
+  // An absolute path the transcript links is clickable wherever it is, as it opens anywhere outside secrets.
+  expect(await resolveConversationLocalFiles([outside],{cwd,roots:[cwd],linkedPaths:new Set([outside]),absoluteLinkedPaths:new Set([outside])})).toEqual({hrefs:[outside]});
+  const secret=join(home,'.env');await writeFile(secret,'secret');
+  expect(await resolveConversationLocalFiles([secret],{cwd,roots:[cwd],linkedPaths:new Set([secret]),absoluteLinkedPaths:new Set([secret])})).toEqual({hrefs:[]});
   const hrefs=['./report.md','./missing.md','./.env','./escape.md','./unlinked.md'];
   await writeFile(join(cwd,'unlinked.md'),'unlinked');
   const linkedPaths=new Set(hrefs.slice(0,4).map(href=>join(cwd,href)));

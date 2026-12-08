@@ -5,6 +5,7 @@ import { constants, realpath as fsRealpath } from "node:fs";
 import { lstat, open, realpath as ordinaryRealpath, stat } from "node:fs/promises";
 import { basename, dirname, isAbsolute, resolve, sep } from "node:path";
 import { fileURLToPath } from "node:url";
+import { homedir } from "node:os";
 import { promisify } from "node:util";
 import { DomainError } from "../shared/workspace-contracts";
 
@@ -13,7 +14,9 @@ const realpath = process.platform === "win32" ? promisify(fsRealpath.native) : o
 export function localFilePath(href: string, cwd?: string) {
   try {
     const value = withoutFileLine(href);
-    const path = value.startsWith("file://") ? fileURLToPath(value) : decodeURIComponent(value);
+    let path = value.startsWith("file://") ? fileURLToPath(value) : decodeURIComponent(value);
+    // Agents often write home-relative paths such as ~/Downloads/report.pdf.
+    if (path === "~" || path.startsWith("~/")) path = homedir() + path.slice(1);
     if (path.includes("\0") || path.length > 4096) throw new Error();
     if (!isAbsolute(path)) {
       if (!cwd || !isAbsolute(cwd) || !isRelativeLocalFileReference(href)) throw new Error();
@@ -149,8 +152,8 @@ export async function readLinkedFileBytes(href: string, roots: string[], linked:
   return { name: basename(path), path, bytes };
 }
 
-export async function readLinkedMedia(href: string, roots: string[], cwd: string) {
-  const { path, bytes } = await readLocalFileBytes(href, roots, false, cwd, MAX_ATTACHMENT_SIZE);
+export async function readLinkedMedia(href: string, roots: string[], cwd: string, linked = false) {
+  const { path, bytes } = await readLocalFileBytes(href, roots, linked, cwd, MAX_ATTACHMENT_SIZE);
   const mediaType = bytes.subarray(0, 5).equals(Buffer.from('%PDF-')) ? 'application/pdf' : attachmentImageType(bytes);
   if (!mediaType || fileMediaType(path) !== mediaType)
     throw new DomainError('file_type', 415, 'Unsupported file preview');
@@ -171,7 +174,9 @@ export async function resolveConversationLocalFiles(hrefs: unknown, scope: {
       const target = localFilePath(href, scope.cwd);
       if (!scope.linkedPaths.has(target)) continue;
       const scoped = isRelativeLocalFileReference(href) || !scope.absoluteLinkedPaths.has(target);
-      const { handle, path, requested } = await openScopedLocalFile(href, scoped ? [scope.cwd] : scope.roots, false, scope.cwd);
+      // Same scope as opening it: an absolute path the transcript links may be anywhere
+      // outside sensitive locations; relative paths stay inside the working directory.
+      const { handle, path, requested } = await openScopedLocalFile(href, scoped ? [scope.cwd] : scope.roots, !scoped, scope.cwd);
       try {
         const before = await handle.stat();
         const location = await realpath(requested), current = await stat(location);

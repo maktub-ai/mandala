@@ -39,6 +39,7 @@ export function isRelativeLocalFileReference(href: string) {
 export function isLocalFileReference(href: string) {
  if (!isConcreteLocalFileReference(href)) return false;
  return /^(?:file:\/\/|\/(?:Users|home|tmp|private|Volumes)\/|[A-Za-z]:[\\/])/.test(href)
+  || /^~\/[^?#]*\.[^/]+$/.test(withoutFileLine(href))
   || /^\/(?!\/|api(?:\/|$)|assets(?:[/?]|$))[^?#]*\.[^/]+$/.test(withoutFileLine(href)) || isRelativeLocalFileReference(href);
 }
 

@@ -824,7 +824,7 @@ export function createHttpServer({
           const roots = [...workspaceRoots, tmpdir(), "/tmp"];
           const fileRoots = scoped ? [project.cwd] : roots;
           const file = approvalId === 'media' && method === 'GET'
-            ? await readLinkedMedia(string(b.href), relative ? [project.cwd] : workspaceRoots, project.cwd)
+            ? await readLinkedMedia(string(b.href), fileRoots, project.cwd, !scoped)
             : approvalId === 'open' ? await inspectLocalFile(string(b.href), fileRoots, !scoped, project.cwd)
             : approvalId === 'preview' ? await readLocalFilePreview(string(b.href), fileRoots, !scoped, project.cwd)
             : await readLocalFileOrBinary(string(b.href), fileRoots, !scoped, project.cwd);
