@@ -668,6 +668,8 @@ export function createHttpServer({
       }
       const agentMessagePath=path.match(/^\/api\/agent-messages\/([a-zA-Z0-9_-]+)$/);
       if(agentMessagePath&&method==='GET')return json(res,200,manager.getAgentMessage(agentMessagePath[1]));
+      const agentMessageDeliveryPath=path.match(/^\/api\/agent-messages\/([a-zA-Z0-9_-]+)\/delivery$/);
+      if(agentMessageDeliveryPath&&method==='GET')return json(res,200,await manager.getAgentMessageDelivery(agentMessageDeliveryPath[1]));
       const agentMessageRetryPath=path.match(/^\/api\/agent-messages\/([a-zA-Z0-9_-]+)\/retry$/);
       if(agentMessageRetryPath&&method==='POST'){
         const body=await requestBody(req);

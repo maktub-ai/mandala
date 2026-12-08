@@ -26,6 +26,9 @@ test('lightweight confirmation returns to A, remains outside Task lists and rend
  expect((await(await request.get('/api/v2/tasks?projectId='+projectId)).json())).toHaveLength(0);
  await page.setViewportSize({width:1280,height:850});await reply.getByRole('link',{name:'查看接收对话',exact:true}).click();
  const inquiry=page.getByRole('region',{name:'消息委派与回报',exact:true});await expect(inquiry).toContainText('收到智能体询问');await expect(page.locator('.message.user')).toHaveCount(0);
+ await expect(inquiry).toContainText('未附带文件');
+ await inquiry.getByText(/^查看完整指令/).click();await expect(inquiry.locator('.inquiry-full-text')).toContainText('message-hold: Is the parameter optional?');
+ await inquiry.getByText('对方实际收到的原文',{exact:true}).click();await expect(inquiry.locator('.inquiry-delivered-text')).toContainText('[Mandala collaboration request]');
  await page.screenshot({path:artifacts+'/recipient.png',fullPage:true});
  await page.getByRole('link',{name:'查看来源对话',exact:true}).click();await expect(page.locator('.reply-source').filter({hasText:'Reviewer B 的原始回复'})).toHaveCount(1);
 });

@@ -2,7 +2,7 @@ import {createHash,randomUUID} from 'node:crypto';
 import type {Store} from './store';
 import type {QueuedInput} from '../shared/tasks';
 import type {DisplayEvent} from '../shared/types';
-import type {AgentMessage,AgentMessageInput,AgentMessageOrigin} from '../shared/agent-messages';
+import type {AgentMessage,AgentMessageInput,AgentMessageOrigin,InquiryFileSummary} from '../shared/agent-messages';
 import {DomainError,type VersionRef} from '../shared/workspace-contracts';
 import {mandalaContextBoundary} from './mandala';
 import {receiptTurnText,runEvents,type ReceiptPacket} from './receipt-writing';
@@ -107,7 +107,22 @@ export function createAgentMessages(store:Store,enqueue:(conversationId:string,t
   const submittedClaim=db.prepare("SELECT 1 FROM task_directory_claims WHERE kind='input' AND owner_id=? AND submitted=1").get(r.request_input_id as string);
   return {submissionState:r.state==='queued'&&!submittedClaim?'not_submitted':'unknown'};
  };
+ /** Names and ordinals of the handed-over versions. Display only: access is still checked when the recipient reads. */
+ const fileSummaries=(id:string):InquiryFileSummary[]|undefined=>{
+  const refs=sourceFiles(id)?.refs;
+  return refs?.map(ref=>{
+   let title:string|undefined,ordinal:number|undefined,names:string[]=[];
+   try{
+    const asset=db.prepare('SELECT data FROM assets WHERE id=?').get(ref.assetId);
+    const version=db.prepare('SELECT ordinal,data FROM asset_versions WHERE id=? AND asset_id=?').get(ref.versionId,ref.assetId);
+    if(asset)title=(JSON.parse(asset.data as string) as {title?:string}).title;
+    if(version){ordinal=Number(version.ordinal);names=((JSON.parse(version.data as string) as {files?:{path:string}[]}).files??[]).map(file=>file.path);}
+   }catch{/* Asset tables are optional in narrow test stores. */}
+   return {...ref,...(title?{title}:{}),...(ordinal?{ordinal}:{}),names};
+  });
+ };
  const decode=(r:ReturnType<typeof row>):AgentMessage=>({...submission(r),
+  files:fileSummaries(r.id as string)??[],
   ...(db.prepare('SELECT 1 FROM agent_message_follow_ups WHERE message_id=?').get(r.id as string)?{followUp:true as const}:{}),
   id:r.id as string,sourceConversationId:r.source_conversation_id as string,targetConversationId:r.target_conversation_id as string,sourceRequestEventId:Number(r.source_request_event_id),sourceAgentId:store.getConversation(r.source_conversation_id as string)?.agentId,targetAgentId:store.getConversation(r.target_conversation_id as string)?.agentId,createdAt:r.created_at as string,text:r.text as string,policy:r.policy as AgentMessage['policy'],state:r.state as AgentMessage['state'],reply:r.reply as string|null,replyState:r.reply_state as AgentMessage['replyState']});
  const emit=(r:ReturnType<typeof row>,direction:'request'|'reply'|'sent')=>{

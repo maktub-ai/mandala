@@ -13,5 +13,9 @@ export type AgentMessage = {
  replyState:'pending'|'queued'|'consumed'|'parked';
  /** Why a queued inquiry has not started in its target Chat yet. */
  wait?:QueueWait;
+ /** Exact file versions Mandala handed over with this inquiry, for the user to check. */
+ files?:InquiryFileSummary[];
 };
+/** Display data for one handed-over file version. title is absent when the asset record is gone. */
+export type InquiryFileSummary = {assetId:string;versionId:string;title?:string;ordinal?:number;names:string[]};
 export type AgentMessageOrigin = {id:string; direction:'request'|'reply'; sourceRequestEventId:number; batchIds?:string[]};

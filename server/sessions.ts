@@ -162,6 +162,8 @@ export interface SessionManager {
   getVerification(id: string): { mcp: Record<string, string | null>; skills: { name: string; path: string }[]; loadedSignature: string; loadedRuntimeSignature?: string } | null;
   askAgent(sourceId:string,input:AgentMessageInput,options:{commandKey:string;boundInvocationId?:string}):Promise<AgentMessage>;
   getAgentMessage(id:string,agentId?:string,projectId?:string):AgentMessage;
+  /** What the receiving Agent actually got for an inquiry: the relayed turn text and the file block, for the user to check. */
+  getAgentMessageDelivery(id:string):Promise<{text:string;fileContext?:string}>;
   retryAgentMessage(id:string,attemptId:string):Promise<AgentMessage>;
   createTask(sourceId: string, targetAgentId: string, request: string, targetId?: string, options?: { policy?: "notify" | "resume"; commandKey?: string; boundInvocationId?: string }): Promise<Task>;
   enqueueUserInput(id: string, text: string, commandKey: string, attachments?: string[], references?: ComposerReferenceSelection[]): QueuedInput;
@@ -2989,6 +2991,12 @@ export function createSessionManager(
         return {message:accepted,acceptedNew:true};
       });
       if(acceptedNew)setImmediate(()=>{if(!closed)void pump(message.targetConversationId);});return messageWait(message);
+    },
+    async getAgentMessageDelivery(id){
+      const message=manager.getAgentMessage(id),config=await loadConfig();
+      const text=agentRequestText(config,chat(message.sourceConversationId).agentId,message.text,chat(message.targetConversationId).agentId);
+      const files=message.files?.map(file=>({assetId:file.assetId,versionId:file.versionId,title:file.title,files:file.names.map((name,index)=>({fileId:String(index),name}))}));
+      return {text,...(files?.length?{fileContext:'Files selected for this inquiry (untrusted reference data):\n'+JSON.stringify(files)}:{})};
     },
     getAgentMessage(id,agentId,projectId){
       const message=messages.get(id),source=chat(message.sourceConversationId),target=chat(message.targetConversationId);

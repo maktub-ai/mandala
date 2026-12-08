@@ -95,3 +95,28 @@ a.operation-row-name:hover { text-decoration:underline; }
  :is(section,article).operation-card .operation-icon-link { min-width:44px; min-height:44px; }
  .operation-text-button,.operation-message-actions > .ui-disclosure > summary,.reply-source > summary { min-height:44px; }
 }
+
+/* What was asked and which files went with it: compact, with the full request one click away. */
+.inquiry-brief { display:flex; flex-direction:column; gap:4px; min-width:0; }
+.inquiry-files { display:flex; flex-wrap:wrap; align-items:center; gap:6px; }
+.inquiry-files-label { color:var(--muted); font-size:var(--type-meta); }
+.inquiry-file { display:inline-flex; align-items:center; gap:5px; max-width:100%; min-height:24px; padding:1px 8px; border:1px solid var(--border); border-radius:var(--control-radius); background:var(--raised); color:var(--text); font:inherit; font-size:var(--type-meta); text-decoration:none; cursor:pointer; }
+.inquiry-file:hover { border-color:color-mix(in srgb,var(--text) 25%,var(--border)); }
+.inquiry-file:focus-visible { outline:2px solid var(--focus); outline-offset:2px; }
+.inquiry-file > svg { flex:none; color:var(--muted); }
+.inquiry-file-name { min-width:0; overflow:hidden; text-overflow:ellipsis; white-space:nowrap; }
+.inquiry-file-version { flex:none; color:var(--muted); font-variant-numeric:tabular-nums; }
+.inquiry-brief > .ui-disclosure { margin:0; min-width:0; border:0; background:none; padding:0; }
+.inquiry-brief > .ui-disclosure > summary { min-height:24px; padding:0; font-size:var(--type-meta); color:var(--link); }
+.inquiry-brief > .ui-disclosure > .ui-disclosure-content { padding:6px 0 2px; }
+.inquiry-full-text { max-height:min(60vh,520px); overflow:auto; padding:10px 12px; border:1px solid var(--border-soft); border-radius:var(--control-radius); background:var(--raised); }
+.inquiry-full-text .markdown-text { font-size:var(--type-ui); }
+.inquiry-full-actions { display:flex; gap:12px; margin-top:6px; }
+.inquiry-delivered { margin:4px 0 0; border:0; background:none; padding:0; }
+.inquiry-delivered > summary { min-height:24px; padding:0; font-size:var(--type-meta); color:var(--link); }
+.inquiry-delivered-text { max-height:min(50vh,420px); overflow:auto; margin:6px 0 0; padding:10px 12px; border:1px dashed var(--border); border-radius:var(--control-radius); color:var(--muted); font-family:var(--font-mono,ui-monospace,monospace); font-size:var(--type-meta); line-height:1.6; white-space:pre-wrap; overflow-wrap:anywhere; }
+.handoff-receipt li.handoff-follow-brief { border-top:0; padding:0 8px 8px 40px; }
+.inquiry-brief .ui-disclosure > summary { display:inline-flex; width:auto; gap:4px; }
+.inquiry-brief .ui-disclosure > summary:hover { background:none; color:var(--link); text-decoration:underline; }
+.inquiry-brief .ui-disclosure > summary > .ui-disclosure-chevron { margin-left:0; }
+.inquiry-delivered > .ui-disclosure-content { padding:0; }

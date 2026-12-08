@@ -14,6 +14,7 @@ import MarkdownMessage from './MarkdownMessage';
 import {useLanguage} from './i18n';
 import Icon from './ui/Icon';
 import {collabFocusEvent} from './mandala-collab';
+import {useContentPreview} from './ContentPreviewContext';
 
 type BubbleActions = { renderCopy?: (key: string, text: string) => ReactNode };
 type Message = NonNullable<ChatMessage['agentMessage']>;
@@ -43,6 +44,68 @@ const isLong=(text:string)=>text.length>110||/\n\s*\S/.test(text.trim())||/[#`|>
 /** A one-line plain-text glimpse of Markdown, for summaries that must stay on one line. */
 export function plainGlimpse(text:string){
  return text.replace(/```[\s\S]*?```/g,' ').replace(/[#>*_`~|-]+/g,' ').replace(/\[([^\]]*)\]\([^)]*\)/g,'$1').replace(/\s+/g,' ').trim();
+}
+
+/** Handed-over files. Absent on events recorded before files were listed, so nothing is claimed then. */
+function InquiryFiles({message}:{message:Message}){
+ const {text:t}=useLanguage(),openContent=useContentPreview();
+ const files=message.files;
+ if(!files)return null;
+ if(!files.length)return <p className="operation-row-note inquiry-files-none">{t('未附带文件','No files attached')}</p>;
+ return <div className="inquiry-files" role="group" aria-label={t(`附件 ${files.length} 个`,`${files.length} attached files`)}>
+  <span className="inquiry-files-label">{t(`附件 ${files.length}`,`Files ${files.length}`)}</span>
+  {files.map(file=>{
+   const title=file.title??file.names[0]??t('文件','File');
+   const version=file.ordinal?'v'+file.ordinal:'';
+   const label=t(`预览 ${title}${version?' '+version:''}`,`Preview ${title}${version?' '+version:''}`);
+   const body=<><Icon name="file" size={13}/><span className="inquiry-file-name">{title}</span>{version&&<span className="inquiry-file-version">{version}</span>}</>;
+   return openContent
+    ?<button type="button" key={file.versionId} className="inquiry-file" aria-label={label} title={file.names.join('\n')||title} onClick={()=>openContent({kind:'asset',assetId:file.assetId,versionId:file.versionId,fileId:'0',title})}>{body}</button>
+    :<a key={file.versionId} className="inquiry-file" aria-label={label} title={file.names.join('\n')||title} href={'/library/'+encodeURIComponent(file.assetId)+'?version='+encodeURIComponent(file.versionId)}>{body}</a>;
+  })}
+ </div>;
+}
+
+function CopyText({text}:{text:string}){
+ const {text:t}=useLanguage();
+ const [copied,setCopied]=useState(false);
+ return <button type="button" className="operation-text-button" onClick={()=>void navigator.clipboard?.writeText(text).then(()=>{setCopied(true);setTimeout(()=>setCopied(false),1500);}).catch(()=>{})}>
+  <Icon name={copied?'check':'copy'} size={13}/>{copied?t('已复制','Copied'):t('复制指令','Copy request')}
+ </button>;
+}
+
+/** The exact turn the receiving Agent got, loaded only when the user asks for it. */
+function DeliveredText({id}:{id:string}){
+ const {text:t}=useLanguage();
+ const [state,setState]=useState<{text:string;fileContext?:string}|'loading'|'error'|null>(null);
+ const load=()=>{
+  if(state&&state!=='error')return;
+  setState('loading');
+  api<{text:string;fileContext?:string}>('/agent-messages/'+encodeURIComponent(id)+'/delivery').then(setState,()=>setState('error'));
+ };
+ return <Disclosure className="inquiry-delivered" title={t('对方实际收到的原文','What the Agent received')} onToggle={event=>{if((event.currentTarget as HTMLDetailsElement).open)load();}}>
+  {state==='loading'||state===null?<p className="operation-row-note">{t('加载中…','Loading…')}</p>
+   :state==='error'?<p className="operation-row-note" data-tone="danger">{t('无法加载原文。','Could not load the delivered text.')}</p>
+   :<pre className="inquiry-delivered-text">{state.text}{state.fileContext?'\n\n'+state.fileContext:''}</pre>}
+ </Disclosure>;
+}
+
+/** What Mandala or another Agent asked, and which files went with it. Collapsed by default; the full request is one click away. */
+function InquiryBrief({message,preview}:{message:Message;preview:'body'|'line'|'none'}){
+ const {text:t}=useLanguage();
+ const text=message.text?.trim()??'';
+ if(!text&&!message.files)return null;
+ const glimpse=plainGlimpse(text);
+ return <div className="inquiry-brief">
+  {preview==='body'&&glimpse&&<p className="operation-row-preview">{glimpse}</p>}
+  {preview==='line'&&glimpse&&<p className="operation-row-note"><span>{t('发出的指令：','Request sent: ')}</span>{glimpse}</p>}
+  <InquiryFiles message={message}/>
+  {text&&<Disclosure className="inquiry-full" title={t(`查看完整指令（约 ${text.length.toLocaleString()} 字）`,`Show full request (${text.length.toLocaleString()} chars)`)}>
+   <div className="inquiry-full-text"><MarkdownMessage text={text}/></div>
+   <div className="inquiry-full-actions"><CopyText text={text}/></div>
+   <DeliveredText id={message.id}/>
+  </Disclosure>}
+ </div>;
 }
 
 function RetryInquiry({id,attemptId}:{id:string;attemptId:string}){
@@ -91,6 +154,7 @@ function FollowUpReceipt({message,config,onOpen,chat,state,summaryKey,original}:
   <CollaborationReceiptRow agent={owner} name={name} detail={owner?.name} chat={chat} onOpen={onOpen}
    linkLabel={t(`打开原对话「${name}」`,`Open original chat “${name}”`)}
    status={<StatusLabel filled icon={state.icon} tone={state.tone} shape={delivered?'check':state.shape}>{label}</StatusLabel>}/>
+  <li className="handoff-follow-brief"><InquiryBrief message={message} preview="line"/></li>
  </CollaborationReceipt>;
 }
 
@@ -191,18 +255,20 @@ export default function AgentMessageCards({messages,config,onOpen,renderCopy,sum
     const name=owner?.name??t(incoming?'来源智能体':'接收智能体',incoming?'Source Agent':'Receiving Agent');
     const state=rowState(m,handoffs?.byOriginalMessage.get(m.id)),notSubmitted=state.tone==='danger'&&m.state==='failed'&&m.submissionState==='not_submitted';
     const summaryKey=summaryOf?.(m.id);
-    const request=plainGlimpse(m.text??'');
     const line=notSubmitted?<p className="operation-row-note" data-tone="danger">{t('无法启动接收智能体。','Could not start the receiving Agent.')}</p>
      :summaryKey!==undefined?<div className="operation-message-actions"><span className="operation-row-note">{t('Mandala 已按你的请求总结','Mandala summarized it for your request')}</span><button type="button" className="operation-text-button" onClick={()=>scrollToSummary(summaryKey)}>{t('看总结','See summary')}<Icon name="arrowDown" size={13}/></button></div>
      :m.reply&&m.replyState==='queued'?<p className="operation-row-note">{t('回复已收到，Mandala 正在总结','Reply received; Mandala is summarizing')}</p>
      :m.reply&&m.replyState==='consumed'?<p className="operation-row-note">{t('Mandala 已接续处理','Mandala has processed the reply')}</p>
      :m.reply&&!incoming?<><p className="operation-row-preview">{plainGlimpse(m.reply)}</p>{isLong(m.reply)&&<div className="operation-message-actions"><Disclosure title={t('展开全文','Show full reply')}><MarkdownMessage text={m.reply}/></Disclosure></div>}</>
-     :request?<p className="operation-row-note">{incoming?t('问你：','Asks you: '):''}“{request}”</p>:null;
-    return <div className="operation-row" key={m.id} title={m.text||undefined}>
+     :null;
+    // Before a reply the request is the row's content; afterwards it stays available as one line.
+    const brief=<InquiryBrief message={m} preview={!line?'body':'line'}/>;
+    return <div className="operation-row" key={m.id}>
      {owner?<IdentityAvatar identity={owner} kind="agent" size={22}/>:<Icon name="agent" size={20}/>}
      <div className="operation-row-main">
       <div className="operation-row-line"><OperationLink path={'/agents?agent='+encodeURIComponent(id??'')} onOpen={onOpen} iconOnly={false} className="operation-row-name">{name}</OperationLink>{items.length===1&&<span className="operation-row-object">{title}</span>}</div>
       {line}
+      {brief}
      </div>
      <div className="operation-row-side">
       <StatusLabel filled icon={state.icon} tone={state.tone} shape={state.shape}>{state.label}</StatusLabel>

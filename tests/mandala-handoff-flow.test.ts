@@ -78,6 +78,13 @@ it('hands the selected workbook to the chosen specialist without a manual share 
  await expect(manager.callBoundTool(token,'message_ask',{...args,sourceFiles:undefined},'reconcile')).rejects.toMatchObject({code:'idempotency_conflict'});
  await expect.poll(()=>entries.find(entry=>entry.thread!==entries[0].thread&&entry.text.includes(args.text))?.text).toContain(args.text);
  const worker=entries.find(entry=>entry.thread!==entries[0].thread&&entry.text.includes(args.text))!;
+ // The user can check exactly what was asked and which file version went with it.
+ expect(manager.getAgentMessage(sent.id).files).toEqual([{...workbook,title:'totals.xlsx',ordinal:1,names:['totals.xlsx']}]);
+ const delivery=await manager.getAgentMessageDelivery(sent.id);
+ expect(delivery.text).toContain('[Mandala collaboration request]');
+ expect(delivery.text).toContain(args.text);
+ expect(delivery.fileContext).toContain(workbook.versionId);
+ expect(delivery.fileContext).not.toContain(privateNote.versionId);
  const brief=worker.instructions+'\n'+worker.text;
  expect(brief).toContain('You are "A"');
  expect(brief).toContain('Check the request');
